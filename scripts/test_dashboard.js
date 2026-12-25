@@ -14,18 +14,29 @@ async function test() {
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     page.setDefaultTimeout(5000);
-    const dashboard = build({ ...generateSample(40, '2025-06-14'), isSample: true },
-      { stepGoal: 10000, sleepGoalMinutes: 450 });
-    dashboard.status = { real: { days: 0, imports: [] } };
-    dashboard.sources = [];
-    dashboard.coach = { configured: true };
+    const sampleDash = build({ ...generateSample(40, '2025-06-14'), isSample: true },
+      { stepGoal: 10000, sleepGoalMinutes: 450, displayName: 'there', age: null, sex: '' });
+    sampleDash.status = { real: { days: 12, sleepSessions: 12, range: ['2025-06-01', '2025-06-12'], imports: [] }, clearGen: 0, accountKey: 'local' };
+    sampleDash.sources = [];
+    sampleDash.coach = { configured: true };
+    const realDash = build({ ...generateSample(40, '2025-06-14'), isSample: false },
+      { stepGoal: 10000, sleepGoalMinutes: 450, displayName: 'Alex', age: 29, sex: 'male' });
+    realDash.status = { real: { days: 12, sleepSessions: 12, range: ['2025-06-01', '2025-06-12'], imports: [] }, clearGen: 0, accountKey: 'google:sub-1' };
+    realDash.sources = [];
+    realDash.coach = { configured: true };
+    let activeDashboard = sampleDash;
+    const personalSettings = { stepGoal: 10000, sleepGoalMinutes: 450, displayName: 'Alex', age: 29, sex: 'male' };
     const phone = { paired: true, origins: [], device: { name: 'Test phone', pairedAt: 1 } };
-    const dates = dashboard.rows.map(row => row.date);
-    const last = dashboard.rows.at(-1);
-    const previous = dashboard.rows.at(-2);
+    const dates = sampleDash.rows.map(row => row.date);
+    const last = sampleDash.rows.at(-1);
+    const previous = sampleDash.rows.at(-2);
     Object.assign(last, { recovery: null, sleep_minutes: null, steps: 6000, steps_hourly: Array(24).fill(250) });
     let recoveryRequest;
-    await page.route('**/*', route => {
+    let failDayTag = false;
+    let tagInFlight = 0;
+    let maxConcurrentTags = 0;
+    let lastCoachBody = null;
+    await page.route('**/*', async route => {
       const request = route.request();
       const url = new URL(request.url());
       const name = url.pathname;
@@ -34,12 +45,28 @@ async function test() {
         errors.push('Unexpected external request');
         return route.abort();
       }
-      if (name === '/api/dashboard') return reply(dashboard);
+      if (name === '/api/dashboard') return reply(activeDashboard);
+      if (name === '/api/status') return reply({ status: activeDashboard.status, coach: activeDashboard.coach, sources: [], settings: personalSettings });
+      if (name === '/api/source') {
+        const body = request.postDataJSON();
+        activeDashboard = body.active === 'real' ? realDash : sampleDash;
+        return reply({ ok: true });
+      }
       if (name === '/api/intraday') return reply({ dates, sample: true });
       if (name.startsWith('/api/intraday/')) return reply(sampleDay(name.split('/').pop(), 60));
-      if (name === '/api/coach') return reply({ answer: '**Test response**' });
+      if (name === '/api/coach') {
+        lastCoachBody = request.postDataJSON();
+        return reply({ answer: '**Test response**' });
+      }
       if (name === '/api/hc/info') return reply(phone);
-      if (name === '/api/day-tag') return reply({ ok: true, tag: request.postDataJSON() });
+      if (name === '/api/day-tag') {
+        tagInFlight++;
+        maxConcurrentTags = Math.max(maxConcurrentTags, tagInFlight);
+        await new Promise((r) => setTimeout(r, 80));
+        tagInFlight--;
+        if (failDayTag) return route.fulfill({ status: 500, json: { error: 'Simulated disk error during check-in write' } });
+        return reply({ ok: true, tag: request.postDataJSON() });
+      }
       if (name === '/api/google-health/status') {
         return reply({ available: true, clientConfigured: false, fromEnv: false, redirectUri: 'http://dashboard.test/oauth/callback', configured: false, connected: false, revoked: false, syncing: false });
       }
@@ -56,6 +83,8 @@ async function test() {
       return route.abort();
     });
     for (const width of [1600, 390, 320]) {
+      activeDashboard = sampleDash;
+      failDayTag = false;
       await page.setViewportSize({ width, height: 900 });
       await page.goto('http://dashboard.test/#/today');
       await page.waitForSelector('#ihc');
@@ -69,15 +98,78 @@ async function test() {
       for (const section of ['today', 'overview', 'sleep', 'activity', 'heart', 'coach', 'data']) {
         await page.click(section === 'data' && width < 1000 ? '#srcpill' : '[data-r=' + section + ']');
         await page.waitForSelector('[data-r=' + section + '][aria-current=page]', { state: 'attached' });
+        if (section === 'today' && width === 320) {
+          // Expand Health Monitor and check internal row bounds at 320px (zero clipping/overflow).
+          const hmBtn = await page.$('#hmBtn');
+          if (hmBtn && (await hmBtn.getAttribute('aria-expanded')) === 'false') await hmBtn.click();
+          await page.waitForSelector('#hmPanel:not([hidden])');
+          const hmOverflow = await page.evaluate(() => {
+            const card = document.querySelector('#hmPanel');
+            const cr = card.getBoundingClientRect();
+            return [...card.querySelectorAll('.hm-row, .hm-row > *')].some((el) => el.getBoundingClientRect().right > cr.right + 1);
+          });
+          assert.equal(hmOverflow, false, 'Health Monitor row overflowed card at 320px');
+
+          // Expand check-in, test tri-state a11y (no aria-pressed="mixed"), failed save overflow at 320px, and serialized queue.
+          await page.click('.checkin-card > summary');
+          failDayTag = true;
+          const firstHabit = '#habitTags [data-habit]:first-child';
+          await page.click(firstHabit); // Yes
+          assert.equal(await page.getAttribute(firstHabit, 'data-state'), 'yes');
+          assert.equal(await page.getAttribute(firstHabit, 'aria-pressed'), null);
+          await page.click(firstHabit); // No
+          assert.equal(await page.getAttribute(firstHabit, 'data-state'), 'no');
+          assert.equal(await page.getAttribute(firstHabit, 'aria-pressed'), null);
+          await page.waitForSelector('#tagStatus.err');
+          const failOverflow = await page.evaluate(() => {
+            const card = document.querySelector('.checkin-card');
+            const st = document.querySelector('#tagStatus');
+            return document.documentElement.scrollWidth > innerWidth || st.getBoundingClientRect().right > card.getBoundingClientRect().right + 1;
+          });
+          assert.equal(failOverflow, false, 'Check-in save error overflowed 320px viewport or card');
+
+          // Recover and verify serialized saves under rapid taps.
+          failDayTag = false;
+          maxConcurrentTags = 0;
+          await page.click(firstHabit); // Clear
+          await page.waitForTimeout(260);
+          await page.click(firstHabit); // Yes while first save in flight
+          await page.waitForSelector('#tagStatus.ok');
+          assert.ok(maxConcurrentTags <= 1, `expected serialized /api/day-tag requests, got ${maxConcurrentTags} concurrent`);
+        }
         if (section === 'sleep') await page.click('[data-v="14"]');
         if (section === 'heart') {
           await page.click('#ihPrev');
           await page.waitForSelector('#ihDate:has-text("13 June")');
         }
         if (section === 'coach') {
-          await page.fill('#q', 'Compare my sleep this week');
+          await page.fill('#q', 'Sample secret question');
           await page.press('#q', 'Enter');
           await page.waitForSelector('#msgs strong:has-text("Test response")');
+          if (width === 1600) {
+            // Switch to Real data and confirm Sample Coach history does NOT leak into Real Coach!
+            await page.click('[data-r=data]');
+            await page.waitForSelector('#toggleSrc');
+            // Settings form must show personal profile from /api/status even in Sample mode.
+            await page.waitForFunction(() => document.querySelector('#setForm [name="displayName"]')?.value === 'Alex');
+            await page.click('#toggleSrc');
+            await page.waitForSelector('#srcpill:has-text("Your data")');
+            await page.click('[data-r=coach]');
+            await page.waitForSelector('#msgs');
+            const realMsgs = await page.innerText('#msgs');
+            assert.ok(!realMsgs.includes('Sample secret question'), 'Sample Coach history leaked into Real dataset');
+            await page.fill('#q', 'Real dataset question');
+            await page.press('#q', 'Enter');
+            await page.waitForSelector('#msgs strong:has-text("Test response")');
+            assert.ok(!JSON.stringify(lastCoachBody).includes('Sample secret question'), 'Sample Coach history leaked into Real /api/coach request');
+            // Switch back to Sample for subsequent assertions
+            await page.click('[data-r=data]');
+            await page.waitForSelector('#toggleSrc');
+            await page.click('#toggleSrc');
+            await page.waitForSelector('#srcpill:has-text("Sample data")');
+            await page.click('[data-r=coach]');
+            await page.waitForSelector('#clearChat');
+          }
           await page.click('#clearChat');
         }
         if (section === 'data') {
@@ -89,7 +181,7 @@ async function test() {
       }
     }
     assert.deepEqual(errors, []);
-    console.log('OK: responsive dashboard, sleep fallback, scrubbing, day selection, Coach and sleep recovery');
+    console.log('OK: responsive dashboard, 320px vitals/check-in bounds, tri-state a11y, serialized check-in, Coach isolation & sleep recovery');
   } finally {
     await browser.close();
   }

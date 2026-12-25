@@ -736,12 +736,12 @@ header.page p{font-size:14px}
 .impact-list li{grid-template-columns:minmax(0,1fr) auto}
 .imp-d small{font-weight:430;color:var(--text-3)}
 
-.disc-sum{display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;list-style:none;transition:transform 150ms var(--ease-out)}
+.disc-sum{display:flex;align-items:center;justify-content:space-between;gap:10px 12px;flex-wrap:wrap;cursor:pointer;list-style:none;transition:transform 150ms var(--ease-out)}
 .disc-sum::-webkit-details-marker{display:none}
-.disc-title{display:flex;align-items:baseline;gap:6px 12px;flex-wrap:wrap;font-size:14.5px}
+.disc-title{display:flex;align-items:baseline;gap:6px 12px;flex-wrap:wrap;font-size:14.5px;min-width:0}
 .disc-title b{font-weight:600;color:var(--text)}
 .disc-title span{font-size:13.5px;color:var(--text-2)}
-.disc-right{display:inline-flex;align-items:center;gap:10px;flex:none}
+.disc-right{display:inline-flex;align-items:center;gap:8px;flex:0 1 auto;min-width:0;max-width:100%}
 .disc-chev{color:var(--text-3);flex:none;transition:transform 180ms var(--ease-out),color 150ms ease}
 details[open] > .disc-sum .disc-chev{transform:rotate(180deg);color:var(--text)}
 .disc-body{margin-top:14px;padding-top:14px;border-top:1px solid var(--line);transition:opacity 180ms var(--ease-out),transform 180ms var(--ease-out)}
@@ -749,13 +749,13 @@ details[open] > .disc-sum .disc-chev{transform:rotate(180deg);color:var(--text)}
 @media (hover:hover) and (pointer:fine){.disc-sum:hover .disc-chev{color:var(--text)}}
 
 .hm-list{margin-top:4px;padding-top:4px}
-.hm-row{display:grid;grid-template-columns:116px minmax(80px,1fr) 150px;gap:12px;align-items:center;padding:8px 0;font-size:13px;font-variant-numeric:tabular-nums}
-.hm-k{color:var(--text-2);font-weight:510}
+.hm-row{display:grid;grid-template-columns:minmax(0,116px) minmax(60px,1fr) minmax(0,150px);gap:12px;align-items:center;padding:8px 0;font-size:13px;font-variant-numeric:tabular-nums}
+.hm-k{color:var(--text-2);font-weight:510;min-width:0;overflow-wrap:anywhere}
 .hm-bar{position:relative;height:8px;border-radius:4px;background:repeating-linear-gradient(90deg,color-mix(in oklab,var(--text) 16%,transparent) 0 2px,transparent 2px 5px)}
 .hm-mid{position:absolute;left:50%;top:-2px;bottom:-2px;width:1px;background:color-mix(in oklab,var(--text) 28%,transparent);transform:translateX(-.5px)}
 .hm-dot{position:absolute;top:50%;width:6px;height:14px;border-radius:999px;background:var(--sleep);box-shadow:0 0 0 2px var(--surface);transform:translate(-50%,-50%)}
 .hm-row.out .hm-dot{background:var(--heart)}
-.hm-v{text-align:end;display:flex;flex-direction:column;gap:1px}
+.hm-v{text-align:end;display:flex;flex-direction:column;gap:1px;min-width:0}
 .hm-v b{font-weight:600;color:var(--text)}
 .hm-v small{font-size:11.5px;color:var(--text-3)}
 
@@ -765,7 +765,8 @@ details[open] > .disc-sum .disc-chev{transform:rotate(180deg);color:var(--text)}
 .chip.is-on{background:var(--text);color:var(--surface)}
 .chip.is-no{background:color-mix(in oklab,var(--neg) 14%,var(--raise));color:var(--text-2);text-decoration:line-through;text-decoration-color:color-mix(in oklab,var(--neg) 65%,transparent)}
 .chip .ch-m{font-style:normal;font-weight:700;margin-inline-end:5px;font-size:.8em}
-.tag-status{font-size:12px;color:var(--text-3)}
+.tag-status{display:block;font-size:12px;color:var(--text-3);margin-top:8px;max-width:100%;overflow-wrap:anywhere;line-height:1.4}
+.tag-status:empty{display:none}
 .tag-status.ok{color:color-mix(in oklab,var(--pos) 80%,var(--text))}
 .tag-status.err{color:var(--neg)}
 .chips{overscroll-behavior-x:contain}
@@ -790,14 +791,20 @@ details[open] > .disc-sum .disc-chev{transform:rotate(180deg);color:var(--text)}
 .fa-lever b{color:var(--text)}
 
 @media(max-width:760px){
-  .hm-row{grid-template-columns:96px minmax(50px,1fr) 118px;gap:8px;font-size:12px}
+  .hm-row{grid-template-columns:minmax(0,96px) minmax(44px,1fr) minmax(0,112px);gap:8px;font-size:12px}
   .planner-grid,.planner-beds{grid-template-columns:1fr}
   .why-list li{grid-template-columns:minmax(0,1fr) auto;gap:3px 10px}
   .why-list .why-k{grid-row:1;grid-column:1}
   .why-list .why-z{grid-row:1;grid-column:2}
   .why-list .why-v{grid-row:2;grid-column:1 / -1;font-size:12px}
 }
-input:focus-visible,.composer:focus-within{outline:2px solid var(--steps)}
+@media(max-width:520px){
+  .hm-row{grid-template-columns:minmax(0,1fr) auto;gap:5px 10px;font-size:12.5px}
+  .hm-k{grid-row:1;grid-column:1}
+  .hm-v{grid-row:1;grid-column:2}
+  .hm-bar{grid-row:2;grid-column:1 / -1}
+}
+input:focus-visible,.composer:focus-within{outline:2px solid var(--steps);outline-offset:2px}
 .settings .row{gap:14px}
 .coach-page{max-width:900px;margin-inline:auto;width:100%;padding-bottom:20px}
 .chat{max-width:760px;margin:0 auto;width:100%}
@@ -807,7 +814,7 @@ input:focus-visible,.composer:focus-within{outline:2px solid var(--steps)}
 .conn-card h3{font:590 18px var(--sans)}
 .coach-setup{padding:0;background:none}
 .composer{border:1px solid var(--hairline);border-radius:var(--r-card);padding:10px 10px 10px 14px;bottom:16px;transition:border-color 150ms ease}
-.composer:focus-within{outline:none;border-color:color-mix(in oklab,var(--text) 32%,transparent)}
+.composer:focus-within{outline:2px solid var(--steps);outline-offset:2px;border-color:color-mix(in oklab,var(--text) 32%,transparent)}
 .composer textarea{background:none;border:none;min-width:0}
 @media(max-width:1180px){
  :root{--rail:180px;--gap:14px;--pad:18px}

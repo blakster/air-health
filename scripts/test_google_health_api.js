@@ -263,6 +263,22 @@ async function run() {
     await assert.rejects(() => conn2.handleCallback({ code: 'other-code', state: stOther }), (e) => e.code === 'account_mismatch');
     assert.equal(conn.info().email, 'testuser@example.com', 'rejected account switch must not overwrite saved grant');
 
+    // Account switch after clear + Account A resync must STILL rebind Account A and block Account B!
+    hasReal = false;
+    boundAccount = null;
+    clearGen++;
+    conn.pauseAutoSync();
+    assert.equal(conn.info().autoSyncPaused, true, 'pauseAutoSync must pause background sync');
+    // Account A resyncs into empty storage: must rebind boundAccount to sub-user-1 and resume auto-sync.
+    const resyncA = await conn.sync({ days: 2, intradayDays: 0 });
+    assert.equal(resyncA.ok, true);
+    assert.equal(boundAccount && boundAccount.sub, 'sub-user-1', 'resync after clear must rebind account ownership');
+    assert.equal(conn.info().autoSyncPaused, false, 'explicit sync resumes autoSyncPaused');
+    hasReal = true;
+    // Now Account B tries to authorize -> MUST be rejected with account_mismatch!
+    const { state: stBAfterResync } = conn2.authUrl({ reqOrigin: 'https://example.ts.net', forceConsent: true });
+    await assert.rejects(() => conn2.handleCallback({ code: 'other-code-2', state: stBAfterResync }), (e) => e.code === 'account_mismatch');
+
     // Account switch after data cleared must NOT retain previous user's refresh token
     hasReal = false;
     boundAccount = null;
@@ -292,7 +308,8 @@ async function run() {
     await assert.rejects(() => connNoRefresh.handleCallback({ code: 'no-ref', state: stNoRef }), (e) => e.code === 'auth_revoked');
     void st2;
 
-    // Partial metric failure must NOT advance lastSyncAt and must return ok: false, partial: true
+    // Partial metric failure on a 90-day sleep sync must preserve the full 90-day failed window,
+    // NOT advance lastSyncAt, and retry the full 90-day sleep window even on a 14-day follow-up sync.
     const prevSyncAt = conn.info().lastSyncAt;
     nowMs += 3600 * 1000;
     const connPartial = gh.createConnector({
@@ -311,11 +328,39 @@ async function run() {
       hasRealData: () => hasReal,
       getClearGeneration: () => clearGen,
     });
-    const partialRes = await connPartial.sync({ days: 2, intradayDays: 0 });
+    const partialRes = await connPartial.sync({ days: 90, intradayDays: 0 });
     assert.equal(partialRes.ok, false);
     assert.equal(partialRes.partial, true);
     assert.equal(connPartial.info().lastSyncAt, prevSyncAt, 'partial failure must not advance lastSyncAt');
     assert.ok(connPartial.info().failedSync && connPartial.info().failedSync.metrics.includes('sleep'));
+    const failedWin = connPartial.info().failedSync.windows && connPartial.info().failedSync.windows.sleep;
+    assert.ok(failedWin && failedWin.fromDay <= '2026-06-20', `expected ~90-day failed sleep window, got ${JSON.stringify(failedWin)}`);
+
+    // Follow-up 14-day sync must expand sleep query back to the failed 90-day start date, then clear failedSync.
+    let retrySleepUrl = '';
+    const connRetry = gh.createConnector({
+      dataDir: tmp,
+      fetch: async (url, opts) => {
+        if (String(url).includes('/sleep/dataPoints?')) retrySleepUrl = String(url);
+        return mockFetch(url, opts);
+      },
+      now: () => nowMs + 60000,
+      sleep: async () => {},
+      env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+      mergeReal: () => {},
+      saveIntraday: () => 0,
+      getAccount: () => boundAccount,
+      setAccount: (a) => { boundAccount = a; },
+      hasRealData: () => hasReal,
+      getClearGeneration: () => clearGen,
+    });
+    const retryRes = await connRetry.sync({ days: 14, intradayDays: 0 });
+    assert.equal(retryRes.ok, true);
+    const filterParam = new URL(retrySleepUrl).searchParams.get('filter') || '';
+    const mStart = filterParam.match(/>=\s*"([^"]+)"/);
+    assert.ok(mStart, `expected sleep start timestamp in ${filterParam}`);
+    assert.ok(Date.parse(mStart[1]) <= Date.parse(`${failedWin.fromDay}T00:00:00Z`), `expected retry sleep query to start at/before ${failedWin.fromDay} IST, got ${mStart[1]}`);
+    assert.equal(connRetry.info().failedSync, null, 'successful retry must clear failedSync');
 
     // Mid-sync clear-data aborts merge cleanly
     let mergedAfterClear = false;

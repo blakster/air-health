@@ -59,17 +59,23 @@ function makeDay(date, overrides = {}) {
   assert.equal(afterRow.recovery, beforeRow.recovery, 'historical recovery changed when future nights were added');
 }
 
-// 2) Sleep debt strictly enforces the 14-night rolling cutoff.
+// 2) Sleep debt strictly enforces the 14-night rolling cutoff (discriminating fixture:
+//    one 180-min night followed by 14 missing nights yields 0 debt, whereas unbounded EWMA keeps ~15 min).
 {
   const days = {};
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 15; i++) {
     const d = isoDate('2026-02-01', i);
-    // Severe deprivation in days 0..9, full surplus sleep in days 10..24.
-    days[d] = makeDay(d, { sleep_minutes: i < 10 ? 220 : 480 });
+    days[d] = makeDay(d, {
+      sleep_minutes: i === 0 ? 180 : null,
+      sleep_deep: i === 0 ? 30 : null,
+      sleep_light: i === 0 ? 110 : null,
+      sleep_rem: i === 0 ? 40 : null,
+      sleep_wake: i === 0 ? 15 : null,
+    });
   }
   const res = analytics.build({ isSample: false, days, sleep: [], tags: {} }, { stepGoal: 10000, sleepGoalMinutes: 450 });
   const lastRow = res.rows[res.rows.length - 1];
-  assert.equal(lastRow.sleep_debt, 0, 'sleep deficit older than 14 nights must not linger in 14-night sleep debt');
+  assert.equal(lastRow.sleep_debt, 0, 'sleep deficit from 14 nights ago must drop to 0 on the 15th day');
 }
 
 // 3) Missing habit logs are unknown (excluded), NOT negative ("no") observations.
@@ -101,31 +107,41 @@ function makeDay(date, overrides = {}) {
   assert.ok(caff.delta < -10, `expected strong negative delta, got ${caff.delta}`);
 }
 
-// 4) Corrupt store.json must NOT silently reset to blank or overwrite original on read failure.
+// 4) Corrupt store.json (broken JSON OR invalid nested schema like real.days: []) must NOT silently reset,
+//    must preserve original untouched, must write mode 0600 backup, and must deduplicate repeated reads.
 {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-corrupt-'));
   try {
     const storeFile = path.join(tmp, 'store.json');
     fs.writeFileSync(storeFile, '{"version":1,"real":BROKEN_JSON', { mode: 0o600 });
     const out = execFileSync(process.execPath, ['-e', `
+      const assert = require('node:assert/strict');
       const store = require('./lib/store');
-      try {
-        store.load();
-        process.exit(2);
-      } catch (e) {
-        if (e.code !== 'STORE_CORRUPT' || !e.backup) process.exit(3);
-        console.log(e.backup);
-      }
+      let b1, b2;
+      try { store.load(); process.exit(2); } catch (e) { assert.equal(e.code, 'STORE_CORRUPT'); b1 = e.backup; }
+      try { store.load(); process.exit(2); } catch (e) { assert.equal(e.code, 'STORE_CORRUPT'); b2 = e.backup; }
+      assert.equal(b1, b2, 'repeated corrupt reads must deduplicate backup file');
+      console.log(b1);
     `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmp }, encoding: 'utf8' }).trim();
     assert.ok(fs.existsSync(out), 'corrupt backup file must exist');
     assert.equal(fs.readFileSync(storeFile, 'utf8'), '{"version":1,"real":BROKEN_JSON', 'original corrupt store.json must remain untouched');
     assert.equal(fs.statSync(out).mode & 0o777, 0o600, 'backup file must be mode 0600');
+    const backups = fs.readdirSync(tmp).filter((f) => f.includes('.corrupt.'));
+    assert.equal(backups.length, 1, 'must not create duplicate corrupt backups on repeated reads');
+
+    // Valid JSON with invalid nested schema (real.days: []) must also be rejected as STORE_CORRUPT.
+    fs.writeFileSync(storeFile, JSON.stringify({ version: 1, active: 'real', real: { days: [], sleep: [] }, settings: {}, tags: {} }), { mode: 0o600 });
+    execFileSync(process.execPath, ['-e', `
+      const assert = require('node:assert/strict');
+      const store = require('./lib/store');
+      assert.throws(() => store.load(), (e) => e.code === 'STORE_CORRUPT');
+    `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmp }, stdio: 'inherit' });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
 
-// 5) Sample mode isolation + complete clearReal() erasure of tags and account binding.
+// 5) Sample mode isolation + complete clearReal() erasure + HTTP server sample sanitization & 409 guards.
 {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-iso-'));
   try {
@@ -143,9 +159,11 @@ function makeDay(date, overrides = {}) {
       assert.equal(store.active().isSample, true);
       assert.deepEqual(store.active().tags, {});
 
-      // Clear real wipes real data, real tags, and account binding.
+      // Clear real wipes real data, real tags, and account binding, and increments clearGen.
+      const prevGen = store.getClearGeneration();
       store.clearReal();
       assert.equal(store.getAccount(), null);
+      assert.equal(store.getClearGeneration(), prevGen + 1);
       assert.deepEqual(store.load().tags, {});
       assert.deepEqual(store.load().real.days, {});
     `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmp }, stdio: 'inherit' });
@@ -154,4 +172,86 @@ function makeDay(date, overrides = {}) {
   }
 }
 
-console.log('OK: prior-only recovery, 14-night debt cutoff, tri-state habits, corrupt-store preservation & sample isolation');
+// 6) End-to-end HTTP server checks: sample dashboard strips PII, /api/status returns personal settings,
+//    stale cross-dataset check-in returns 409, and clear-real pauses Google auto-sync.
+async function testServerIsolation() {
+  const { spawn } = require('node:child_process');
+  const net = require('node:net');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-srv-'));
+  const port = await new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+    s.on('error', reject);
+  });
+  const srv = spawn(process.execPath, ['server.js'], {
+    cwd: path.join(__dirname, '..'),
+    env: { PATH: process.env.PATH, HOME: tmp, DATA_DIR: tmp, HOST: '127.0.0.1', PORT: String(port), APP_PASSCODE: 'testpass123', GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+    stdio: 'pipe',
+  });
+  try {
+    const base = `http://127.0.0.1:${port}`;
+    for (let i = 0; i < 40; i++) {
+      try { const r = await fetch(`${base}/healthz`); if (r.ok) break; } catch {}
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    const loginRes = await fetch(`${base}/api/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ passcode: 'testpass123' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+    const hdr = { cookie, 'content-type': 'application/json' };
+
+    // Save personal profile settings while in sample mode.
+    await fetch(`${base}/api/settings`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ displayName: 'PrivateUser', age: 29, sex: 'male', stepGoal: 11000, sleepGoalMinutes: 480 }),
+    });
+
+    // Sample /api/dashboard & /api/export.json must NEVER leak displayName, age, sex, or chronological age.
+    const sampleDash = await (await fetch(`${base}/api/dashboard`, { headers: { cookie } })).json();
+    assert.equal(sampleDash.isSample, true);
+    assert.equal(sampleDash.settings.displayName, 'there');
+    assert.equal(sampleDash.settings.age, null);
+    assert.equal(sampleDash.settings.sex, '');
+    assert.ok(!JSON.stringify(sampleDash).includes('PrivateUser'), 'sample dashboard leaked displayName');
+    const sampleExp = await (await fetch(`${base}/api/export.json`, { headers: { cookie } })).json();
+    assert.equal(sampleExp.settings.displayName, 'there');
+    assert.equal(sampleExp.settings.age, null);
+
+    // /api/status still provides personal settings for the Settings form.
+    const statusRes = await (await fetch(`${base}/api/status`, { headers: { cookie } })).json();
+    assert.equal(statusRes.settings.displayName, 'PrivateUser');
+    assert.equal(statusRes.settings.age, 29);
+
+    // Stale cross-dataset check-in rejected with HTTP 409.
+    const staleDs = await fetch(`${base}/api/day-tag`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ date: '2026-04-01', expectedDataset: 'real', clearGen: sampleDash.status.clearGen, sick: false, habits: { alcohol: true } }),
+    });
+    assert.equal(staleDs.status, 409, 'mismatched expectedDataset must return 409');
+
+    // Clear-real increments clearGen and rejects check-in with old clearGen.
+    const clrRes = await fetch(`${base}/api/clear-real`, { method: 'POST', headers: hdr });
+    assert.equal(clrRes.status, 200);
+    const staleGen = await fetch(`${base}/api/day-tag`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ date: '2026-04-01', expectedDataset: 'sample', clearGen: sampleDash.status.clearGen, sick: false, habits: { alcohol: true } }),
+    });
+    assert.equal(staleGen.status, 409, 'stale clearGen must return 409');
+  } finally {
+    srv.kill('SIGTERM');
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+testServerIsolation().then(() => {
+  console.log('OK: prior-only recovery, 14-night debt cutoff, tri-state habits, corrupt-store preservation, schema validation & sample/dataset isolation');
+}).catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

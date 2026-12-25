@@ -1381,17 +1381,17 @@ function pageToday() {
   const localTag = { sick: !!dayTag.sick, habits: normalizeHabits(dayTag.habits) };
   const habitCount = Object.keys(localTag.habits).length;
   const tagCount = habitCount + (localTag.sick ? 1 : 0);
+  const habitAria = (label, st) => (st === true ? `${label}: Yes (tap for No)` : st === false ? `${label}: No (tap to clear)` : `${label}: Unlogged (tap for Yes)`);
   const chipMarkup = (h) => {
     const st = localTag.habits[h.id];
     const cls = st === true ? ' is-on' : st === false ? ' is-no' : '';
     const mark = st === true ? '<i class="ch-m" aria-hidden="true">✓</i>' : st === false ? '<i class="ch-m" aria-hidden="true">✕</i>' : '';
-    const lbl = st === true ? `${h.label}: Yes` : st === false ? `${h.label}: No` : `${h.label}: Unlogged`;
-    return `<button type="button" class="chip${cls}" data-habit="${esc(h.id)}" data-state="${st === true ? 'yes' : st === false ? 'no' : ''}" aria-label="${esc(lbl)}" aria-pressed="${st === true ? 'true' : st === false ? 'mixed' : 'false'}">${mark}${esc(h.label)}</button>`;
+    return `<button type="button" class="chip${cls}" data-habit="${esc(h.id)}" data-state="${st === true ? 'yes' : st === false ? 'no' : ''}" aria-label="${esc(habitAria(h.label, st))}">${mark}${esc(h.label)}</button>`;
   };
   const checkinHtml = `<details class="card checkin-card"${tagCount ? ' open' : ''}>
     <summary class="disc-sum">
       <span class="disc-title"><b>Day check-in</b><span id="checkinSummary">${localTag.sick ? 'Marked unwell (excluded from baselines)' : (habitCount ? `${habitCount} habit${habitCount === 1 ? '' : 's'} logged` : 'Log habits or exclude an unwell day')}</span></span>
-      <span class="disc-right"><output class="tag-status" id="tagStatus" role="status" aria-live="polite"></output>${tagCount ? `<span class="pill real" id="tagCountPill"><i></i>${tagCount} logged</span>` : '<span class="pill real" id="tagCountPill" hidden><i></i>0 logged</span>'}<svg class="disc-chev" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      <span class="disc-right">${tagCount ? `<span class="pill real" id="tagCountPill"><i></i>${tagCount} logged</span>` : '<span class="pill real" id="tagCountPill" hidden><i></i>0 logged</span>'}<svg class="disc-chev" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
     </summary>
     <div class="disc-body">
       <div class="checkin-head">
@@ -1399,6 +1399,7 @@ function pageToday() {
         <button type="button" class="btn ${localTag.sick ? '' : 'ghost'} why-btn" id="sickToggle" aria-pressed="${localTag.sick ? 'true' : 'false'}">${localTag.sick ? 'Marked unwell (excluded)' : 'Mark unwell / exclude'}</button>
       </div>
       <div class="chips" id="habitTags" style="padding:12px 0 0">${(D.habits || []).map(chipMarkup).join('')}</div>
+      <output class="tag-status" id="tagStatus" role="status" aria-live="polite"></output>
     </div>
   </details>`;
 
@@ -1564,8 +1565,7 @@ function pageToday() {
     b.classList.toggle('is-on', next === true);
     b.classList.toggle('is-no', next === false);
     b.dataset.state = next === true ? 'yes' : next === false ? 'no' : '';
-    b.setAttribute('aria-pressed', next === true ? 'true' : next === false ? 'mixed' : 'false');
-    b.setAttribute('aria-label', next === true ? `${hDef.label}: Yes` : next === false ? `${hDef.label}: No` : `${hDef.label}: Unlogged`);
+    b.setAttribute('aria-label', habitAria(hDef.label, next));
     b.innerHTML = `${next === true ? '<i class="ch-m" aria-hidden="true">✓</i>' : next === false ? '<i class="ch-m" aria-hidden="true">✕</i>' : ''}${esc(hDef.label)}`;
     scheduleTagSave();
   };
