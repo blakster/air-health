@@ -511,6 +511,7 @@ function drawDitherCanvases(root = view, { animate = false } = {}) {
 }
 const NF = {}; const nf = (d) => (NF[d] ||= new Intl.NumberFormat('en-IN', { maximumFractionDigits: d, minimumFractionDigits: 0 }));
 const fmt = (v, d = 0) => (v == null || Number.isNaN(v) ? '—' : nf(d).format(v));
+const plural = (n, one, many = `${one}s`) => `${fmt(n)} ${n === 1 ? one : many}`;
 const compact = (v) => (Math.abs(v) >= 1000 ? `${nf(1).format(v / 1000)}k` : nf(0).format(v));
 const hm = (m) => (m == null ? '—' : `${Math.floor(m / 60)}h ${String(Math.round(m % 60)).padStart(2, '0')}m`);
 const hmSpaced = (m) => (m == null ? '—' : `${Math.floor(m / 60)}\u202fh ${String(Math.round(m % 60)).padStart(2, '0')}\u202fm`);
@@ -1324,18 +1325,18 @@ function pageToday() {
   const hmOpenDefault = !!(hmData && hmData.multiShift);
   const monitorHtml = hmData && hmData.checked > 0 ? `<div class="why-panel hm-panel" id="hmPanel"${hmOpenDefault ? '' : ' hidden'}>
     <div class="why-head"><strong>Health Monitor</strong>
-      <span class="pill ${hmData.allGood ? 'real' : hmData.multiShift ? 'sample' : ''}"><i></i>${hmData.allGood ? `${hmData.inRange} of ${hmData.checked} in personal ±2σ range` : hmData.multiShift ? `Easy day heads-up · ${esc(hmData.shiftedLabels.join(', '))}` : `${hmData.checked - hmData.inRange} of ${hmData.checked} shifted`}</span></div>
+      <span class="pill ${hmData.allGood ? 'real' : hmData.multiShift ? 'sample' : ''}"><i></i>${hmData.allGood ? `${hmData.inRange} of ${hmData.checked} in personal ±2σ range` : hmData.multiShift ? 'Easy day heads-up' : `${hmData.checked - hmData.inRange} of ${hmData.checked} shifted`}</span></div>
     <ul class="hm-list">${hmData.vitals.map((v) => {
       const pct = v.pos != null ? Math.max(4, Math.min(96, v.pos * 100)) : 50;
       const cls = v.status === 'in_range' ? 'ok' : (v.status === 'high' || v.status === 'low') ? 'out' : 'na';
       const rangeTxt = v.low != null && v.high != null ? `${v.low}–${v.high} ${v.unit}` : (v.status === 'calibrating' ? 'Building baseline' : 'No reading');
       return `<li class="hm-row ${cls}">
         <span class="hm-k">${esc(v.label)}</span>
-        <span class="hm-bar" aria-hidden="true">${v.pos != null ? `<i class="hm-dot" style="left:${pct.toFixed(1)}%"></i>` : ''}</span>
+        <span class="hm-bar" aria-hidden="true"><i class="hm-mid"></i>${v.pos != null ? `<i class="hm-dot" style="left:${pct.toFixed(1)}%"></i>` : ''}</span>
         <span class="hm-v"><b>${v.value != null ? `${v.value} ${esc(v.unit)}` : '—'}</b><small>${esc(rangeTxt)}</small></span>
       </li>`;
     }).join('')}</ul>
-    ${hmData.multiShift ? '<p class="note" style="margin:10px 0 0">Two or more vitals shifted beyond your personal range at once. Consider extra rest or hydration — general wellness signal, not a medical diagnosis.</p>' : ''}
+    ${hmData.multiShift ? `<p class="note" style="margin:10px 0 0">${esc(hmData.shiftedLabels.join(' · '))}. Two or more vitals shifted beyond your personal range at once — consider extra rest or hydration (wellness signal, not a medical diagnosis).</p>` : ''}
   </div>` : '';
 
   const normalizeHabits = (raw) => {
@@ -1526,7 +1527,7 @@ function pageOverview() {
   const recLabel = rec ? (rec.recovery_src === 'readiness' ? 'Daily Readiness' : 'Recovery (estimate)') : 'Recovery';
   const c = C();
   view.innerHTML = `
-  <header class="page"><div><p class="dateline">Latest data ${dFull(D.range[1])}</p><h1>Good ${greet()}${D.settings.displayName && D.settings.displayName !== "there" ? `, ${esc(D.settings.displayName)}` : ""}</h1></div>${rangeSeg()}</header>
+  <header class="page"><div><h1>Good ${greet()}${D.settings.displayName && D.settings.displayName !== "there" ? `, ${esc(D.settings.displayName)}` : ""}</h1><p>Latest data ${dFull(D.range[1])}</p></div>${rangeSeg()}</header>
   <section class="report-sheet" aria-label="Last night">
     <p class="lede">${lede(ls, rec, s)}</p>
     <div class="readouts">
@@ -1659,7 +1660,7 @@ function pageActivity() {
   <section class="report-sheet"><div class="readouts r4">
     ${readout('Steps, 7-day average', c.steps, fmt(s.steps.avg7), '', delta(s.steps.avg7, s.steps.prev7, '', true), spark(tail('steps', 30), c.steps, { goal: D.settings.stepGoal }))}
     ${readout('Active minutes, 7-day average', c.steps, fmt(s.active_minutes.avg7), 'min', delta(s.active_minutes.avg7, s.active_minutes.prev7, ' min', true), spark(tail('active_minutes', 30), c.steps))}
-    ${readout('Goal streak', c.ink3, k.current, k.current === 1 ? 'day' : 'days', `Longest <b>${k.longest}</b>. Goal met ${k.hitLast30} of the last ${k.daysLast30} days`)}
+    ${readout('Goal streak', c.ink3, k.current, k.current === 1 ? 'day' : 'days', `Longest <b>${k.longest}</b>. Goal met ${k.hitLast30} of the last ${plural(k.daysLast30, 'day')}`)}
     ${readout('Calories, 7-day average', c.ink3, fmt(s.calories.avg7), D.available.calories ? 'kcal' : '', D.available.calories ? delta(s.calories.avg7, s.calories.prev7, '', true) : 'Not in this data', D.available.calories ? spark(tail('calories', 30), c.ink3) : '')}
   </div></section>
   <div class="grid g2">
@@ -1668,8 +1669,8 @@ function pageActivity() {
     <div class="card"><h3>Active minutes ${legend([['', c.steps, 'Very active'], ['', alpha(c.steps, 0.4), 'Fairly active']])}</h3><div class="chart"><canvas id="a2"></canvas></div><p class="note">WHO guideline: 150–300 minutes of moderate activity a week, about 22–43 a day.</p></div>
     <div class="card"><h3>Weekly averages <small>Steps per day</small></h3><div class="chart sm"><canvas id="a3"></canvas></div></div>
     <div class="card"><h3>Calories burned</h3>${D.available.calories ? '<div class="chart sm"><canvas id="a4"></canvas></div>' : '<p class="calm">Calories are not in this data.</p>'}</div>
-    ${D.exercises && D.exercises.length ? `<div class="card"><h3>Recent workouts <small>${D.exercises.length} logged</small></h3><div class="tablewrap"><table><thead><tr><th>Date</th><th>Activity</th><th class="num">Duration</th><th class="num">Distance</th><th class="num">Calories</th></tr></thead><tbody>
-      ${D.exercises.slice(-8).reverse().map((ex) => `<tr><td>${dShort(ex.date)}</td><td>${esc(ex.name || ex.type)}</td><td class="num">${ex.duration_min} min</td><td class="num">${ex.distance_km != null ? `${fmt(ex.distance_km, 2)} km` : '—'}</td><td class="num">${ex.calories != null ? `${fmt(ex.calories)} kcal` : '—'}</td></tr>`).join('')}</tbody></table></div></div>` : ''}
+    ${D.exercises && D.exercises.length ? `<div class="card"><h3>Recent workouts <small>${plural(D.exercises.length, 'session')} logged</small></h3><div class="tablewrap"><table><thead><tr><th>Date</th><th>Activity</th><th class="num">Duration</th><th class="num">Distance</th><th class="num">Calories</th></tr></thead><tbody>
+      ${D.exercises.slice(-8).reverse().map((ex) => { const nm = ex.name || ex.type || 'Workout'; return `<tr><td>${dShort(ex.date)}</td><td class="workout-name" title="${esc(nm)}">${esc(nm)}</td><td class="num">${fmt(ex.duration_min)} min</td><td class="num">${ex.distance_km != null ? `${fmt(ex.distance_km, 2)} km` : '—'}</td><td class="num">${ex.calories != null ? `${fmt(ex.calories)} kcal` : '—'}</td></tr>`; }).join('')}</tbody></table></div></div>` : ''}
     <div class="card"><h3>Week by week</h3><div class="tablewrap"><table><thead><tr><th>Week of</th><th class="num">Steps a day</th><th class="num">Active min a day</th><th class="num">Sleep</th></tr></thead><tbody>
       ${D.weekly.slice(-8).reverse().map((w) => `<tr><td>${dShort(w.week)}</td><td class="num">${fmt(w.steps)}</td><td class="num">${fmt(w.active_minutes)}</td><td class="num">${hm(w.sleep_minutes)}</td></tr>`).join('')}</tbody></table></div></div>
   </div>`;
@@ -2199,27 +2200,30 @@ function pageCoach() {
 
 function pageData() {
   const st = D.status;
+  const realDays = st.real && st.real.days ? st.real.days : 0;
+  const realSleep = st.real && Number.isFinite(st.real.sleepSessions) ? st.real.sleepSessions : 0;
+  const realRange = st.real && Array.isArray(st.real.range) && st.real.range.length === 2 ? ` (${dShort(st.real.range[0])} – ${dShort(st.real.range[1])})` : '';
   view.innerHTML = `
-  <header class="page"><div><h1>Settings</h1></div></header>
+  <header class="page"><div><h1>Settings</h1><p>Goals, sync connections, data exports and local storage</p></div></header>
   <div class="grid g2 settings">
     <div class="card"><h3>Goals &amp; profile</h3>
-      <form id="setForm" class="row" style="align-items:flex-end"><label>Display name<br><input name="displayName" type="text" maxlength="40" value="${D.settings.displayName === 'there' ? '' : esc(D.settings.displayName || '')}" placeholder="Optional" style="width:140px;margin-top:6px"></label>
-      <label>Daily step goal<br><input name="stepGoal" type="number" inputmode="numeric" min="1000" step="500" value="${D.settings.stepGoal}" style="width:130px;margin-top:6px"></label>
-      <label>Sleep goal (hrs)<br><input name="sleepH" type="number" inputmode="decimal" min="4" max="12" step="0.25" value="${D.settings.sleepGoalMinutes / 60}" style="width:110px;margin-top:6px"></label>
-      <label>Age<br><input name="age" type="number" inputmode="numeric" min="13" max="100" value="${D.settings.age || ''}" placeholder="Optional" style="width:92px;margin-top:6px"></label>
-      <label>Sex<br><select name="sex" class="set-sel" style="width:112px;margin-top:6px"><option value="">Optional</option><option value="male"${D.settings.sex === 'male' ? ' selected' : ''}>Male</option><option value="female"${D.settings.sex === 'female' ? ' selected' : ''}>Female</option></select></label>
-      <button class="btn">Save goals</button><output id="goalStatus" role="status"></output></form>
-      <h4>Recent imports</h4>${st.real.imports.length ? `<div class="tablewrap"><table><tbody>${st.real.imports.slice().reverse().map((i) => `<tr><td>${new Date(i.at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST</td><td class="num">${i.source === 'health-connect' ? `Phone sync, ${i.days} days` : i.source === 'google-health-api' ? `Google Health API, ${i.days} days` : `${i.days} days, ${i.files} file${i.files === 1 ? '' : 's'}`}</td></tr>`).join('')}</tbody></table></div>` : '<p class="calm">None yet.</p>'}
+      <form id="setForm" class="set-fields"><label class="f-wide">Display name<input name="displayName" type="text" maxlength="40" value="${D.settings.displayName === 'there' ? '' : esc(D.settings.displayName || '')}" placeholder="Optional"></label>
+      <label>Daily step goal<input name="stepGoal" type="number" inputmode="numeric" min="1000" step="500" value="${D.settings.stepGoal}"></label>
+      <label>Sleep goal (hrs)<input name="sleepH" type="number" inputmode="decimal" min="4" max="12" step="0.25" value="${D.settings.sleepGoalMinutes / 60}"></label>
+      <label>Age<input name="age" type="number" inputmode="numeric" min="13" max="100" value="${D.settings.age || ''}" placeholder="Optional"></label>
+      <label>Sex<select name="sex" class="set-sel"><option value="">Optional</option><option value="male"${D.settings.sex === 'male' ? ' selected' : ''}>Male</option><option value="female"${D.settings.sex === 'female' ? ' selected' : ''}>Female</option></select></label>
+      <div class="row" style="flex-basis:100%"><button class="btn">Save goals</button><output id="goalStatus" role="status"></output></div></form>
+      <h4>Recent imports</h4>${st.real && st.real.imports && st.real.imports.length ? `<div class="tablewrap"><table><tbody>${st.real.imports.slice().reverse().map((i) => `<tr><td>${new Date(i.at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST</td><td class="num">${i.source === 'health-connect' ? `Phone sync, ${plural(i.days || 0, 'day')}` : i.source === 'google-health-api' ? `Google Health API, ${plural(i.days || 0, 'day')}` : `${plural(i.days || 0, 'day')}, ${plural(i.files || 0, 'file')}`}</td></tr>`).join('')}</tbody></table></div>` : '<p class="calm">None yet.</p>'}
     </div>
     <div class="card" id="ghCard"><h3>Google Health API (live sync)</h3><p class="calm">Loading…</p></div>
     <div class="card"><h3>Showing now ${D.isSample ? '<span class="pill sample"><i></i>Sample data</span>' : '<span class="pill real"><i></i>Your data</span>'}</h3>
-      <p style="margin:0 0 14px">${st.real.days ? `Your uploaded data covers <b>${st.real.days}</b> days (${dShort(st.real.range[0])} – ${dShort(st.real.range[1])}) and ${st.real.sleepSessions} sleep ${st.real.sleepSessions === 1 ? 'session' : 'sessions'}.` : 'No export uploaded yet, so the dashboards show generated <b>sample data</b>.'}</p>
-      ${st.real.days ? `<div class="row"><button type="button" class="btn ghost" id="toggleSrc">${D.isSample ? 'Show my data' : 'Show sample data'}</button><a class="btn ghost" href="/api/export.csv" download>Export CSV</a><a class="btn ghost" href="/api/export.json" download>Export JSON</a><button type="button" class="btn danger" id="clearReal">Delete uploaded data</button></div>` : `<div class="row"><a class="btn ghost" href="/api/export.csv" download>Export CSV</a><a class="btn ghost" href="/api/export.json" download>Export JSON</a></div>`}
+      <p style="margin:0 0 14px">${realDays ? `Your uploaded data covers <b>${plural(realDays, 'day')}</b>${realRange} and ${plural(realSleep, 'sleep session')}.` : 'No export uploaded yet, so the dashboards show generated <b>sample data</b>.'}</p>
+      ${realDays ? `<div class="row"><button type="button" class="btn ghost" id="toggleSrc">${D.isSample ? 'Show my data' : 'Show sample data'}</button><a class="btn ghost" href="/api/export.csv" download>Export CSV</a><a class="btn ghost" href="/api/export.json" download>Export JSON</a><button type="button" class="btn danger" id="clearReal">Delete uploaded data</button></div>` : `<div class="row"><a class="btn ghost" href="/api/export.csv" download>Export CSV</a><a class="btn ghost" href="/api/export.json" download>Export JSON</a></div>`}
       <h4>Sources</h4><div class="sources">${D.sources.map((s) => `<div class="s"><span><b>${esc(s.label)}</b><small>${esc(s.note)}</small></span>${s.available ? '<span class="pill real"><i></i>Ready</span>' : '<span class="pill">Planned</span>'}</div>`).join('')}</div>
     </div>
     <div class="card"><h3>Upload export</h3>
       <div class="drop" id="drop"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/></svg><p><b>Drop your Takeout .zip here</b><br>or the extracted <code>Takeout</code> folder, or individual JSON and CSV files</p>
-        <div class="row" style="justify-content:center"><label class="btn" style="color:var(--on-accent)">Choose files<input type="file" id="fileIn" multiple accept=".zip,.json,.csv" hidden></label><label class="btn ghost">Choose folder<input type="file" id="dirIn" webkitdirectory multiple hidden></label></div></div>
+        <div class="row" style="justify-content:center"><label class="btn">Choose files<input type="file" id="fileIn" multiple accept=".zip,.json,.csv" hidden></label><label class="btn ghost">Choose folder<input type="file" id="dirIn" webkitdirectory multiple hidden></label></div></div>
       <div id="upStatus" class="note" role="status"></div><pre class="report" id="upReport" style="display:none"></pre>
       <p class="note">Files are parsed on this server. Results go to <code>data/store.json</code>, and the latest raw export is kept privately in <code>data/takeout-raw/</code> so it can be re-read. Uploading again merges new days in.</p>
     </div>
