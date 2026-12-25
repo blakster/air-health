@@ -337,8 +337,11 @@ async function testServerIsolation() {
     }
     throw new Error('Could not bind test server after 5 attempts');
   }
-  const { srv, base } = await startServerWithRetry();
+  let srv = null;
   try {
+    const started = await startServerWithRetry();
+    srv = started.srv;
+    const base = started.base;
     const loginRes = await fetch(`${base}/api/login`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -434,7 +437,7 @@ async function testServerIsolation() {
     });
     assert.equal(staleGen.status, 409, 'stale clearGen must return 409');
   } finally {
-    srv.kill('SIGTERM');
+    if (srv) srv.kill('SIGTERM');
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
