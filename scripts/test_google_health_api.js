@@ -449,13 +449,20 @@ async function run() {
       });
       await assert.rejects(() => connDbl401.sync({ days: 2, intradayDays: 0 }), (e) => e.code === 'auth_revoked');
       assert.equal(connDbl401.info().revoked, true, 'double 401 after refresh rotation must revoke account');
-      // 4) Legacy pre-OIDC auth file (missing `sub`, already had `lastSyncAt`, unowned store) seamlessly backfills `sub` via userinfo.
+      // 4) Legacy pre-OIDC auth file (missing `sub`, never cleared clearGen=0, matching verified email) backfills `sub` via userinfo,
+      //    while missing email, clear during userinfo, post-clear Takeout, and swapped legacy grants are all safely rejected.
       {
-        const legacySaved = { ...beforeSwap };
-        delete legacySaved.sub;
-        delete legacySaved.grantId;
-        legacySaved.lastSyncAt = new Date(nowMs - 3600 * 1000).toISOString();
-        fs.writeFileSync(authPath, JSON.stringify(legacySaved), { mode: 0o600 });
+        const makeLegacy = (extra = {}) => {
+          const obj = { ...beforeSwap, lastSyncAt: new Date(nowMs - 3600 * 1000).toISOString(), ...extra };
+          delete obj.sub;
+          delete obj.grantId;
+          delete obj.connectedAt;
+          delete obj.legacyOwnershipCleared;
+          return obj;
+        };
+
+        // 4a) Happy path: never-cleared (clearGen=0) legacy grant with matching verified email migrates cleanly.
+        fs.writeFileSync(authPath, JSON.stringify(makeLegacy()), { mode: 0o600 });
         let legacyBound = null;
         const connLegacySub = gh.createConnector({
           dataDir: tmp,
@@ -473,7 +480,7 @@ async function run() {
           getAccount: () => legacyBound,
           setAccount: (a) => { legacyBound = a; },
           hasRealData: () => true,
-          getClearGeneration: () => clearGen,
+          getClearGeneration: () => 0,
         });
         const migRes = await connLegacySub.sync({ days: 2, intradayDays: 0 });
         assert.equal(migRes.ok, true, 'legacy pre-OIDC grant must backfill sub via userinfo instead of failing with no_id_token');
@@ -481,6 +488,114 @@ async function run() {
         const migratedAuth = JSON.parse(fs.readFileSync(authPath, 'utf8'));
         assert.equal(migratedAuth.sub, 'sub-user-1');
         assert.ok(migratedAuth.grantId, 'legacy migration must assign grantId');
+
+        // 4b) Missing email in userinfo must be rejected AND persist account_mismatch in lastError (not stale no_id_token).
+        fs.writeFileSync(authPath, JSON.stringify(makeLegacy({ lastError: 'no_id_token' })), { mode: 0o600 });
+        let boundMissing = null;
+        const connMissingEmail = gh.createConnector({
+          dataDir: tmp,
+          fetch: async (url) => {
+            if (String(url) === 'https://openidconnect.googleapis.com/v1/userinfo') {
+              return jsonRes({ sub: 'sub-user-2', email_verified: true });
+            }
+            return jsonRes({ dataPoints: [] });
+          },
+          now: () => nowMs,
+          sleep: async () => {},
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+          getAccount: () => boundMissing,
+          setAccount: (a) => { boundMissing = a; },
+          hasRealData: () => true,
+          getClearGeneration: () => 0,
+        });
+        await assert.rejects(() => connMissingEmail.sync({ days: 2, intradayDays: 0 }), (e) => e.code === 'account_mismatch');
+        assert.equal(boundMissing, null, 'missing email must never bind ownership');
+        assert.equal(connMissingEmail.info().lastError, 'account_mismatch', 'backfill failure must update lastError');
+
+        // 4c) Clear during userinfo lookup must abort cleanly without binding ownership or clearing autoSyncPaused.
+        fs.writeFileSync(authPath, JSON.stringify(makeLegacy()), { mode: 0o600 });
+        let clearDuringGen = 0;
+        let boundDuringClear = null;
+        let releaseUi;
+        const uiGate = new Promise((r) => { releaseUi = r; });
+        const connClearUi = gh.createConnector({
+          dataDir: tmp,
+          fetch: async (url, opts) => {
+            if (String(url) === 'https://openidconnect.googleapis.com/v1/userinfo') {
+              await uiGate;
+              return jsonRes({ sub: 'sub-user-1', email: 'testuser@example.com', email_verified: true });
+            }
+            return mockFetch(url, opts);
+          },
+          now: () => nowMs,
+          sleep: async () => {},
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+          mergeReal: () => { throw new Error('must not merge after clear during userinfo'); },
+          getAccount: () => boundDuringClear,
+          setAccount: (a) => { boundDuringClear = a; },
+          hasRealData: () => false,
+          getClearGeneration: () => clearDuringGen,
+        });
+        const pUiClear = connClearUi.sync({ days: 2, intradayDays: 0 });
+        await new Promise((r) => setTimeout(r, 15));
+        clearDuringGen = 1;
+        connClearUi.pauseAutoSync();
+        releaseUi();
+        const uiClearRes = await pUiClear;
+        assert.equal(uiClearRes.aborted, true, 'clear during userinfo must abort sync');
+        assert.equal(boundDuringClear, null, 'clear during userinfo must not bind ownership');
+        assert.equal(connClearUi.info().autoSyncPaused, true, 'clear during userinfo must keep autoSyncPaused');
+
+        // 4d) Post-clear unrelated Takeout data (clearGen > 0) must reject legacy sync ownership claim!
+        fs.writeFileSync(authPath, JSON.stringify(makeLegacy()), { mode: 0o600 });
+        let boundPostClear = null;
+        const connPostClear = gh.createConnector({
+          dataDir: tmp,
+          fetch: async (url, opts) => {
+            if (String(url) === 'https://openidconnect.googleapis.com/v1/userinfo') {
+              return jsonRes({ sub: 'sub-user-1', email: 'testuser@example.com', email_verified: true });
+            }
+            return mockFetch(url, opts);
+          },
+          now: () => nowMs,
+          sleep: async () => {},
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+          getAccount: () => boundPostClear,
+          setAccount: (a) => { boundPostClear = a; },
+          hasRealData: () => true,
+          getClearGeneration: () => 1,
+        });
+        await assert.rejects(() => connPostClear.sync({ days: 2, intradayDays: 0 }), (e) => e.code === 'account_mismatch');
+        assert.equal(boundPostClear, null, 'post-clear legacy sync must not claim unrelated imported data');
+
+        // 4e) Replacing legacy grant A (no sub/grantId/connectedAt) with legacy grant B during delayed userinfo 401 must NOT refresh or revoke B.
+        fs.writeFileSync(authPath, JSON.stringify(makeLegacy({ refreshToken: 'ref-leg-a' })), { mode: 0o600 });
+        let releaseLeg401;
+        const leg401Gate = new Promise((r) => { releaseLeg401 = r; });
+        let legBRefresh = 0;
+        const connLeg401 = gh.createConnector({
+          dataDir: tmp,
+          fetch: async (url) => {
+            const u = String(url);
+            if (u === 'https://oauth2.googleapis.com/token') { legBRefresh++; return jsonRes({ error: 'invalid_grant' }, 400); }
+            if (u === 'https://openidconnect.googleapis.com/v1/userinfo') { await leg401Gate; return jsonRes({}, 401); }
+            return jsonRes({});
+          },
+          now: () => nowMs,
+          sleep: async () => {},
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+          getAccount: () => null,
+          setAccount: () => {},
+          hasRealData: () => false,
+          getClearGeneration: () => 0,
+        });
+        const pLeg401 = connLeg401.sync({ days: 2, intradayDays: 0 });
+        await new Promise((r) => setTimeout(r, 15));
+        fs.writeFileSync(authPath, JSON.stringify(makeLegacy({ email: 'other@example.com', refreshToken: 'ref-leg-b' })), { mode: 0o600 });
+        releaseLeg401();
+        await assert.rejects(() => pLeg401, (e) => e.code === 'auth_changed');
+        assert.equal(legBRefresh, 0, 'legacy grant swap during userinfo 401 must not refresh or revoke grant B');
+        assert.equal(connLeg401.info().revoked, false, 'grant B must remain unrevoked');
       }
       fs.writeFileSync(authPath, JSON.stringify(beforeSwap), { mode: 0o600 });
     }
