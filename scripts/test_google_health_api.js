@@ -124,7 +124,16 @@ async function run() {
     let savedIntraday = null;
     let force401Once = true;
     let revokeCalled = false;
+    let pairedRetryAuth = null;
     const calls = [];
+    const KNOWN_LIST_TYPES = new Set([
+      'daily-resting-heart-rate', 'daily-heart-rate-variability', 'daily-oxygen-saturation',
+      'daily-respiratory-rate', 'daily-sleep-temperature-derivations', 'daily-vo2-max',
+      'run-vo2-max', 'daily-heart-rate-zones', 'sleep', 'exercise', 'heart-rate', 'steps',
+    ]);
+    const KNOWN_ROLLUP_TYPES = new Set([
+      'steps', 'total-calories', 'distance', 'active-zone-minutes', 'active-minutes', 'sedentary-period',
+    ]);
 
     const mockFetch = async (url, opts = {}) => {
       const u = String(url);
@@ -153,6 +162,7 @@ async function run() {
       }
       if (u.startsWith('https://health.googleapis.com/v4/users/me/pairedDevices')) {
         if (force401Once) { force401Once = false; return jsonRes({ error: { status: 'UNAUTHENTICATED' } }, 401); }
+        pairedRetryAuth = opts?.headers?.authorization || null;
         return jsonRes({ pairedDevices: [{ displayName: 'Fitbit Air' }] });
       }
       if (u.includes('/daily-resting-heart-rate/dataPoints?')) {
@@ -178,8 +188,11 @@ async function run() {
           dataPoints: [{ dataSource: { platform: 'FITBIT' }, heartRate: { sampleTime: { physicalTime: '2026-09-12T03:00:00Z' }, beatsPerMinute: 68 } }],
         });
       }
-      if (u.includes(':dailyRollUp')) return jsonRes({ rollupDataPoints: [] });
-      return jsonRes({ dataPoints: [] });
+      const mRollup = u.match(/\/dataTypes\/([^/]+)\/dataPoints:dailyRollUp$/);
+      if (mRollup && KNOWN_ROLLUP_TYPES.has(mRollup[1])) return jsonRes({ rollupDataPoints: [] });
+      const mList = u.match(/\/dataTypes\/([^/]+)\/dataPoints\?/);
+      if (mList && KNOWN_LIST_TYPES.has(mList[1])) return jsonRes({ dataPoints: [] });
+      throw new Error(`Unexpected mockFetch URL: ${u}`);
     };
 
     let boundAccount = null;
@@ -225,6 +238,7 @@ async function run() {
     // Sync triggers 401 refresh retry, merges daily/sleep/rollup/intraday
     const res = await conn.sync({ days: 2, intradayDays: 1 });
     assert.equal(res.ok, true);
+    assert.equal(pairedRetryAuth, 'Bearer tok-refreshed', '401 retry must carry refreshed Bearer token');
     assert.equal(res.report.pairedDevices, 'some');
     assert.equal(merged.meta.source, 'google-health-api');
     assert.equal(merged.parsed.days['2026-09-12'].resting_hr, 59.5);
@@ -739,6 +753,7 @@ async function run() {
     let retrySleepUrl = '';
     const connRetry = gh.createConnector({
       dataDir: tmp,
+      tz: 'Asia/Kolkata',
       fetch: async (url, opts) => {
         if (String(url).includes('/sleep/dataPoints?')) retrySleepUrl = String(url);
         return mockFetch(url, opts);
@@ -758,7 +773,7 @@ async function run() {
     const filterParam = new URL(retrySleepUrl).searchParams.get('filter') || '';
     const mStart = filterParam.match(/>=\s*"([^"]+)"/);
     assert.ok(mStart, `expected sleep start timestamp in ${filterParam}`);
-    assert.ok(Date.parse(mStart[1]) <= Date.parse(`${failedWin.fromDay}T00:00:00Z`), `expected retry sleep query to start at/before ${failedWin.fromDay} IST, got ${mStart[1]}`);
+    assert.ok(Date.parse(mStart[1]) <= Date.parse(`${failedWin.fromDay}T00:00:00+05:30`), `expected retry sleep query to start at/before ${failedWin.fromDay} IST, got ${mStart[1]}`);
     assert.equal(connRetry.info().failedSync, null, 'successful retry must clear failedSync');
 
     // Mid-sync clear-data aborts merge cleanly
@@ -794,10 +809,15 @@ async function run() {
       let mergedDays = {};
       let stepsRollupCalls = 0;
       let stepsRollupPaged = false;
+      const rollupCounts = { distance: 0, 'active-zone-minutes': 0, 'sedentary-period': 0 };
       const connPerf = gh.createConnector({
         dataDir: tmp,
+        tz: 'Asia/Kolkata',
         fetch: async (url, opts) => {
           const u = String(url);
+          for (const rk of Object.keys(rollupCounts)) {
+            if (u.includes(`/dataTypes/${rk}/dataPoints:dailyRollUp`)) rollupCounts[rk]++;
+          }
           if (u.includes('/dataTypes/steps/dataPoints:dailyRollUp')) {
             stepsRollupCalls++;
             const body = JSON.parse(opts.body);
@@ -819,8 +839,8 @@ async function run() {
             // IST is UTC+05:30: add 5.5h + 60s to convert IST midnight UTC string back to YYYY-MM-DD
             const d = startMs ? new Date(startMs + (5.5 * 3600 + 60) * 1000).toISOString().slice(0, 10) : '';
             fetchedHrDays.push(d);
-            // Make 2026-09-02 genuinely empty (non-wear) and all other days have band HR
-            if (d === '2026-09-02') return jsonRes({ dataPoints: [] });
+            // Make 2026-09-08 genuinely empty (non-wear, inside the 14d routine audit window) and all other days have band HR
+            if (d === '2026-09-08') return jsonRes({ dataPoints: [] });
             const sampleIso = new Date(startMs + 8 * 3600 * 1000).toISOString();
             return jsonRes({ dataPoints: [{ dataSource: { platform: 'GOOGLE_FITBIT' }, heartRate: { sampleTime: { physicalTime: sampleIso }, beatsPerMinute: '66' } }] });
           }
@@ -842,6 +862,9 @@ async function run() {
       const r90 = await connPerf.sync({ days: 90, intradayDays: 90 });
       assert.equal(r90.ok, true);
       assert.equal(stepsRollupCalls, 2, '90-day steps rollup must use 1×90d chunk (+1 paginated page), not 7×14d chunks');
+      assert.equal(rollupCounts.distance, 1, '90-day distance rollup must use 1×90d chunk');
+      assert.equal(rollupCounts['active-zone-minutes'], 1, '90-day active-zone-minutes rollup must use 1×90d chunk');
+      assert.equal(rollupCounts['sedentary-period'], 1, '90-day sedentary-period rollup must use 1×90d chunk');
       assert.equal(stepsRollupPaged, true, 'dailyRollUp must follow nextPageToken');
       assert.equal(mergedDays['2026-09-12'].steps, 9100, 'page 1 rollup steps must map');
       assert.equal(mergedDays['2026-09-11'].steps, 8200, 'page 2 paginated rollup steps must map');
@@ -855,12 +878,24 @@ async function run() {
       // Routine 15-min auto sync right after: skips fresh overnight metrics & already-covered historical HR!
       let autoReqCount = 0;
       const autoSkippedUrls = [];
+      let emptyDayAttempts = 1; // attempt 1 already happened during r90 for 2026-09-08
+      const extractHrDay = (u) => {
+        const filter = new URL(u).searchParams.get('filter') || '';
+        const m = filter.match(/>=\s*"([^"]+)"/);
+        const startMs = m ? Date.parse(m[1]) : 0;
+        return startMs ? new Date(startMs + (5.5 * 3600 + 60) * 1000).toISOString().slice(0, 10) : '';
+      };
       const connAuto = gh.createConnector({
         dataDir: tmp,
+        tz: 'Asia/Kolkata',
         fetch: async (url, opts) => {
           autoReqCount++;
-          autoSkippedUrls.push(String(url));
-          if (String(url).includes('/dataTypes/heart-rate/dataPoints?')) return jsonRes({ dataPoints: [] });
+          const u = String(url);
+          autoSkippedUrls.push(u);
+          if (u.includes('/dataTypes/heart-rate/dataPoints?')) {
+            if (extractHrDay(u) === '2026-09-08') emptyDayAttempts++;
+            return jsonRes({ dataPoints: [] });
+          }
           return mockFetch(url, opts);
         },
         now: () => nowMs + 15 * 60 * 1000,
@@ -876,18 +911,24 @@ async function run() {
       });
       const rAuto = await connAuto.sync({ days: 7, auto: true });
       assert.equal(rAuto.ok, true);
+      assert.equal(emptyDayAttempts, 2, 'in-range empty historical day 2026-09-08 retried on attempt 2');
       assert.ok(autoReqCount <= 11, `expected routine 15m auto-sync <= 11 requests (down from 21+), got ${autoReqCount}`);
       assert.ok(!autoSkippedUrls.some((u) => u.includes('/daily-resting-heart-rate/')), 'fresh overnight RHR skipped on 15m auto tick');
       assert.ok(!autoSkippedUrls.some((u) => u.includes('/pairedDevices')), 'fresh pairedDevices skipped on 15m auto tick');
 
-      // Bounded retries on empty historical day 2026-09-02 (already attempted 2 times; 3rd hits cap, 4th skips it!).
+      // Bounded retries on in-range empty historical day 2026-09-08 (attempt 3 hits cap, 4th skips it!).
       await connAuto.sync({ days: 7, auto: true }); // attempt 3
-      const fourthUrls = [];
+      assert.equal(emptyDayAttempts, 3, 'in-range empty historical day 2026-09-08 retried on attempt 3');
+      const fourthHrDays = [];
       const connAuto4 = gh.createConnector({
         dataDir: tmp,
+        tz: 'Asia/Kolkata',
         fetch: async (url, opts) => {
-          fourthUrls.push(String(url));
-          if (String(url).includes('/dataTypes/heart-rate/dataPoints?')) return jsonRes({ dataPoints: [] });
+          const u = String(url);
+          if (u.includes('/dataTypes/heart-rate/dataPoints?')) {
+            fourthHrDays.push(extractHrDay(u));
+            return jsonRes({ dataPoints: [] });
+          }
           return mockFetch(url, opts);
         },
         now: () => nowMs + 30 * 60 * 1000,
@@ -902,8 +943,8 @@ async function run() {
         getClearGeneration: () => clearGen,
       });
       await connAuto4.sync({ days: 7, auto: true });
-      assert.ok(!fourthUrls.some((u) => u.includes('2026-09-01T18%3A30%3A00.000Z') || u.includes('2026-09-02')),
-        'empty historical HR day must stop retrying after bounded attempt cap');
+      assert.ok(!fourthHrDays.includes('2026-09-08'),
+        'in-range empty historical HR day 2026-09-08 must stop retrying after 3 attempts');
 
       // Single-flight deduplicated token refresh under concurrent staggered 401s with token rotation!
       let tokenPostCount = 0;
@@ -1005,20 +1046,60 @@ async function run() {
       assert.equal(sixHourStepsFrom, '2026-09-06', '6-hour full 7-day audit must fire after 6h despite intervening 15m ticks');
     }
 
-    // Regression: disconnect during same-grant refresh-token rotation must still clear grant (connected: false)
+    // Regression: disconnect during same-grant refresh-token rotation + legacy sub backfill must revoke BOTH tokens and clear grant
     {
       const tmpDisc = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-disc-rot-'));
       try {
         const authPath = path.join(tmpDisc, 'google-health-auth.json');
         fs.writeFileSync(authPath, JSON.stringify({
           clientId: 'cid', clientSecret: 'csec',
-          sub: 'sub-rot', email: 'rot@example.com', grantId: 'gid-rot-1',
+          sub: null, email: 'rot@example.com', grantId: 'gid-rot-1',
           accessToken: 'at-old', refreshToken: 'rt-1', expiresAt: Math.floor(nowMs / 1000) + 3600,
         }));
         let releaseRevoke;
         const revokeGate = new Promise((r) => { releaseRevoke = r; });
+        const revoked = [];
         const connDisc = gh.createConnector({
           dataDir: tmpDisc,
+          fetch: async (url, opts) => {
+            if (String(url).includes('oauth2.googleapis.com/revoke')) {
+              const tok = new URLSearchParams(String(opts?.body || '')).get('token');
+              revoked.push(tok);
+              if (tok === 'rt-1') await revokeGate;
+              return { ok: true, status: 200, text: async () => '{}' };
+            }
+            return { ok: true, status: 200, text: async () => '{}' };
+          },
+          now: () => nowMs,
+          sleep: async () => {},
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+        });
+        const discP = connDisc.disconnect();
+        await new Promise((r) => setTimeout(r, 10));
+        // Simulate same-grant refresh token rotation + legacy sub backfill while revoke is in flight
+        const cur = JSON.parse(fs.readFileSync(authPath, 'utf8'));
+        fs.writeFileSync(authPath, JSON.stringify({ ...cur, sub: 'sub-backfilled', refreshToken: 'rt-2-rotated' }));
+        releaseRevoke();
+        const res = await discP;
+        assert.equal(res.connected, false, 'disconnect must clear grant even if sub backfilled & refreshToken rotated on same grantId');
+        assert.deepEqual(revoked, ['rt-1', 'rt-2-rotated'], 'disconnect must also revoke rotated refresh token on same grant');
+      } finally { fs.rmSync(tmpDisc, { recursive: true, force: true }); }
+    }
+
+    // Regression: disconnect of legacy grant (no grantId/connectedAt) must NOT erase a brand-new OAuth grant reusing refreshToken
+    {
+      const tmpDisc2 = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-disc-legacy-'));
+      try {
+        const authPath = path.join(tmpDisc2, 'google-health-auth.json');
+        fs.writeFileSync(authPath, JSON.stringify({
+          clientId: 'cid', clientSecret: 'csec',
+          email: 'legacy@example.com',
+          accessToken: 'at-old', refreshToken: 'rt-shared', expiresAt: Math.floor(nowMs / 1000) + 3600,
+        }));
+        let releaseRevoke;
+        const revokeGate = new Promise((r) => { releaseRevoke = r; });
+        const connDisc2 = gh.createConnector({
+          dataDir: tmpDisc2,
           fetch: async (url) => {
             if (String(url).includes('oauth2.googleapis.com/revoke')) {
               await revokeGate;
@@ -1030,15 +1111,80 @@ async function run() {
           sleep: async () => {},
           env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
         });
-        const discP = connDisc.disconnect();
+        const discP = connDisc2.disconnect();
         await new Promise((r) => setTimeout(r, 10));
-        // Simulate same-grant refresh token rotation while revoke is in flight
-        const cur = JSON.parse(fs.readFileSync(authPath, 'utf8'));
-        fs.writeFileSync(authPath, JSON.stringify({ ...cur, refreshToken: 'rt-2-rotated' }));
+        // Simulate a brand-new OAuth connection (with fresh grantId) reusing the same refresh token during revoke
+        fs.writeFileSync(authPath, JSON.stringify({
+          clientId: 'cid', clientSecret: 'csec',
+          sub: 'sub-new', email: 'new@example.com', grantId: 'gid-new-oauth',
+          accessToken: 'at-new', refreshToken: 'rt-shared', expiresAt: Math.floor(nowMs / 1000) + 3600,
+        }));
         releaseRevoke();
         const res = await discP;
-        assert.equal(res.connected, false, 'disconnect must still clear grant after same-grant refreshToken rotation');
-      } finally { fs.rmSync(tmpDisc, { recursive: true, force: true }); }
+        assert.equal(res.connected, true, 'legacy disconnect must NOT erase a brand-new OAuth grant that reused refreshToken');
+        assert.equal(res.email, 'new@example.com');
+      } finally { fs.rmSync(tmpDisc2, { recursive: true, force: true }); }
+    }
+
+    // Regression: partial today HR coverage (complete: false) is re-fetched once historical, and pendingHrDates resumes after restart
+    {
+      const tmpCov = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-hr-cov-'));
+      try {
+        const authPath = path.join(tmpCov, 'google-health-auth.json');
+        fs.writeFileSync(authPath, JSON.stringify({
+          clientId: 'cid', clientSecret: 'csec',
+          sub: 'sub-cov', email: 'cov@example.com', grantId: 'gid-cov-1',
+          accessToken: 'at-cov', refreshToken: 'rt-cov', expiresAt: Math.floor(nowMs / 1000) + 86400 * 5,
+        }));
+        const diskHr = new Set();
+        let curNow = nowMs; // 2026-09-12
+        const hrFetched = [];
+        let covAcct = { provider: 'google', sub: 'sub-cov', email: 'cov@example.com' };
+        const makeCovConn = () => gh.createConnector({
+          dataDir: tmpCov,
+          tz: 'Asia/Kolkata',
+          fetch: async (url, opts) => {
+            const u = String(url);
+            if (u.includes('/dataTypes/heart-rate/dataPoints?')) {
+              const filter = new URL(u).searchParams.get('filter') || '';
+              const m = filter.match(/>=\s*"([^"]+)"/);
+              const startMs = m ? Date.parse(m[1]) : 0;
+              const d = startMs ? new Date(startMs + (5.5 * 3600 + 60) * 1000).toISOString().slice(0, 10) : '';
+              hrFetched.push(d);
+              const sampleIso = new Date(startMs + 8 * 3600 * 1000).toISOString();
+              return jsonRes({ dataPoints: [{ dataSource: { platform: 'GOOGLE_FITBIT' }, heartRate: { sampleTime: { physicalTime: sampleIso }, beatsPerMinute: '64' } }] });
+            }
+            return mockFetch(url, opts);
+          },
+          now: () => curNow,
+          sleep: async () => {},
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+          mergeReal: () => {},
+          saveIntraday: (_d, map) => { for (const k of Object.keys(map)) diskHr.add(k); return Object.keys(map).length; },
+          listIntraday: () => [...diskHr].sort(),
+          getAccount: () => covAcct,
+          setAccount: (a) => { covAcct = a; },
+          hasRealData: () => true,
+          getClearGeneration: () => 0,
+        });
+        const c1 = makeCovConn();
+        await c1.sync({ days: 2, intradayDays: 1 }); // fetches only 2026-09-12 (today -> complete: false)
+        const savedAfterDay1 = JSON.parse(fs.readFileSync(authPath, 'utf8'));
+        assert.equal(savedAfterDay1.hrCoverage['2026-09-12'].complete, false, 'today HR must be recorded as incomplete');
+        // Jump 3 days forward (2026-09-15): 2026-09-12 is now historical (outside recent 2d), so it MUST be re-fetched & marked complete!
+        curNow = nowMs + 3 * 86400 * 1000;
+        hrFetched.length = 0;
+        // Also seed an interrupted pendingHrDates entry (2026-08-20) to verify persistence across restart
+        savedAfterDay1.pendingHrDates = ['2026-08-20'];
+        fs.writeFileSync(authPath, JSON.stringify(savedAfterDay1));
+        const c2 = makeCovConn();
+        await c2.sync({ days: 7, auto: true });
+        assert.ok(hrFetched.includes('2026-09-12'), 'incomplete partial today HR day must be re-fetched once historical');
+        assert.ok(hrFetched.includes('2026-08-20'), 'interrupted pendingHrDates must resume automatically on next sync');
+        const savedAfterDay4 = JSON.parse(fs.readFileSync(authPath, 'utf8'));
+        assert.equal(savedAfterDay4.hrCoverage['2026-09-12'].complete, true, 're-fetched historical day must now be marked complete');
+        assert.equal(savedAfterDay4.pendingHrDates, null, 'completed pendingHrDates must clear');
+      } finally { fs.rmSync(tmpCov, { recursive: true, force: true }); }
     }
 
     // Regression: replacement sync joining a canceled background refresh must NOT inherit "aborted"
@@ -1078,7 +1224,7 @@ async function run() {
       } finally { fs.rmSync(tmpRef, { recursive: true, force: true }); }
     }
 
-    // Regression: background double-401 revocation must also mark lastReport.partial = true
+    // Regression: double-401 API revocation (valid token -> 401 -> refresh succeeds -> 401 again) must mark revoked & lastReport.partial = true
     {
       const tmpRev = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-bg-rev-'));
       try {
@@ -1086,20 +1232,39 @@ async function run() {
         fs.writeFileSync(authPath, JSON.stringify({
           clientId: 'cid', clientSecret: 'csec',
           sub: 'sub-rev', email: 'rev@example.com', grantId: 'gid-rev-1',
-          accessToken: 'at-1', refreshToken: 'rt-rev', expiresAt: Math.floor(nowMs / 1000) - 10,
+          accessToken: 'at-valid-1', refreshToken: 'rt-rev', expiresAt: Math.floor(nowMs / 1000) + 3600,
           lastReport: { at: new Date(nowMs).toISOString(), partial: false, errors: {} },
         }));
+        let revAcct = { provider: 'google', sub: 'sub-rev', email: 'rev@example.com' };
+        let tokenRefreshes = 0;
+        let api401s = 0;
         const connRev = gh.createConnector({
           dataDir: tmpRev,
-          fetch: async () => ({ ok: false, status: 400, text: async () => JSON.stringify({ error: 'invalid_grant' }) }),
+          fetch: async (url) => {
+            const u = String(url);
+            if (u === 'https://oauth2.googleapis.com/token') {
+              tokenRefreshes++;
+              return jsonRes({ access_token: `at-valid-refreshed-${tokenRefreshes}`, expires_in: 3600 });
+            }
+            api401s++;
+            return jsonRes({ error: { status: 'UNAUTHENTICATED' } }, 401);
+          },
           now: () => nowMs,
           sleep: async () => {},
           env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+          mergeReal: () => {},
+          saveIntraday: () => 0,
+          getAccount: () => revAcct,
+          setAccount: (a) => { revAcct = a; },
+          hasRealData: () => true,
+          getClearGeneration: () => 0,
         });
-        await assert.rejects(connRev.getAccessToken(), (e) => e && e.code === 'auth_revoked');
+        await assert.rejects(connRev.sync({ days: 2, intradayDays: 0 }), (e) => e && e.code === 'auth_revoked');
+        assert.ok(tokenRefreshes >= 1, 'double-401 test must exercise token refresh between API 401s');
+        assert.ok(api401s >= 2, 'double-401 test must hit API 401 before and after refresh');
         const infoRev = connRev.info();
         assert.equal(infoRev.revoked, true);
-        assert.equal(infoRev.lastReport.partial, true, 'revocation must set lastReport.partial = true');
+        assert.equal(infoRev.lastReport.partial, true, 'double-401 revocation must set lastReport.partial = true');
       } finally { fs.rmSync(tmpRev, { recursive: true, force: true }); }
     }
 

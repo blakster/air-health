@@ -1,27 +1,63 @@
 'use strict';
 // Offline smoke test. Playwright serves only bundled assets and synthetic API responses.
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { chromium } = require('playwright-core');
 const { generateSample } = require('../lib/sample');
 const { build } = require('../lib/analytics');
 const { sampleDay } = require('../lib/intraday');
 
+function resolveChromiumPath() {
+  if (process.env.CHROMIUM_PATH && fs.existsSync(process.env.CHROMIUM_PATH)) return process.env.CHROMIUM_PATH;
+  const cacheRoots = [
+    path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright'),
+    path.join(os.homedir(), '.cache', 'ms-playwright'),
+  ];
+  for (const root of cacheRoots) {
+    if (!fs.existsSync(root)) continue;
+    const dirs = fs.readdirSync(root).filter((d) => /^chromium/.test(d)).sort().reverse();
+    for (const d of dirs) {
+      const candidates = [
+        path.join(root, d, 'chrome-headless-shell-mac-arm64', 'chrome-headless-shell'),
+        path.join(root, d, 'chrome-headless-shell-mac-x64', 'chrome-headless-shell'),
+        path.join(root, d, 'chrome-headless-shell-linux64', 'chrome-headless-shell'),
+        path.join(root, d, 'chrome-mac-arm64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'),
+        path.join(root, d, 'chrome-linux', 'chrome'),
+      ];
+      for (const c of candidates) if (fs.existsSync(c)) return c;
+    }
+  }
+  const sysChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  return fs.existsSync(sysChrome) ? sysChrome : undefined;
+}
+
 async function test() {
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  const executablePath = resolveChromiumPath();
+  const browser = await chromium.launch(executablePath ? { executablePath } : {});
   try {
     const page = await browser.newPage({ reducedMotion: 'reduce' });
     const errors = [];
+    let allowHttp500Console = false;
     page.on('pageerror', error => errors.push(error.message));
+    page.on('console', msg => {
+      if (msg.type() !== 'error') return;
+      const txt = msg.text();
+      if (allowHttp500Console && /status of 500/i.test(txt)) return;
+      errors.push(`console.error: ${txt}`);
+    });
     page.setDefaultTimeout(5000);
     const sampleDash = build({ ...generateSample(40, '2025-06-14'), isSample: true },
       { stepGoal: 10000, sleepGoalMinutes: 450, displayName: 'there', age: null, sex: '' });
-    sampleDash.status = { real: { days: 12, sleepSessions: 12, range: ['2025-06-01', '2025-06-12'], imports: [] }, clearGen: 0, accountKey: 'local' };
+    const sampleRange = [sampleDash.rows[0].date, sampleDash.rows.at(-1).date];
+    sampleDash.status = { real: { days: sampleDash.rows.length, sleepSessions: sampleDash.rows.length, range: sampleRange, imports: [] }, clearGen: 0, accountKey: 'local' };
     sampleDash.sources = [];
     sampleDash.coach = { configured: true };
     const realDash = build({ ...generateSample(40, '2025-06-14'), isSample: false },
       { stepGoal: 10000, sleepGoalMinutes: 450, displayName: 'Alex', age: 29, sex: 'male' });
-    realDash.status = { real: { days: 12, sleepSessions: 12, range: ['2025-06-01', '2025-06-12'], imports: [] }, clearGen: 0, accountKey: 'google:sub-1' };
+    const realRange = [realDash.rows[0].date, realDash.rows.at(-1).date];
+    realDash.status = { real: { days: realDash.rows.length, sleepSessions: realDash.rows.length, range: realRange, imports: [] }, clearGen: 0, accountKey: 'google:sub-1' };
     realDash.sources = [];
     realDash.coach = { configured: true };
     let activeDashboard = sampleDash;
@@ -139,6 +175,7 @@ async function test() {
           // Expand check-in, test tri-state a11y (no aria-pressed="mixed"), failed save overflow at 320px, and serialized queue.
           await page.click('.checkin-card > summary');
           failDayTag = true;
+          allowHttp500Console = true;
           const firstHabit = '#habitTags [data-habit]:first-child';
           await page.click(firstHabit); // Yes
           assert.equal(await page.getAttribute(firstHabit, 'data-state'), 'yes');
@@ -156,6 +193,7 @@ async function test() {
 
           // Recover and verify serialized saves under genuinely overlapping gated POSTs across navigation.
           failDayTag = false;
+          allowHttp500Console = false;
           maxConcurrentTags = 0;
           tagPostCount = 0;
           holdFirstTagGate = new Promise((r) => { releaseFirstTagGate = r; });
@@ -191,10 +229,21 @@ async function test() {
           }
         }
         if (section === 'overview' && width === 1600) {
-          // Verify theme radiogroup roving tabindex + keyboard arrow support
+          // Verify theme radiogroup roving tabindex + keyboard ArrowRight activation
           const checkedTab = await page.evaluate(() => [...document.querySelectorAll('#themeCtl [role="radio"]')].map((b) => [b.getAttribute('aria-checked'), b.tabIndex]));
           assert.equal(checkedTab.filter(([c, t]) => c === 'true' && t === 0).length, 1, 'Theme radiogroup must have exactly one checked radio with tabindex=0');
           assert.equal(checkedTab.filter(([c, t]) => c === 'false' && t === -1).length, 2, 'Unchecked theme radios must have tabindex=-1');
+          const beforeVal = await page.evaluate(() => document.querySelector('#themeCtl [role="radio"][aria-checked="true"]').dataset.themePref);
+          await page.focus('#themeCtl [role="radio"][aria-checked="true"]');
+          await page.keyboard.press('ArrowRight');
+          const afterRadio = await page.evaluate(() => {
+            const active = document.querySelector('#themeCtl [role="radio"][aria-checked="true"]');
+            return { theme: active?.dataset.themePref, tabIndex: active?.tabIndex, focused: document.activeElement === active };
+          });
+          assert.notEqual(afterRadio.theme, beforeVal, 'ArrowRight must switch checked theme radio');
+          assert.equal(afterRadio.tabIndex, 0, 'newly checked theme radio must have tabindex=0');
+          assert.equal(afterRadio.focused, true, 'ArrowRight must move focus to the next theme radio');
+          await page.keyboard.press('ArrowLeft');
         }
         if (section === 'heart') {
           await page.click('#ihPrev');
@@ -234,6 +283,7 @@ async function test() {
 
             // Failed /api/status in Sample mode must NOT wipe personal profile fields when saving step goal.
             failStatus = true;
+            allowHttp500Console = true;
             lastSettingsBody = null;
             await page.click('[data-r=overview]');
             await page.click('[data-r=data]');
@@ -246,6 +296,7 @@ async function test() {
             assert.equal('age' in lastSettingsBody, false, 'unloaded age must not be wiped on goal save');
             assert.equal('sex' in lastSettingsBody, false, 'unloaded sex must not be wiped on goal save');
             failStatus = false;
+            allowHttp500Console = false;
 
             // Delayed Coach reply must NOT repopulate cleared Sample chat, and context preview sends dataset guards.
             await page.click('[data-r=coach]');
@@ -254,6 +305,7 @@ async function test() {
             await page.waitForSelector('#ctx:not([hidden])');
             assert.equal(lastCtxQuery && lastCtxQuery.expectedDataset, 'sample');
             assert.equal(lastCtxQuery && lastCtxQuery.clearGen, '0');
+            assert.equal(lastCtxQuery && lastCtxQuery.accountKey, 'local');
             coachDelayMs = 150;
             await page.fill('#q', 'Delayed message before clear');
             await page.press('#q', 'Enter');

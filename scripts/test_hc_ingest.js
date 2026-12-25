@@ -258,8 +258,16 @@ const rec = (t, id, s, e, v, o = FB, lm = 1000, extra = {}) => ({ t, id, lm, o, 
   assert.strictEqual(replayCrash._changed, true, 'duplicate replay on stranded raw day must self-heal');
   await hc.flushPendingApply();
   assert.ok(intraday.get(DATA, crashDay) && intraday.get(DATA, crashDay).samples === 1, 'self-healed stranded HR day');
+  // Fallback HC-wins protection when derived.json is missing (e.g. cold rebuild): persisted real.hcFields & hc: sleep must survive mergeReal
+  const derivedFile = path.join(DATA, 'hc', 'derived.json');
+  if (fs.existsSync(derivedFile)) fs.unlinkSync(derivedFile);
+  const beforeSteps = store.active().days['2026-10-06'].steps;
+  store.mergeReal({ days: { '2026-10-06': { date: '2026-10-06', steps: 111, sleep_score: 88 } }, sleep: [] }, { source: 'google-health-api' });
+  assert.strictEqual(store.active().days['2026-10-06'].steps, beforeSteps, 'HC-owned steps must survive mergeReal even when derived.json is absent');
+  assert.strictEqual(store.active().days['2026-10-06'].sleep_score, 88, 'non-HC fields must still merge when derived.json is absent');
+
   assert.strictEqual((await fetch(base + '/download/AirHealthSync.apk')).status, fs.existsSync(path.join(__dirname, '..', 'dist', 'AirHealthSync.apk')) ? 200 : 404);
-  await j('/api/hc/unpair', { method: 'POST' }); assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).status, 401, 'unpair revokes the token');
+  await j('/api/hc/unpair', { method: 'POST' }); assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token2}` } })).status, 401, 'unpair revokes the active paired token2');
   srv.close();
 
   // 9. "Delete uploaded data" removes the phone copy too.

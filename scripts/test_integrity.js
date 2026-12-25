@@ -129,18 +129,43 @@ function makeDay(date, overrides = {}) {
     const backups = fs.readdirSync(tmp).filter((f) => f.includes('.corrupt.'));
     assert.equal(backups.length, 1, 'must not create duplicate corrupt backups on repeated reads');
 
-    // Valid JSON with invalid nested schema (real.days: [] OR real.sleep: [null]) must be rejected as STORE_CORRUPT.
+    // Valid JSON with invalid nested schema (real.days: [] OR real.sleep: [null]) must be rejected as STORE_CORRUPT,
+    // writing a 0600 backup and leaving original store.json untouched.
     for (const badPayload of [
       { version: 1, active: 'real', real: { days: [], sleep: [] }, settings: {}, tags: {} },
       { version: 1, active: 'real', real: { days: {}, sleep: [null] }, settings: {}, tags: {} },
     ]) {
-      fs.writeFileSync(storeFile, JSON.stringify(badPayload), { mode: 0o600 });
-      execFileSync(process.execPath, ['-e', `
-        const assert = require('node:assert/strict');
-        const store = require('./lib/store');
-        assert.throws(() => store.load(), (e) => e.code === 'STORE_CORRUPT');
-      `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmp }, stdio: 'inherit' });
+      const tmpBad = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-badshape-'));
+      try {
+        const badFile = path.join(tmpBad, 'store.json');
+        const rawBad = JSON.stringify(badPayload);
+        fs.writeFileSync(badFile, rawBad, { mode: 0o600 });
+        const bPath = execFileSync(process.execPath, ['-e', `
+          const assert = require('node:assert/strict');
+          const store = require('./lib/store');
+          let bak;
+          assert.throws(() => store.load(), (e) => { bak = e.backup; return e.code === 'STORE_CORRUPT'; });
+          console.log(bak || '');
+        `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmpBad }, encoding: 'utf8' }).trim();
+        assert.ok(bPath && fs.existsSync(bPath), 'schema-corrupt store must create backup');
+        assert.equal(fs.statSync(bPath).mode & 0o777, 0o600, 'schema-corrupt backup must be mode 0600');
+        assert.equal(fs.readFileSync(badFile, 'utf8'), rawBad, 'original schema-corrupt store.json must remain untouched');
+      } finally { fs.rmSync(tmpBad, { recursive: true, force: true }); }
     }
+
+    // Recovery after disk repair in same process: corruptErrorCache clears once store.json changes on disk.
+    execFileSync(process.execPath, ['-e', `
+      const assert = require('node:assert/strict');
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const store = require('./lib/store');
+      const sf = path.join(process.env.DATA_DIR, 'store.json');
+      fs.writeFileSync(sf, '{BROKEN', { mode: 0o600 });
+      assert.throws(() => store.load(), (e) => e.code === 'STORE_CORRUPT');
+      fs.writeFileSync(sf, JSON.stringify({ version: 1, active: 'sample', real: { days: {}, sleep: [], exercises: [], imports: [] }, settings: {}, tags: {} }), { mode: 0o600 });
+      const loaded = store.load();
+      assert.equal(loaded.active, 'sample', 'store.load() must recover once corrupt store.json is replaced on disk');
+    `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmp }, stdio: 'inherit' });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -159,29 +184,80 @@ function makeDay(date, overrides = {}) {
       assert.equal(store.active().isSample, false);
       assert.equal(store.active().tags['2026-04-01'].sick, true);
 
-      // Switching to sample mode must never expose real tags.
+      // Switching to sample mode must never expose real tags, and sampleTags persist separately.
       store.setActive('sample');
       assert.equal(store.active().isSample, true);
       assert.deepEqual(store.active().tags, {});
+      store.setDayTag('2026-04-02', { sick: true, habits: { caffeine_late: true } });
+      assert.equal(store.active().tags['2026-04-02'].sick, true);
+      assert.equal(store.load().tags['2026-04-02'], undefined, 'sampleTags must not leak into real tags');
 
-      // Clear real wipes real data, real tags, and account binding, and persists clearGen across restarts.
+      // setDayTag rejects invalid calendar dates and non-boolean sick values.
+      assert.throws(() => store.setDayTag('2024-02-31', { sick: false }), /Invalid date/);
+      assert.throws(() => store.setDayTag('2026-04-02', { sick: 'false' }), /Invalid sick/);
+
+      // Legacy 75-entry import history is trimmed to <=50 even on silentImport merges.
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const sf = path.join(process.env.DATA_DIR, 'store.json');
+      const sBig = store.load();
+      sBig.real.imports = Array.from({ length: 75 }, (_, i) => ({ at: '2026-04-01T00:00:00Z', source: 'old-' + i }));
+      fs.writeFileSync(sf, JSON.stringify(sBig), { mode: 0o600 });
+      store.mergeReal({ days: { '2026-04-01': { date: '2026-04-01', steps: 8100 } }, sleep: [] }, { source: 'google-health-api', silentImport: true });
+      assert.ok(store.load().real.imports.length <= 50, 'silentImport must still enforce 50-entry imports cap');
+
+      // Clear real wipes real data, real tags, sampleTags, and account binding, and persists clearGen across restarts.
       const prevGen = store.getClearGeneration();
       store.clearReal();
       assert.equal(store.getAccount(), null);
       assert.equal(store.getClearGeneration(), prevGen + 1);
       assert.equal(store.hasRealData(), false);
       assert.deepEqual(store.load().tags, {});
+      assert.deepEqual(store.active().tags, {});
       assert.deepEqual(store.load().real.days, {});
+      // Set a post-clear sampleTag to verify sampleTags persist across restarts.
+      store.setDayTag('2026-04-03', { sick: true, habits: { sauna: true } });
     `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmp }, stdio: 'inherit' });
 
-      // Restart check: persisted clearGen must survive fresh process load, and sleep-only storage must report hasRealData() === true.
+      // Restart check: persisted clearGen & sampleTags survive restart.
     execFileSync(process.execPath, ['-e', `
       const assert = require('node:assert/strict');
       const store = require('./lib/store');
       assert.equal(store.getClearGeneration(), 1, 'clearGen must persist across restarts');
-      store.mergeReal({ days: {}, sleep: [{ logId: 's1', date: '2026-04-02', start: '2026-04-01T23:00' }] }, { source: 'test' });
-      assert.equal(store.hasRealData(), true, 'sleep-only storage must count as having real data for ownership checks');
+      assert.equal(store.active().tags['2026-04-03'].sick, true, 'sampleTags must persist across restarts');
     `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmp }, stdio: 'inherit' });
+
+    // Sleep-only storage with empty imports (loaded fresh from disk) must report hasRealData() === true.
+    {
+      const sf = path.join(tmp, 'store.json');
+      const raw = JSON.parse(fs.readFileSync(sf, 'utf8'));
+      raw.real = { days: {}, sleep: [{ logId: 's1', date: '2026-04-02', start: '2026-04-01T23:00' }], exercises: [], imports: [] };
+      fs.writeFileSync(sf, JSON.stringify(raw), { mode: 0o600 });
+      execFileSync(process.execPath, ['-e', `
+        const assert = require('node:assert/strict');
+        const store = require('./lib/store');
+        assert.equal(store.hasRealData(), true, 'sleep-only storage with empty imports must count as having real data');
+      `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmp }, stdio: 'inherit' });
+    }
+
+    // Coach context must distinguish Google Health Daily Readiness from local EWMA estimate factors.
+    {
+      const coach = require('../lib/coach');
+      const days = {};
+      for (let i = 0; i < 16; i++) {
+        const d = isoDate('2026-05-01', i);
+        days[d] = makeDay(d, {
+          hrv: i === 15 ? 32 : 52,
+          resting_hr: i === 15 ? 69 : 58,
+          sleep_minutes: i === 15 ? 340 : 460,
+          readiness: i === 15 ? 82 : 76,
+        });
+      }
+      const dash = analytics.build({ isSample: false, days, sleep: [], tags: {} }, { stepGoal: 10000, sleepGoalMinutes: 450 });
+      const ctx = coach.buildContext(dash, { active: 'real', real: { days: 16, range: ['2026-05-01', '2026-05-16'] } });
+      assert.match(ctx, /82\/100 \(Google Health Daily Readiness\)/);
+      assert.match(ctx, /local EWMA supporting signals, separate from Google's score/i);
+    }
 
     // Malformed real.hcFields date entry must be rejected by store schema validation (not throw on apply).
     const tmpHcVal = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-hcfields-'));
@@ -207,22 +283,48 @@ async function testServerIsolation() {
   const { spawn } = require('node:child_process');
   const net = require('node:net');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-srv-'));
-  const port = await new Promise((resolve, reject) => {
-    const s = net.createServer();
-    s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
-    s.on('error', reject);
-  });
-  const srv = spawn(process.execPath, ['server.js'], {
-    cwd: path.join(__dirname, '..'),
-    env: { PATH: process.env.PATH, HOME: tmp, DATA_DIR: tmp, HOST: '127.0.0.1', PORT: String(port), APP_PASSCODE: 'testpass123', GOOGLE_HEALTH_AUTO_SYNC: 'false' },
-    stdio: 'pipe',
-  });
-  try {
-    const base = `http://127.0.0.1:${port}`;
-    for (let i = 0; i < 40; i++) {
-      try { const r = await fetch(`${base}/healthz`); if (r.ok) break; } catch {}
-      await new Promise((r) => setTimeout(r, 100));
+  // Seed a Google Health auth file AND a store with real data (active: sample) so Sample masking,
+  // real-mode accountKey guards, and clear-real auto-sync pause are all genuinely exercised end-to-end.
+  fs.writeFileSync(path.join(tmp, 'google-health-auth.json'), JSON.stringify({
+    clientId: 'cid', clientSecret: 'csec', sub: 'sub-srv-1', email: 'srv@example.com',
+    grantId: 'gid-srv-1', accessToken: 'at-srv', refreshToken: 'rt-srv', expiresAt: Math.floor(Date.now() / 1000) + 3600,
+  }), { mode: 0o600 });
+  fs.writeFileSync(path.join(tmp, 'store.json'), JSON.stringify({
+    version: 1, active: 'sample', clearGen: 0,
+    account: { provider: 'google', sub: 'sub-srv-1', email: 'srv@example.com' },
+    real: { days: { '2026-04-01': { date: '2026-04-01', steps: 8000 } }, sleep: [], exercises: [], imports: [] },
+    settings: { stepGoal: 10000, sleepGoalMinutes: 450, displayName: 'there', age: null, sex: '' },
+    tags: {}, sampleTags: {},
+  }), { mode: 0o600 });
+  async function startServerWithRetry() {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const port = await new Promise((resolve, reject) => {
+        const s = net.createServer();
+        s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+        s.on('error', reject);
+      });
+      const srv = spawn(process.execPath, ['server.js'], {
+        cwd: path.join(__dirname, '..'),
+        env: { PATH: process.env.PATH, HOME: tmp, DATA_DIR: tmp, HOST: '127.0.0.1', PORT: String(port), APP_PASSCODE: 'testpass123', GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+        stdio: 'pipe',
+      });
+      let stderr = '';
+      srv.stderr.on('data', (c) => { stderr += String(c); });
+      const base = `http://127.0.0.1:${port}`;
+      let ready = false;
+      for (let i = 0; i < 40; i++) {
+        if (srv.exitCode !== null) break;
+        try { const r = await fetch(`${base}/healthz`); if (r.ok) { ready = true; break; } } catch {}
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      if (ready) return { srv, base };
+      srv.kill('SIGTERM');
+      if (!/EADDRINUSE/.test(stderr)) throw new Error(`Server failed to start: ${stderr}`);
     }
+    throw new Error('Could not bind test server after 5 attempts');
+  }
+  const { srv, base } = await startServerWithRetry();
+  try {
     const loginRes = await fetch(`${base}/api/login`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -239,9 +341,10 @@ async function testServerIsolation() {
       body: JSON.stringify({ displayName: 'PrivateUser', age: 29, sex: 'male', stepGoal: 11000, sleepGoalMinutes: 480 }),
     });
 
-    // Sample /api/dashboard & /api/export.json must NEVER leak displayName, age, sex, or chronological age.
+    // Sample /api/dashboard & /api/export.json must NEVER leak displayName, age, sex, or real accountKey.
     const sampleDash = await (await fetch(`${base}/api/dashboard`, { headers: { cookie } })).json();
     assert.equal(sampleDash.isSample, true);
+    assert.equal(sampleDash.status.accountKey, 'local', 'sample dashboard must mask bound accountKey as local');
     assert.equal(sampleDash.settings.displayName, 'there');
     assert.equal(sampleDash.settings.age, null);
     assert.equal(sampleDash.settings.sex, '');
@@ -282,6 +385,10 @@ async function testServerIsolation() {
     assert.equal(staleCtx.status, 409, 'cross-dataset /api/coach/context must return 409');
     const okCtx = await fetch(`${base}/api/coach/context?expectedDataset=sample&clearGen=${sampleDash.status.clearGen}&accountKey=local`, { headers: { cookie } });
     assert.equal(okCtx.status, 200, 'valid guarded /api/coach/context must return 200');
+    for (const badCtxGen of ['', 'abc', 'null', '1.5']) {
+      const badCtx = await fetch(`${base}/api/coach/context?expectedDataset=sample&clearGen=${encodeURIComponent(badCtxGen)}&accountKey=local`, { headers: { cookie } });
+      assert.equal(badCtx.status, 409, `malformed clearGen=${JSON.stringify(badCtxGen)} on /api/coach/context must return 409`);
+    }
 
     // Stale cross-dataset check-in rejected with HTTP 409.
     const staleDs = await fetch(`${base}/api/day-tag`, {
@@ -291,9 +398,21 @@ async function testServerIsolation() {
     });
     assert.equal(staleDs.status, 409, 'mismatched expectedDataset must return 409');
 
-    // Clear-real increments clearGen and rejects check-in with old clearGen.
+    // Switch to real mode: Coach request with matching dataset & clearGen but missing accountKey must return 409.
+    const swRes = await fetch(`${base}/api/source`, { method: 'POST', headers: hdr, body: JSON.stringify({ active: 'real' }) });
+    assert.equal(swRes.status, 200);
+    const missingAcctCoach = await fetch(`${base}/api/coach`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }], expectedDataset: 'real', clearGen: sampleDash.status.clearGen }),
+    });
+    assert.equal(missingAcctCoach.status, 409, 'real /api/coach request missing accountKey must return 409');
+
+    // Clear-real increments clearGen, pauses Google auto-sync, and rejects check-in with old clearGen.
     const clrRes = await fetch(`${base}/api/clear-real`, { method: 'POST', headers: hdr });
     assert.equal(clrRes.status, 200);
+    const ghStatusAfterClear = await (await fetch(`${base}/api/google-health/status`, { headers: { cookie } })).json();
+    assert.equal(ghStatusAfterClear.autoSyncPaused, true, '/api/clear-real must pause Google auto-sync');
     const staleGen = await fetch(`${base}/api/day-tag`, {
       method: 'POST',
       headers: hdr,
