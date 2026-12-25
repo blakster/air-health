@@ -10,8 +10,505 @@ const chat = JSON.parse(sessionStorage.getItem('chat') || '[]');
 const reduceMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
-const C = () => ({ sleep: css('--sleep'), sleepLight: css('--sleep-light'), rem: css('--rem'), wake: css('--wake'), heart: css('--heart'), hrv: css('--hrv'), steps: css('--steps'), recov: css('--recov'), goal: css('--goal'), ink: css('--text'), ground: css('--sheet'), ink2: css('--ink-2'), ink3: css('--ink-3'), rule: css('--rule'), sheet: css('--sheet'), tipBg: css('--tip-bg'), tipInk: css('--tip-ink'), pos: css('--pos'), neg: css('--neg') });
+const C = () => ({ sleep: css('--sleep'), sleepLight: css('--sleep-light'), rem: css('--rem'), wake: css('--wake'), heart: css('--heart'), hrv: css('--hrv'), steps: css('--steps'), recov: css('--recov'), goal: css('--goal'), ink: css('--text'), ground: css('--sheet'), surface: css('--surface'), ink2: css('--ink-2'), ink3: css('--ink-3'), rule: css('--rule'), sheet: css('--sheet'), tipBg: css('--tip-bg'), tipInk: css('--tip-ink'), pos: css('--pos'), neg: css('--neg') });
 const alpha = (hex, a) => { const h = hex.replace('#', ''); const n = parseInt(h.length === 3 ? h.split('').map((x) => x + x).join('') : h, 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
+
+// ---------------- ordered dither engine (Bayer 4x4, modeled on dithercn.dev) ----------------
+const BAYER4 = [
+  [0, 8, 2, 10],
+  [12, 4, 14, 6],
+  [3, 11, 1, 9],
+  [15, 7, 13, 5],
+];
+const bayerAt = (x, y) => (BAYER4[y & 3][x & 3] + 0.5) / 16;
+let _ditherCache = new Map();
+let _rgbCache = new Map();
+function clearDitherCache() { _ditherCache.clear(); _rgbCache.clear(); }
+function resolveCssColor(val) {
+  if (!val) return '#888888';
+  const m = String(val).match(/^var\((--[^)]+)\)$/);
+  return m ? css(m[1]) : val;
+}
+function colorRgb(val) {
+  const key = resolveCssColor(val);
+  if (_rgbCache.has(key)) return _rgbCache.get(key);
+  const cv = document.createElement('canvas'); cv.width = cv.height = 1;
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = key || '#888'; ctx.fillRect(0, 0, 1, 1);
+  const d = ctx.getImageData(0, 0, 1, 1).data;
+  const rgb = [d[0], d[1], d[2]];
+  _rgbCache.set(key, rgb);
+  return rgb;
+}
+function ditherPattern(color, tone = 0.16, { cell = 3, variant = 'bayer', bgAlpha = 0 } = {}) {
+  const resolved = resolveCssColor(color);
+  const key = `${resolved}|${tone}|${cell}|${variant}|${bgAlpha}`;
+  if (_ditherCache.has(key)) return _ditherCache.get(key);
+  const tile = document.createElement('canvas');
+  const size = cell * 4;
+  tile.width = tile.height = size;
+  const g = tile.getContext('2d');
+  if (bgAlpha > 0) { g.fillStyle = alpha(resolved, bgAlpha); g.fillRect(0, 0, size, size); }
+  g.fillStyle = resolved;
+  for (let y = 0; y < 4; y++) {
+    for (let x = 0; x < 4; x++) {
+      const hit = variant === 'dots' ? (y % 2 === 0 && (x + y / 2) % 2 === 0) : (tone > bayerAt(x, y));
+      if (hit) g.fillRect(x * cell, y * cell, cell, cell);
+    }
+  }
+  const pat = document.createElement('canvas').getContext('2d').createPattern(tile, 'repeat');
+  _ditherCache.set(key, pat);
+  return pat;
+}
+// Global Chart.js bar renderer: exact dithercn BarChart (top-anchored Bayer ramp + 2px solid cap + 2px stack gap).
+const ditherBarsPlugin = {
+  id: 'ditherBars',
+  afterDatasetsDraw(ch) {
+    const a = ch.chartArea; if (!a) return;
+    const g = ch.ctx;
+    const plotH = Math.max(1, a.bottom - a.top);
+    const cell = 3;
+    g.save();
+    g.beginPath(); g.rect(a.left, a.top, a.right - a.left, a.bottom - a.top); g.clip();
+    ch.data.datasets.forEach((ds, dsIdx) => {
+      if (!ds._dither || !ch.isDatasetVisible(dsIdx)) return;
+      const meta = ch.getDatasetMeta(dsIdx);
+      if (!meta || meta.type !== 'bar') return;
+      const stacked = !!ds.stack;
+      meta.data.forEach((bar, i) => {
+        if (!bar || bar.skip) return;
+        const spec = typeof ds._dither === 'function' ? ds._dither(i) : ds._dither;
+        if (!spec) return;
+        const col = resolveCssColor(spec.color);
+        const p = bar.getProps(['x', 'y', 'base', 'width'], false);
+        if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.base) || !p.width) return;
+        let top = Math.min(p.y, p.base);
+        let bot = Math.max(p.y, p.base);
+        if (stacked && bot - top > 4) bot -= 2; // clean 2px surface gap between stacked segments
+        const bh = bot - top;
+        if (bh < 1) return;
+        const left = p.x - p.width / 2;
+        const right = p.x + p.width / 2;
+        const gx0 = Math.floor(left / cell), gx1 = Math.ceil(right / cell);
+        const gy0 = Math.floor(top / cell), gy1 = Math.ceil(bot / cell);
+        const level = spec.level ?? 0.75;
+        const floor = spec.floor ?? 0.125;
+        const fadeH = Math.max(cell * 4, spec.localFade ? bh * 0.9 : plotH * 0.7);
+        const variant = spec.variant || 'gradient';
+
+        g.save();
+        g.beginPath(); g.rect(left, top, right - left, bh); g.clip();
+        g.fillStyle = col;
+        for (let gy = gy0; gy < gy1; gy++) {
+          const dy = Math.max(0, gy * cell - top);
+          const frac = Math.min(1, dy / fadeH);
+          const rowTone = level + (floor - level) * frac;
+          for (let gx = gx0; gx < gx1; gx++) {
+            let on = false;
+            if (variant === 'hatched') on = (gx + gy) % 4 === 3;
+            else if (variant === 'dotted') on = (gy & 1) === 0 && ((gx + (gy >> 1)) & 1) === 0;
+            else on = rowTone > bayerAt(gx, gy);
+            if (on) g.fillRect(gx * cell, gy * cell, cell, cell);
+          }
+        }
+        // Crisp 2px solid top cap (dithercn BarChart signature)
+        g.fillRect(left, top, right - left, Math.min(2, bh));
+        g.restore();
+      });
+    });
+    g.restore();
+  },
+};
+// dithercn AreaChart: stepped Bayer contour bands hugging under the line + subtle colored bloom.
+function ditherAreaPlugin({ color, level = 0.625, cell = 3, datasetIndex = 0, intraday = false }) {
+  const BANDS = [
+    { depth: 0.05, share: 1.0 },
+    { depth: 0.14, share: 0.78 },
+    { depth: 0.28, share: 0.52 },
+    { depth: 0.50, share: 0.28 },
+    { depth: 1.00, share: 0.12 },
+  ];
+  const bandTone = (depthFrac) => {
+    for (const b of BANDS) if (depthFrac <= b.depth) return level * b.share;
+    return level * 0.1;
+  };
+  return {
+    id: 'ditherArea',
+    beforeDatasetsDraw(ch) {
+      const { ctx: g, chartArea: a, scales } = ch;
+      const meta = ch.getDatasetMeta(datasetIndex);
+      if (!a || !meta || !meta.data || !meta.data.length) return;
+      const col = typeof color === 'function' ? color() : resolveCssColor(color);
+      const baseY = a.bottom;
+      const plotH = Math.max(1, a.bottom - a.top);
+      const gxStart = Math.floor(a.left / cell);
+      const gxEnd = Math.ceil(a.right / cell);
+      g.save();
+      g.beginPath(); g.rect(a.left, a.top, a.right - a.left, a.bottom - a.top); g.clip();
+      g.fillStyle = col;
+      if (intraday) {
+        const xScale = scales.x, yScale = scales.y;
+        const raw = ch.data.datasets[datasetIndex].data || [];
+        for (let gx = gxStart; gx < gxEnd; gx++) {
+          const px = gx * cell + cell * 0.5;
+          const m = Math.floor(xScale.getValueForPixel(px));
+          if (m < 0 || m >= raw.length) continue;
+          const pt = raw[m]; const el = meta.data[m];
+          if (!pt || pt.y == null || (el && el.skip)) continue;
+          const topY = el && Number.isFinite(el.y) ? el.y : yScale.getPixelForValue(pt.y);
+          const gyTop = Math.floor(topY / cell);
+          const gyBot = Math.floor(baseY / cell);
+          for (let gy = gyTop; gy < gyBot; gy++) {
+            const depthFrac = Math.max(0, (gy * cell - topY) / plotH);
+            if (bandTone(depthFrac) > bayerAt(gx, gy)) g.fillRect(gx * cell, gy * cell, cell, cell);
+          }
+        }
+      } else {
+        const pts = meta.data.map((el, i) => ({ x: el.x, y: el.y, skip: el.skip || ch.data.datasets[datasetIndex].data[i] == null }));
+        for (let i = 0; i < pts.length - 1; i++) {
+          const p0 = pts[i], p1 = pts[i + 1];
+          if (p0.skip || p1.skip || !Number.isFinite(p0.x) || !Number.isFinite(p1.x)) continue;
+          const x0 = Math.max(a.left, p0.x), x1 = Math.min(a.right, p1.x);
+          if (x1 <= x0) continue;
+          const s0 = Math.floor(x0 / cell), s1 = Math.ceil(x1 / cell);
+          const dx = Math.max(1e-4, p1.x - p0.x);
+          for (let gx = s0; gx < s1; gx++) {
+            const px = gx * cell + cell * 0.5;
+            if (px < x0 || px > x1) continue;
+            const t = Math.max(0, Math.min(1, (px - p0.x) / dx));
+            const topY = p0.y + (p1.y - p0.y) * t;
+            const gyTop = Math.floor(topY / cell);
+            const gyBot = Math.floor(baseY / cell);
+            for (let gy = gyTop; gy < gyBot; gy++) {
+              const depthFrac = Math.max(0, (gy * cell - topY) / plotH);
+              if (bandTone(depthFrac) > bayerAt(gx, gy)) g.fillRect(gx * cell, gy * cell, cell, cell);
+            }
+          }
+        }
+      }
+      g.restore();
+    },
+    afterDatasetsDraw(ch) {
+      // Subtle colored bloom along the top line (dithercn bloom="low")
+      const meta = ch.getDatasetMeta(datasetIndex);
+      const a = ch.chartArea;
+      if (!a || !meta || !meta.data || !meta.data.length) return;
+      const col = typeof color === 'function' ? color() : resolveCssColor(color);
+      const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+      const g = ch.ctx;
+      g.save();
+      g.beginPath(); g.rect(a.left, a.top - 4, a.right - a.left, a.bottom - a.top + 8); g.clip();
+      g.strokeStyle = col;
+      g.lineWidth = intraday ? 1.85 : 1.75;
+      g.lineJoin = 'round'; g.lineCap = 'round';
+      g.shadowColor = alpha(col, isDark ? 0.55 : 0.3);
+      g.shadowBlur = isDark ? 10 : 6;
+      g.beginPath();
+      let open = false;
+      const raw = ch.data.datasets[datasetIndex].data || [];
+      meta.data.forEach((el, i) => {
+        const v = raw[i];
+        const miss = !el || el.skip || v == null || (typeof v === 'object' && v.y == null) || !Number.isFinite(el.x) || !Number.isFinite(el.y);
+        if (miss) { open = false; return; }
+        if (!open) { g.moveTo(el.x, el.y); open = true; }
+        else g.lineTo(el.x, el.y);
+      });
+      g.stroke();
+      g.restore();
+    },
+  };
+}
+let _ditherAnimRaf = 0;
+let _skipNextDitherAnim = false;
+function drawDitherCanvases(root = view, { animate = false } = {}) {
+  if (!root) return;
+  if (_ditherAnimRaf) { cancelAnimationFrame(_ditherAnimRaf); _ditherAnimRaf = 0; }
+  const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+
+  const drawRingAt = (cv, prog) => {
+    const r = cv.getBoundingClientRect();
+    const size = Math.max(54, Math.round(r.width || 84));
+    const pct = Math.max(0, Math.min(1, parseFloat(cv.dataset.ring) || 0)) * prog;
+    const hasVal = cv.dataset.has !== '0';
+    const col = resolveCssColor(cv.dataset.color);
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (cv.width !== size * dpr || cv.height !== size * dpr) { cv.width = size * dpr; cv.height = size * dpr; }
+    const g = cv.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, size, size);
+
+    const cell = 2;
+    const count = 40;
+    const cx = size / 2, cy = size / 2;
+    const thickness = Math.max(8, Math.round((size * 0.14) / cell) * cell);
+    const outer = size / 2 - cell - 2;
+    const inner = outer - thickness;
+    const middle = outer - thickness / 2;
+    const stepDeg = 360 / count;
+    const gapDeg = (2 / middle) * (180 / Math.PI);
+    const filled = hasVal ? pct * count : 0;
+    const active = hasVal && pct > 0 ? Math.min(count, Math.ceil(filled - 1e-6)) : 0;
+
+    const sectorPath = (radIn, radOut, fromDeg, toDeg) => {
+      const a0 = ((fromDeg - 90) * Math.PI) / 180;
+      const a1 = ((toDeg - 90) * Math.PI) / 180;
+      g.beginPath();
+      g.arc(cx, cy, radOut, a0, a1, false);
+      g.arc(cx, cy, radIn, a1, a0, true);
+      g.closePath();
+    };
+
+    g.fillStyle = alpha(col, isDark ? 0.16 : 0.13);
+    for (let i = 0; i < count; i++) {
+      sectorPath(inner, outer, i * stepDeg + gapDeg / 2, (i + 1) * stepDeg - gapDeg / 2);
+      g.fill();
+    }
+    if (active > 0) {
+      g.save();
+      g.shadowColor = alpha(col, isDark ? 0.55 : 0.28);
+      g.shadowBlur = isDark ? 9 : 5;
+      g.fillStyle = alpha(col, isDark ? 0.22 : 0.12);
+      for (let i = 0; i < active; i++) {
+        const from = i * stepDeg + gapDeg / 2;
+        const partial = i === active - 1 ? Math.max(0.2, filled - i) : 1;
+        const to = from + (stepDeg - gapDeg) * Math.min(1, partial);
+        sectorPath(inner, i === active - 1 ? outer + cell : outer, from, to);
+        g.fill();
+      }
+      g.restore();
+
+      for (let i = 0; i < active; i++) {
+        const isHead = i === active - 1;
+        const from = i * stepDeg + gapDeg / 2;
+        const partial = isHead ? Math.max(0.2, filled - i) : 1;
+        const to = from + (stepDeg - gapDeg) * Math.min(1, partial);
+        const radOut = isHead ? outer + cell : outer;
+        const level = isHead ? 1 : Math.max(9 / 16, 1 - (active - 1 - i) * (1 / 16));
+        sectorPath(inner, radOut, from, to);
+        g.fillStyle = isHead ? col : ditherPattern(col, level, { cell });
+        g.fill();
+      }
+    }
+  };
+
+  const drawBarAt = (cv, prog) => {
+    const parent = cv.parentElement; if (!parent) return;
+    const r = parent.getBoundingClientRect(); if (!r.width || !r.height) return;
+    const cell = 3;
+    const gw = Math.max(1, Math.ceil(r.width / cell));
+    const gh = Math.max(1, Math.ceil(r.height / cell));
+    if (cv.width !== gw || cv.height !== gh) { cv.width = gw; cv.height = gh; }
+    const ctx = cv.getContext('2d');
+    ctx.clearRect(0, 0, gw, gh);
+    const pct = Math.max(0, Math.min(1, parseFloat(cv.dataset.pct) || 0)) * prog;
+    const fillEnd = Math.round(gw * pct);
+    if (fillEnd <= 0) return;
+    ctx.fillStyle = resolveCssColor(cv.dataset.color);
+    const fadeCells = 36;
+    for (let gx = 0; gx < fillEnd; gx++) {
+      const distFromEdge = fillEnd - 1 - gx;
+      const frac = Math.min(1, distFromEdge / fadeCells);
+      const tone = distFromEdge === 0 ? 1 : (1 - frac * (11 / 16));
+      for (let gy = 0; gy < gh; gy++) if (tone > bayerAt(gx, gy)) ctx.fillRect(gx, gy, 1, 1);
+    }
+  };
+
+  const drawDonutAt = (cv, prog) => {
+    const slices = JSON.parse(cv.dataset.slices || '[]').filter((s) => s.v > 0);
+    const total = slices.reduce((a, s) => a + s.v, 0);
+    if (!total) return;
+    const size = 126, cell = 3;
+    const side = Math.floor(size / cell);
+    if (cv.width !== side || cv.height !== side) { cv.width = side; cv.height = side; }
+    const ctx = cv.getContext('2d');
+    const img = ctx.createImageData(side, side);
+    const d = img.data;
+    const outer = side / 2 - 1;
+    const inner = Math.round(outer * 0.62);
+    const TAU = Math.PI * 2;
+    const maxAngle = TAU * prog;
+    let ang = 0;
+    const geom = slices.map((s) => {
+      const from = ang; ang += (s.v / total) * TAU;
+      return { from, to: ang, rgb: colorRgb(s.color), fill: s.fill || 'gradient' };
+    });
+    const nearRay = (dx, dy, a, half) => {
+      const sx = Math.sin(a), sy = -Math.cos(a);
+      const along = dx * sx + dy * sy;
+      return along > -half && Math.abs(dx * sy - dy * sx) < half;
+    };
+    for (let y = 0; y < side; y++) {
+      for (let x = 0; x < side; x++) {
+        const dx = x + 0.5 - side / 2, dy = y + 0.5 - side / 2;
+        const rad = Math.hypot(dx, dy);
+        if (rad >= outer || rad < inner) continue;
+        let a = Math.atan2(dx, -dy); if (a < 0) a += TAU;
+        if (a > maxAngle) continue;
+        const sl = geom.find((s) => a >= s.from && a < s.to) || geom[geom.length - 1];
+        if (!sl) continue;
+        if (geom.length > 1 && geom.some((s) => nearRay(dx, dy, s.from, 0.55))) continue;
+        const edge = geom.length > 1 && geom.some((s) => nearRay(dx, dy, s.from, 1.55));
+        const outline = outer - rad < 1 || rad - inner < 1 || edge;
+        const depth = (outer - rad) / Math.max(1, outer - inner);
+        let on = outline;
+        if (!on) {
+          if (sl.fill === 'hatched') on = (x + y) % 4 === 3;
+          else if (sl.fill === 'dotted') on = (y & 1) === 0 && ((x + (y >> 1)) & 1) === 0;
+          else on = (3 / 16 + (13 / 16) * Math.pow(1 - depth, 1.4)) > bayerAt(x, y);
+        }
+        if (on) {
+          const i = (y * side + x) * 4;
+          d[i] = sl.rgb[0]; d[i + 1] = sl.rgb[1]; d[i + 2] = sl.rgb[2]; d[i + 3] = 255;
+        }
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  };
+
+  // Static surfaces & trends draw once immediately
+  root.querySelectorAll('canvas.ro-surface').forEach((cv) => {
+    const parent = cv.parentElement; if (!parent) return;
+    const r = parent.getBoundingClientRect(); if (!r.width || !r.height) return;
+    const col = resolveCssColor(cv.dataset.color);
+    const cell = 3;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const W = Math.round(r.width), H = Math.round(r.height);
+    cv.width = W * dpr; cv.height = H * dpr;
+    const g = cv.getContext('2d');
+    g.scale(dpr, dpr);
+    g.clearRect(0, 0, W, H);
+    const rgb = colorRgb(col);
+    const gxStart = Math.floor((W * 0.48) / cell);
+    const gxEnd = Math.ceil(W / cell);
+    const gyEnd = Math.ceil((H * 0.56) / cell);
+    for (let gy = 0; gy < gyEnd; gy++) {
+      for (let gx = gxStart; gx < gxEnd; gx++) {
+        if ((gx & 3) !== 0 || (gy & 3) !== 0) continue;
+        const ux = (gx * cell) / W, uy = (gy * cell) / H;
+        const dx = (1 - ux) / 0.5, dy = uy / 0.52;
+        const fade = Math.max(0, 1 - Math.hypot(dx, dy));
+        if (fade <= 0.02) continue;
+        g.fillStyle = `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${(fade * (isDark ? 0.45 : 0.34)).toFixed(3)})`;
+        g.fillRect(gx * cell, gy * cell, cell, cell);
+      }
+    }
+  });
+
+  root.querySelectorAll('canvas.ro-trend').forEach((cv) => {
+    const r = cv.getBoundingClientRect(); if (!r.width || !r.height) return;
+    const vals = JSON.parse(cv.dataset.vals || '[]');
+    const nums = vals.filter((v) => v != null);
+    if (nums.length < 2) return;
+    const col = resolveCssColor(cv.dataset.color);
+    const goal = cv.dataset.goal ? parseFloat(cv.dataset.goal) : null;
+    const W = Math.round(r.width), H = Math.round(r.height);
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    cv.width = W * dpr; cv.height = H * dpr;
+    const g = cv.getContext('2d');
+    g.scale(dpr, dpr);
+    g.clearRect(0, 0, W, H);
+    let lo = Math.min(...nums), hi = Math.max(...nums);
+    if (goal != null && Number.isFinite(goal)) { lo = Math.min(lo, goal); hi = Math.max(hi, goal); }
+    const span = hi - lo || 1;
+    const topPad = 7, floorPad = H * 0.26;
+    const xAt = (i) => (i / Math.max(1, vals.length - 1)) * W;
+    const yAt = (v) => topPad + (1 - (v - lo) / span) * (H - topPad - floorPad);
+    const cell = 3;
+    const BANDS = [10 / 16, 6 / 16, 3 / 16, 1 / 16];
+    const BAND_DEPTH = 7;
+    g.fillStyle = col;
+    for (let i = 0; i < vals.length - 1; i++) {
+      if (vals[i] == null || vals[i + 1] == null) continue;
+      const x0 = xAt(i), x1 = xAt(i + 1), y0 = yAt(vals[i]), y1 = yAt(vals[i + 1]);
+      const gx0 = Math.floor(x0 / cell), gx1 = Math.ceil(x1 / cell);
+      const dx = Math.max(1e-4, x1 - x0);
+      for (let gx = gx0; gx < gx1; gx++) {
+        const px = gx * cell + cell * 0.5;
+        if (px < x0 || px > x1) continue;
+        const t = Math.max(0, Math.min(1, (px - x0) / dx));
+        const ly = y0 + (y1 - y0) * t;
+        const gy0 = Math.floor(ly / cell), gy1 = Math.ceil(H / cell);
+        for (let gy = gy0; gy < gy1; gy++) {
+          const depth = Math.max(0, gy * cell - ly);
+          const bIdx = Math.min(BANDS.length - 1, Math.floor(depth / BAND_DEPTH));
+          if (BANDS[bIdx] > bayerAt(gx, gy)) g.fillRect(gx * cell, gy * cell, cell, cell);
+        }
+      }
+    }
+    if (goal != null && Number.isFinite(goal)) {
+      const gy = Math.round(yAt(goal)) + 0.5;
+      g.save(); g.strokeStyle = alpha(css('--text-3'), 0.35); g.setLineDash([2, 3]); g.lineWidth = 1;
+      g.beginPath(); g.moveTo(0, gy); g.lineTo(W, gy); g.stroke(); g.restore();
+    }
+    g.save();
+    g.strokeStyle = col; g.lineWidth = 1.6; g.lineJoin = 'round'; g.lineCap = 'round';
+    g.shadowColor = alpha(col, isDark ? 0.65 : 0.32);
+    g.shadowBlur = isDark ? 10 : 5;
+    g.beginPath();
+    let pen = false, lastX = 0, lastY = 0;
+    vals.forEach((v, i) => {
+      if (v == null) { pen = false; return; }
+      const x = xAt(i), y = yAt(v);
+      if (!pen) { g.moveTo(x, y); pen = true; } else g.lineTo(x, y);
+      lastX = x; lastY = y;
+    });
+    g.stroke();
+    const mk = cell * 2;
+    g.fillStyle = col;
+    g.fillRect(Math.min(lastX, W - mk / 2) - mk / 2, lastY - mk / 2, mk, mk);
+    g.restore();
+  });
+
+  root.querySelectorAll('canvas.dither-mix').forEach((cv) => {
+    const parent = cv.parentElement; if (!parent) return;
+    const r = parent.getBoundingClientRect(); if (!r.width || !r.height) return;
+    const segs = JSON.parse(cv.dataset.segs || '[]');
+    const cell = 3;
+    const gw = Math.max(1, Math.ceil(r.width / cell));
+    const gh = Math.max(1, Math.ceil(r.height / cell));
+    cv.width = gw; cv.height = gh;
+    const ctx = cv.getContext('2d');
+    ctx.clearRect(0, 0, gw, gh);
+    const varMap = { light: '--chartreuse', fair: '--persimmon', very: '--very', still: '--still' };
+    const toneMap = { light: 0.72, fair: 0.85, very: 0.94, still: 0.34 };
+    let gx0 = 0;
+    segs.forEach((s, idx) => {
+      const rawEnd = idx === segs.length - 1 ? gw : Math.min(gw, Math.round(gx0 + s.frac * gw));
+      const drawEnd = idx < segs.length - 1 && rawEnd - gx0 > 2 ? rawEnd - 1 : rawEnd;
+      ctx.fillStyle = css(varMap[s.tone] || '--steps');
+      const baseTone = toneMap[s.tone] ?? 0.65;
+      for (let gx = gx0; gx < drawEnd; gx++) {
+        const tone = gx === drawEnd - 1 ? 1 : baseTone;
+        for (let gy = 0; gy < gh; gy++) if (tone > bayerAt(gx, gy)) ctx.fillRect(gx, gy, 1, 1);
+      }
+      gx0 = rawEnd;
+    });
+  });
+
+  const rings = [...root.querySelectorAll('canvas.ring-canvas')];
+  const bars = [...root.querySelectorAll('canvas.dither-bar')];
+  const donuts = [...root.querySelectorAll('canvas.dither-donut')];
+  const shouldAnim = animate && !reduceMotion() && !_skipNextDitherAnim && (rings.length || bars.length || donuts.length);
+  _skipNextDitherAnim = false;
+  if (!shouldAnim) {
+    rings.forEach((cv) => drawRingAt(cv, 1));
+    bars.forEach((cv) => drawBarAt(cv, 1));
+    donuts.forEach((cv) => drawDonutAt(cv, 1));
+    return;
+  }
+  const t0 = performance.now();
+  const dur = 240;
+  const tick = (now) => {
+    const raw = Math.min(1, (now - t0) / dur);
+    const p = 1 - Math.pow(1 - raw, 3); // strong ease-out
+    rings.forEach((cv) => drawRingAt(cv, p));
+    bars.forEach((cv) => drawBarAt(cv, p));
+    donuts.forEach((cv) => drawDonutAt(cv, p));
+    if (raw < 1) _ditherAnimRaf = requestAnimationFrame(tick);
+    else _ditherAnimRaf = 0;
+  };
+  _ditherAnimRaf = requestAnimationFrame(tick);
+}
 const NF = {}; const nf = (d) => (NF[d] ||= new Intl.NumberFormat('en-IN', { maximumFractionDigits: d, minimumFractionDigits: 0 }));
 const fmt = (v, d = 0) => (v == null || Number.isNaN(v) ? '—' : nf(d).format(v));
 const compact = (v) => (Math.abs(v) >= 1000 ? `${nf(1).format(v / 1000)}k` : nf(0).format(v));
@@ -73,7 +570,13 @@ async function api(path, opts = {}) {
   if (r.status === 401) { location.href = '/login'; throw new Error('auth'); }
   return r;
 }
-async function load() { D = await (await api('/api/dashboard')).json(); }
+async function load() {
+  D = await (await api('/api/dashboard')).json();
+  // A source switch or reimport may change readings for the same date.
+  IH.dates = null;
+  IH.cache.clear();
+  IH.date = null;
+}
 
 // ---------------- charts ----------------
 // Vertical hover guide: a hairline at the active x position.
@@ -86,7 +589,7 @@ const guide = { id: 'guide', afterDatasetsDraw(ch) {
 let chartDefaultsSet = false;
 function setChartDefaults() {
   const c = C(); const d = Chart.defaults;
-  d.font.family = '"Schibsted Grotesk","Avenir Next",system-ui,sans-serif'; d.font.size = 11.5; d.color = c.ink3; d.borderColor = alpha(c.ink, 0.07);
+  d.font.family = '"Instrument Sans","Avenir Next",system-ui,sans-serif'; d.font.size = 11.5; d.color = c.ink3; d.borderColor = alpha(c.ink, 0.07);
   d.elements.line.borderWidth = 2; d.elements.line.borderCapStyle = 'round'; d.elements.line.borderJoinStyle = 'round';
   d.elements.point.radius = 0; d.elements.point.hoverRadius = 4; d.elements.point.hoverBorderWidth = 2; d.elements.point.hoverBorderColor = c.sheet;
   d.elements.bar.borderRadius = 3; d.elements.bar.borderSkipped = 'start';
@@ -100,7 +603,7 @@ function setChartDefaults() {
 }
 const xScale = (extra = {}) => ({ grid: { display: false }, border: { display: false }, ticks: { maxTicksLimit: 7, maxRotation: 0, autoSkipPadding: 14, padding: 6 }, ...extra });
 const yScale = (extra = {}) => { const { ticks, grid, ...rest } = extra; return { border: { display: false }, grid: { color: alpha(C().ink, 0.07), drawTicks: false, ...(grid || {}) }, ticks: { padding: 8, maxTicksLimit: 5, ...(ticks || {}) }, ...rest }; };
-function destroyCharts() { charts.forEach((c) => c.destroy()); charts = []; }
+function destroyCharts() { charts.forEach((c) => c.destroy()); charts = []; IH.chart = null; }
 // Reference lines (goal, usual range) don't count as data: a panel with only those shows a quiet empty state.
 const AUX = new Set(['Goal', 'Usual high', 'Usual low']);
 const hasValue = (v) => (Array.isArray(v) ? v.some(hasValue) : v && typeof v === 'object' ? hasValue(v.y) : v != null && Number.isFinite(+v) && v !== '');
@@ -122,13 +625,13 @@ function chart(id, cfg) {
   if (cfg.type === 'line' && pointCount(cfg) < 2) { emptyChart(el, 'One reading so far. The trend appears after a few more days.'); return; }
   if (!chartDefaultsSet) setChartDefaults();
   const o = cfg.options || {};
-  const duration = reduceMotion() ? 0 : animMode === 'range' ? 180 : 320;
+  const duration = reduceMotion() ? 0 : animMode === 'range' ? 180 : 0;
   cfg.options = Object.assign({ responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false }, animation: { duration, easing: 'easeOutQuart' }, layout: { padding: { top: 4 } } }, o,
     { plugins: Object.assign({ legend: { display: false } }, o.plugins || {}) });
   cfg.options.plugins.tooltip = Object.assign({ callbacks: {} }, cfg.options.plugins.tooltip || {});
   const solid = (it) => { const ds = it.dataset; if (ds._tip) return ds._tip; if (ds.type === 'line' || cfg.type === 'line') return ds.borderColor; return Array.isArray(ds.backgroundColor) ? ds.backgroundColor[it.dataIndex] : ds.backgroundColor; };
   cfg.options.plugins.tooltip.callbacks = Object.assign({ labelColor: (it) => ({ borderColor: 'transparent', backgroundColor: solid(it), borderWidth: 0, borderRadius: 4 }), title: (items) => (items[0] && items[0].dataIndex != null && cfg._dates ? dLong(cfg._dates[items[0].dataIndex]) : items[0]?.label) }, cfg.options.plugins.tooltip.callbacks);
-  cfg.plugins = [...(cfg._noGuide ? [] : [guide]), ...(cfg.plugins || [])];
+  cfg.plugins = [ditherBarsPlugin, ...(cfg._noGuide ? [] : [guide]), ...(cfg.plugins || [])];
   charts.push(new Chart(el, cfg));
 }
 const rows = () => (range ? D.rows.slice(-range) : D.rows);
@@ -137,14 +640,12 @@ const dates = (rs) => rs.map((r) => r.date);
 const legend = (items) => `<span class="legend">${items.map(([kind, color, text]) => `<span><i class="${kind}" style="${kind === 'dash' ? `color:${color}` : `background:${color}`}"></i>${text}</span>`).join('')}</span>`;
 
 // ---------------- shared bits ----------------
-function banner() {
-  if (!D || !D.isSample) return '';
-  return `<div class="banner" role="note"><p><b>You’re looking at sample data.</b> These numbers are generated for the demo. Upload your Google Health export to see your own.</p><a class="btn ghost" href="#/data">Upload export</a></div>`;
-}
 function srcPill() {
+  const datesLabel = D.range ? `<small>${dShort(D.range[0])} – ${dShort(D.range[1])}</small>` : '';
   const html = D.isSample ? '<div class="srcline"><i></i><span>Sample data</span></div>'
-    : `<div class="srcline real"><i></i><span>Your data<small>${dShort(D.range[0])} – ${dShort(D.range[1])}</small></span></div>`;
-  $('#srcpill').innerHTML = html; const t = $('#srcpillTop'); if (t) t.innerHTML = html;
+    : `<div class="srcline real"><i></i><span>Your data${datesLabel}</span></div>`;
+  $('#srcpill').setAttribute('aria-label', (D.isSample ? 'Sample data' : 'Your data') + ', open settings');
+  $('#srcpill').innerHTML = html + '<svg aria-hidden="true"><use href="/vendor/health-icons.svg#gear-six"/></svg>'; const t = $('#srcpillTop'); if (t) t.innerHTML = html;
 }
 function rangeSeg() {
   const opts = [[14, '14d'], [30, '30d'], [60, '60d'], [90, '90d'], [0, 'All']];
@@ -153,7 +654,7 @@ function rangeSeg() {
 function placeThumb(seg, fromX) {
   const th = seg.querySelector('.seg-thumb'); const on = seg.querySelector('button.on'); if (!th || !on) return;
   th.style.width = on.offsetWidth + 'px'; const x = on.offsetLeft - 3; th.style.transform = `translateX(${x}px)`;
-  if (fromX != null && fromX !== x && !reduceMotion()) th.animate([{ transform: `translateX(${fromX}px)` }, { transform: `translateX(${x}px)` }], { duration: 200, easing: 'cubic-bezier(.23,1,.32,1)' });
+  if (fromX != null && fromX !== x && !reduceMotion()) th.animate([{ transform: `translateX(${fromX}px)` }, { transform: `translateX(${x}px)` }], { duration: 180, easing: 'cubic-bezier(.23,1,.32,1)' });
 }
 function bindRange() {
   const s = $('#rangeSeg'); if (!s) return; placeThumb(s);
@@ -161,7 +662,8 @@ function bindRange() {
     const b = e.target.closest('button'); if (!b || +b.dataset.v === range) return;
     const th = s.querySelector('.seg-thumb'); const fromX = th ? new DOMMatrix(getComputedStyle(th).transform).m41 : null;
     range = +b.dataset.v; localStorage.setItem('range', range); animMode = 'range'; render({ keepScroll: true });
-    const ns = $('#rangeSeg'); if (ns) placeThumb(ns, fromX);
+    const ns = $('#rangeSeg');
+    if (ns) { placeThumb(ns, fromX); $('button.on', ns).focus({ preventScroll: true }); }
   };
 }
 // Quiet week-over-week delta (Fathom-calm). goodUp colours only; arrow carries direction.
@@ -173,18 +675,12 @@ function delta(cur, prev, unit = '', goodUp = true, d = 0) {
   return `<span class="${up ? 'd-up' : 'd-down'} ${good ? 'good' : 'bad'}">${up ? '↑' : '↓'} ${fmt(Math.abs(diff), d)}${unit}</span><span class="d-vs"> week</span>`;
 }
 function spark(values, color, { goal } = {}) {
-  const v = values.map((x) => (x == null ? null : +x)); const nums = v.filter((x) => x != null);
-  if (nums.length < 2) return '';
-  let lo = Math.min(...nums), hi = Math.max(...nums); if (goal != null) { lo = Math.min(lo, goal); hi = Math.max(hi, goal); }
-  const pad = (hi - lo) * 0.12 || 1; lo -= pad; hi += pad;
-  const W = 100, H = 28; const X = (i) => (i / (v.length - 1)) * W; const Y = (x) => H - ((x - lo) / (hi - lo)) * H;
-  let dPath = ''; let pen = false; v.forEach((x, i) => { if (x == null) { pen = false; return; } dPath += `${pen ? 'L' : 'M'}${X(i).toFixed(2)} ${Y(x).toFixed(2)} `; pen = true; });
-  const li = v.length - 1 - [...v].reverse().findIndex((x) => x != null);
-  const g = goal != null ? `<line x1="0" x2="${W}" y1="${Y(goal).toFixed(2)}" y2="${Y(goal).toFixed(2)}" stroke="currentColor" stroke-opacity=".35" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>` : '';
-  return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true" style="color:${C().ink3}">${g}<path d="${dPath}" fill="none" stroke="${color}" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/><path d="M${X(li).toFixed(2)} ${Y(v[li]).toFixed(2)}h0" stroke="${color}" stroke-width="5.5" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg>`;
+  const v = values.map((x) => (x == null ? null : +x));
+  if (v.filter((x) => x != null).length < 2) return '';
+  return `<div class="ro-trend-wrap" aria-hidden="true"><canvas class="ro-trend" data-vals='${JSON.stringify(v)}' data-color="${esc(color)}"${goal != null ? ` data-goal="${goal}"` : ''}></canvas></div>`;
 }
 function readout(label, color, val, unit, sub, sparkline = '') {
-  return `<div class="ro"><div class="label"><i style="background:${color}"></i>${label}</div><div class="val">${val}${unit ? `<small>${unit}</small>` : ''}</div><div class="sub">${sub || ''}</div>${sparkline}</div>`;
+  return `<div class="ro"><canvas class="ro-surface" data-color="${esc(color)}" aria-hidden="true"></canvas><div class="ro-body"><div class="label">${label}</div><div class="val">${val}${unit ? `<small>${unit}</small>` : ''}</div><div class="sub">${sub || ''}</div></div>${sparkline}</div>`;
 }
 const last = (k) => [...D.rows].reverse().find((r) => r[k] != null);
 const tail = (k, n = 14) => D.rows.slice(-n).map((r) => r[k]);
@@ -245,9 +741,10 @@ function markbar(pct) {
 function mixBar(parts) {
   const total = parts.reduce((s, p) => s + (p.value || 0), 0);
   if (!total) return `<figure class="mix empty-mix"><div></div><figcaption>No activity minutes yet today.</figcaption></figure>`;
-  const segs = parts.filter((p) => p.value > 0).map((p) => `<i class="${p.tone}" style="width:${((p.value / total) * 100).toFixed(2)}%" title="${esc(p.label)} ${fmt(p.value)} min"></i>`).join('');
-  const cap = parts.filter((p) => p.value > 0).map((p) => `<span><b class="${p.tone}"></b>${esc(p.label)} ${fmt(p.value)}m</span>`).join('');
-  return `<figure class="mix"><div>${segs}</div><figcaption>${cap}</figcaption></figure>`;
+  const active = parts.filter((p) => p.value > 0);
+  const segData = active.map((p) => ({ tone: p.tone, frac: p.value / total }));
+  const cap = active.map((p) => `<span><b class="${p.tone}"></b>${esc(p.label)} ${fmt(p.value)}m</span>`).join('');
+  return `<figure class="mix"><div><canvas class="dither-mix" data-segs='${JSON.stringify(segData)}' aria-label="Activity breakdown"></canvas></div><figcaption>${cap}</figcaption></figure>`;
 }
 
 /** Pack / merge adjacent stage epochs [{t,s,d}]. */
@@ -309,7 +806,7 @@ function synthSleepEpochs(deep, light, rem, wake) {
 }
 /** Apple Health–style hypnogram: X = bed→wake, Y = Awake/REM/Light/Deep lanes. */
 function sleepHypnoSvg(epochs, bedClock, wakeClock, totalMin) {
-  const W = 640, H = 118;
+  const W = 420, H = 126;
   const padL = 48, padR = 10, padT = 8, padB = 24;
   const lanes = [
     { t: 'wake', label: 'Awake' },
@@ -342,17 +839,39 @@ function sleepHypnoSvg(epochs, bedClock, wakeClock, totalMin) {
     if (label) ticks.push(`<text class="axis" x="${x.toFixed(2)}" y="${H - 4}" text-anchor="${off === 0 ? 'start' : off >= totalMin ? 'end' : 'middle'}">${esc(label)}</text>`);
   };
   pushTick(0, bedClock != null ? clock(bedClock) : fmtAbs(bedMin), true);
-  const step = totalMin > 400 ? 120 : totalMin > 240 ? 60 : 30;
-  for (let m = step; m < totalMin - step / 2; m += step) pushTick(m, fmtAbs((bedMin + m) % 1440), false);
+  const step = Math.max(30, Math.ceil(totalMin / 180) * 30);
+  for (let m = step; m < totalMin * 0.86; m += step) pushTick(m, fmtAbs((bedMin + m) % 1440), false);
   pushTick(totalMin, wakeClock != null ? clock(wakeClock) : fmtAbs((bedMin + totalMin) % 1440), true);
-  return `<svg class="ts-hypno-svg" viewBox="0 0 ${W} ${H}" data-pad-l="${padL}" data-pad-r="${padR}" data-pad-t="${padT}" data-pad-b="${padB}" data-w="${W}" data-h="${H}" data-total="${totalMin}" data-bed="${bedClock ?? ''}" role="img" aria-label="Sleep stages from bedtime to wake — scrub to inspect" preserveAspectRatio="xMidYMid meet">${labs}${grids}${rects}${ticks.join('')}<line class="scrub-guide" x1="${padL}" x2="${padL}" y1="${padT}" y2="${H - padB}" visibility="hidden" /></svg>`;
+  const c = C();
+  const defs = `<defs>
+    <pattern id="pat-deep" width="6" height="6" patternUnits="userSpaceOnUse">
+      <rect width="6" height="6" fill="${c.sleep}" fill-opacity="0.34"/>
+      <rect x="0" y="0" width="3" height="3" fill="${c.sleep}"/>
+      <rect x="3" y="3" width="3" height="3" fill="${c.sleep}"/>
+      <rect x="3" y="0" width="3" height="3" fill="${c.sleep}" fill-opacity="0.72"/>
+    </pattern>
+    <pattern id="pat-light" width="6" height="6" patternUnits="userSpaceOnUse">
+      <rect width="6" height="6" fill="${c.sleepLight}" fill-opacity="0.22"/>
+      <rect x="0" y="0" width="3" height="3" fill="${c.sleepLight}"/>
+      <rect x="3" y="3" width="3" height="3" fill="${c.sleepLight}" fill-opacity="0.55"/>
+    </pattern>
+    <pattern id="pat-rem" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="6" height="6" fill="${c.rem}" fill-opacity="0.22"/>
+      <rect width="3" height="6" fill="${c.rem}"/>
+    </pattern>
+    <pattern id="pat-wake" width="6" height="6" patternUnits="userSpaceOnUse">
+      <rect x="0" y="0" width="3" height="3" fill="${c.wake}"/>
+      <rect x="3" y="3" width="3" height="3" fill="${c.wake}" fill-opacity="0.45"/>
+    </pattern>
+  </defs>`;
+  return `<svg class="ts-hypno-svg" viewBox="0 0 ${W} ${H}" data-pad-l="${padL}" data-pad-r="${padR}" data-pad-t="${padT}" data-pad-b="${padB}" data-w="${W}" data-h="${H}" data-total="${totalMin}" data-bed="${bedClock ?? ''}" role="img" aria-label="Sleep stages from bedtime to wake — scrub to inspect" preserveAspectRatio="xMidYMid meet">${defs}${labs}${grids}${rects}${ticks.join('')}<line class="scrub-guide" x1="${padL}" x2="${padL}" y1="${padT}" y2="${H - padB}" visibility="hidden" /></svg>`;
 }
 
 /** Last-night sleep: real time-axis hypnogram (Apple Health / Fitbit stage timeline). */
 function sleepStageStrip(sleep) {
   if (!sleep || sleep.sleep_minutes == null) {
     return `<section class="today-sleep empty" aria-label="Last night sleep">
-      <h2 class="section-label">Last night</h2>
+      <h2 class="section-label">Sleep stages</h2>
       <p class="calm">No sleep recorded. Wear the band to bed to see stages here.</p>
     </section>`;
   }
@@ -387,7 +906,7 @@ function sleepStageStrip(sleep) {
     ? stageMeta.filter((x) => x.min > 0).map((x) => `<span><b class="${x.tone}"></b>${esc(x.label)} <em class="n">${hm(x.min)}</em></span>`).join('')
     : `<span><b class="asleep"></b>Asleep <em class="n">${hm(sleep.sleep_minutes)}</em></span>`;
   const note = epochSource === 'synth'
-    ? `<p class="ts-note">Stage order estimated from totals — upload or sync epoch stages when available.</p>`
+    ? `<p class="ts-note">Stage order estimated from totals. Sync stage timestamps for exact timing.</p>`
     : (epochSource === 'real' ? '' : '');
   const idleSleep = `<strong class="idle">—</strong><span>scrub for stage · time</span>`;
   const figure = epochs && epochs.length && sleep.bed_clock != null
@@ -418,7 +937,7 @@ function sleepStageStrip(sleep) {
         </figure>`;
   return `<section class="today-sleep" aria-label="Last night sleep">
     <div class="ts-head">
-      <h2 class="section-label">Last night</h2>
+      <h2 class="section-label">Sleep stages</h2>
       <p class="ts-sub">${sub}</p>
     </div>
     <ul class="ts-stats">
@@ -441,16 +960,16 @@ function stepsDayStrip(row, goal) {
     : null;
   const pct = steps != null && goal ? Math.min(100, (steps / goal) * 100) : 0;
   if (steps == null && !hourly) {
-    return `<section class="today-steps empty" aria-label="Steps today">
+    return `<section class="today-steps empty" aria-label="Daily steps">
       <h2 class="section-label">Steps</h2>
-      <p class="calm">No steps yet today. Wear the band and sync to fill the day.</p>
+      <p class="calm">No steps recorded. Wear the band and sync to fill the day.</p>
     </section>`;
   }
   const nowParts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: 'numeric', hourCycle: 'h23' }).formatToParts(new Date());
   const nowH = +nowParts.find((x) => x.type === 'hour').value;
   const nowM = +nowParts.find((x) => x.type === 'minute').value;
-  const nowMin = nowH * 60 + nowM;
-  const nowHour = Math.min(23, nowH);
+  const nowMin = row.date === todayIST() ? nowH * 60 + nowM : 1440;
+  const nowHour = Math.floor(nowMin / 60);
   let chart = '';
   if (hourly) {
     const peak = Math.max(1, ...hourly);
@@ -491,23 +1010,24 @@ function stepsDayStrip(row, goal) {
     const expected = goal ? Math.round(goal * (nowMin / 1440)) : null;
     const ahead = steps != null && expected != null ? steps - expected : null;
     const paceNote = ahead == null ? ''
+      : row.date !== todayIST() ? (ahead >= 0 ? 'Goal reached' : fmt(-ahead) + ' short of goal')
       : ahead >= 0 ? `${fmt(ahead)} ahead of even pace`
       : `${fmt(-ahead)} behind even pace`;
     chart = `<figure class="st-progress">
       <div class="st-track" role="img" aria-label="${Math.round(pct)} percent of step goal">
-        <span class="st-fill" style="width:${pct.toFixed(1)}%"></span>
+        <canvas class="dither-bar" data-pct="${(pct / 100).toFixed(4)}" data-color="var(--steps)" aria-hidden="true"></canvas>
         ${expected != null && goal ? `<i class="st-pace" style="left:${Math.min(100, (expected / goal) * 100).toFixed(1)}%" title="Even pace ${fmt(expected)}"></i>` : ''}
       </div>
       <figcaption>${paceNote ? `<span>${esc(paceNote)}</span>` : '<span>Through the day</span>'}</figcaption>
     </figure>`;
   }
-  return `<section class="today-steps" aria-label="Steps today">
+  return `<section class="today-steps" aria-label="Daily steps">
     <div class="ts-head">
       <h2 class="section-label">Steps</h2>
       <p class="ts-sub">${steps != null ? `${Math.round(pct)}% of ${fmt(goal)}` : 'Today'}</p>
     </div>
     <ul class="ts-stats">
-      <li><span>So far</span><strong class="n" style="color:var(--steps)">${steps != null ? fmt(steps) : '—'}</strong></li>
+      <li><span>Total</span><strong class="n" style="color:var(--steps)">${steps != null ? fmt(steps) : '—'}</strong></li>
       <li><span>Goal</span><strong class="n">${fmt(goal)}</strong></li>
       ${row && row.distance_km != null ? `<li><span>Distance</span><strong class="n">${fmt(row.distance_km, 2)} km</strong></li>` : ''}
     </ul>
@@ -714,17 +1234,39 @@ function bindTodayScrubs(sleep, row, goal) {
   }
 }
 
+function gauge(tone, icon, label, value, goal, display, detail, route) {
+  const pct = value != null && goal ? Math.max(0, Math.min(1, value / goal)) : 0;
+  return `<a class="gauge" href="#/${route}" style="--tone:var(--${tone})">
+    <span class="ring-wrap" aria-hidden="true">
+      <canvas class="ring-canvas" data-ring="${pct.toFixed(4)}" data-has="${value == null ? '0' : '1'}" data-color="var(--${tone})"></canvas>
+      <svg class="ring-ico" viewBox="0 0 24 24"><use href="/vendor/health-icons.svg#${icon}"/></svg>
+    </span>
+    <span class="gauge-meta">${esc(label)}<strong>${display}</strong><small>${value == null ? 'No reading' : esc(detail)}</small></span>
+    ${chev(1, 'chev')}
+  </a>`;
+}
+
 function pageToday() {
-  const c = C();
-  const { date, row, isCalendar } = resolveToday();
+  const latest = resolveToday();
+  const requested = new URLSearchParams(location.hash.split('?')[1]).get('day');
+  const row = rowOn(requested) || latest.row;
+  const date = row.date;
+  const index = D.rows.indexOf(row);
+  const current = date === latest.date;
+  const dayLink = (offset) => {
+    const target = index < 0 ? null : D.rows[index + offset];
+    const href = target?.date === latest.date ? '#/today' : target && '#/today?day=' + target.date;
+    return href ? `<a class="dp-btn" href="${href}" aria-label="${offset < 0 ? 'Previous' : 'Next'} recorded day">${chev(offset)}</a>`
+      : `<button disabled class="dp-btn">${chev(offset)}</button>`;
+  };
   const goal = D.settings.stepGoal || 10000;
-  const sleep = sleepForToday(date);
+  const sleep = current ? sleepForToday(date) : (row.sleep_minutes != null ? row : null);
   const steps = row.steps != null ? row.steps : null;
   const chips = [];
   const missing = [];
   const push = (label, ok, value, detail) => { if (ok) chips.push(chip(label, value, detail)); else missing.push(label); };
 
-  push('Sleep last night', sleep && sleep.sleep_minutes != null, sleep ? hm(sleep.sleep_minutes) : '—',
+  push('Sleep', sleep && sleep.sleep_minutes != null, sleep ? hm(sleep.sleep_minutes) : '—',
     sleep && sleep.sleep_score != null ? `Sleep score ${sleep.sleep_score}` : (sleep && sleep.date !== date ? `Logged ${dShort(sleep.date)}` : 'Asleep last night'));
   const rec = (row.recovery != null ? row : null) || (sleep && sleep.recovery != null ? sleep : null);
   const recLabel = rec && rec.recovery_src === 'readiness' ? 'Readiness' : 'Recovery';
@@ -749,26 +1291,101 @@ function pageToday() {
   if (row.very_active_minutes != null) push('Very active', true, `${fmt(row.very_active_minutes)} min`, 'Today');
   if (row.sedentary_minutes != null) push('Sedentary', true, `${fmt(row.sedentary_minutes)} min`, 'Today');
 
-  const haveAny = chips.length > 0 || (steps != null);
-  const ledeBits = [];
-  if (steps != null) ledeBits.push(`<span class="n" style="color:var(--steps)">${fmt(steps)}</span> steps so far`);
-  if (sleep && sleep.sleep_minutes != null) ledeBits.push(`slept <span class="n" style="color:var(--sleep)">${hmSpaced(sleep.sleep_minutes)}</span> last night`);
-  if (rec && rec.recovery != null) ledeBits.push(`${recLabel.toLowerCase()} <span class="n" style="color:var(--recov)">${rec.recovery}</span>`);
-  const ledeText = ledeBits.length
-    ? ledeBits.join('. ') + '.'
-    : (isCalendar
-      ? 'Little on the band for today yet. Wear it and sync — slots stay ready below.'
-      : `Showing the latest day in your data (${dFull(date)}). Sync the band for calendar today.`);
+  const sleepGoal = D.settings.sleepGoalMinutes;
+  const sleepDetail = sleep && sleep.date !== date ? 'Logged ' + dShort(sleep.date) : 'Goal ' + hm(sleepGoal);
+  const hmData = row.health_monitor || (sleep && sleep.health_monitor) || null;
+  const whyData = (rec && rec.recovery_why) || row.recovery_why || null;
+  const stTarget = row.strain_target || null;
+  const dayTag = row.tag || { sick: false, habits: [] };
+  const dayBriefParts = [];
+  if (sleep && sleep.sleep_minutes != null) dayBriefParts.push(`Slept ${hm(sleep.sleep_minutes)}${sleep.sleep_perf != null ? ` (${sleep.sleep_perf}% rest)` : ''}`);
+  if (rec && rec.recovery != null) dayBriefParts.push(`${recLabel} ${rec.recovery}${rec.readiness_state ? `, ${rec.readiness_state}` : ''}`);
+  if (row.strain != null && stTarget) dayBriefParts.push(`Strain ${fmt(row.strain, 1)}/21 (target ${fmt(stTarget.low, 1)}–${fmt(stTarget.high, 1)})`);
+  else if (stTarget) dayBriefParts.push(`Suggested strain ${fmt(stTarget.low, 1)}–${fmt(stTarget.high, 1)}`);
+  if (steps != null) dayBriefParts.push(`${fmt(steps)} steps (${Math.round((steps / goal) * 100)}% of goal)`);
 
-  view.innerHTML = `${banner()}
-  <header class="page dayhead"><div>
-    <p class="dateline">${isCalendar ? 'Today · Asia/Kolkata' : 'Latest day · Asia/Kolkata'}</p>
-    <h1>${dFull(date)}</h1>
-    <p class="lede today-lede">${ledeText}</p>
-  </div></header>
+  const whyHtml = whyData ? `<div class="why-panel" id="whyPanel" hidden>
+    <div class="why-head"><strong>Why ${esc(recLabel)} is ${rec && rec.recovery != null ? rec.recovery : '—'}</strong>
+      <span class="pill">${whyData.source === 'readiness' ? 'Google Health Readiness' : whyData.source === 'estimate' ? 'EWMA z-score estimate' : 'Calibrating'}</span></div>
+    ${whyData.excludedFromBaseline ? '<p class="note" style="margin:0 0 10px;color:var(--recov)">Marked unwell — excluded from rolling personal baselines.</p>' : ''}
+    ${whyData.parasympWatch ? '<p class="note" style="margin:0 0 10px">Note: both HRV and resting HR are lower than usual today (can reflect deep fatigue or heavy training).</p>' : ''}
+    <ul class="why-list">${(whyData.factors || []).map((f) => {
+      const zTxt = f.used && f.z != null ? `${f.z >= 0 ? '+' : ''}${f.z}σ` : '—';
+      const tone = !f.used ? 'muted' : (f.z >= 0.35 ? 'good' : f.z <= -0.35 ? 'bad' : '');
+      return `<li>
+        <span class="why-k">${esc(f.label)} <small>${Math.round(f.weight * 100)}%</small></span>
+        <span class="why-v">${f.value != null ? `${esc(f.value)} ${esc(f.unit)}` : '—'}${f.baseline != null && f.key !== 'skin_temp_c' ? ` <small>base ${esc(f.baseline)}</small>` : ''}</span>
+        <span class="why-z ${tone}">${f.used ? zTxt : esc(f.note || 'Skipped')}</span>
+      </li>`;
+    }).join('')}</ul>
+    <p class="note" style="margin:10px 0 0">Missing inputs drop cleanly and remaining weights renormalize. Never replaces a missing reading with zero.</p>
+  </div>` : '';
+
+  const hmOpenDefault = !!(hmData && hmData.multiShift);
+  const monitorHtml = hmData && hmData.checked > 0 ? `<div class="why-panel hm-panel" id="hmPanel"${hmOpenDefault ? '' : ' hidden'}>
+    <div class="why-head"><strong>Health Monitor</strong>
+      <span class="pill ${hmData.allGood ? 'real' : hmData.multiShift ? 'sample' : ''}"><i></i>${hmData.allGood ? `${hmData.inRange} of ${hmData.checked} in personal ±2σ range` : hmData.multiShift ? `Easy day heads-up · ${esc(hmData.shiftedLabels.join(', '))}` : `${hmData.checked - hmData.inRange} of ${hmData.checked} shifted`}</span></div>
+    <ul class="hm-list">${hmData.vitals.map((v) => {
+      const pct = v.pos != null ? Math.max(4, Math.min(96, v.pos * 100)) : 50;
+      const cls = v.status === 'in_range' ? 'ok' : (v.status === 'high' || v.status === 'low') ? 'out' : 'na';
+      const rangeTxt = v.low != null && v.high != null ? `${v.low}–${v.high} ${v.unit}` : (v.status === 'calibrating' ? 'Building baseline' : 'No reading');
+      return `<li class="hm-row ${cls}">
+        <span class="hm-k">${esc(v.label)}</span>
+        <span class="hm-bar" aria-hidden="true">${v.pos != null ? `<i class="hm-dot" style="left:${pct.toFixed(1)}%"></i>` : ''}</span>
+        <span class="hm-v"><b>${v.value != null ? `${v.value} ${esc(v.unit)}` : '—'}</b><small>${esc(rangeTxt)}</small></span>
+      </li>`;
+    }).join('')}</ul>
+    ${hmData.multiShift ? '<p class="note" style="margin:10px 0 0">Two or more vitals shifted beyond your personal range at once. Consider extra rest or hydration — general wellness signal, not a medical diagnosis.</p>' : ''}
+  </div>` : '';
+
+  const tagCount = (dayTag.habits || []).length + (dayTag.sick ? 1 : 0);
+  const checkinHtml = `<details class="card checkin-card"${tagCount ? ' open' : ''}>
+    <summary class="disc-sum">
+      <span class="disc-title"><b>Day check-in</b><span>${dayTag.sick ? 'Marked unwell (excluded from baselines)' : (dayTag.habits && dayTag.habits.length ? `${dayTag.habits.length} habit${dayTag.habits.length === 1 ? '' : 's'} tagged` : 'Log habits or exclude an unwell day')}</span></span>
+      <span class="disc-right">${tagCount ? `<span class="pill real"><i></i>${tagCount} active</span>` : ''}<svg class="disc-chev" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+    </summary>
+    <div class="disc-body">
+      <div class="checkin-head">
+        <p class="note" style="margin:0">Tagging habits tracks next-day Recovery shifts in Overview. Marking unwell protects your rolling baselines.</p>
+        <button type="button" class="btn ${dayTag.sick ? '' : 'ghost'} why-btn" id="sickToggle" aria-pressed="${dayTag.sick ? 'true' : 'false'}">${dayTag.sick ? 'Marked unwell (excluded)' : 'Mark unwell / exclude'}</button>
+      </div>
+      <div class="chips" id="habitTags" style="padding:12px 0 0">${(D.habits || []).map((h) => {
+        const on = (dayTag.habits || []).includes(h.id);
+        return `<button type="button" class="chip${on ? ' is-on' : ''}" data-habit="${esc(h.id)}" aria-pressed="${on ? 'true' : 'false'}">${esc(h.label)}</button>`;
+      }).join('')}</div>
+    </div>
+  </details>`;
+
+  view.innerHTML = `<header class="page dayhead">
+    <div><h1>${current ? (latest.isCalendar ? 'Today' : 'Latest day') : 'Day summary'}</h1>
+      ${dayBriefParts.length ? `<p class="day-sentence">${esc(dayBriefParts.join(' · '))}.</p>` : ''}</div>
+    <div class="date-tools">${current ? '' : '<a href="#/today">Latest</a>'}
+      <div class="daypick">${dayLink(-1)}<span class="dp-date" title="Asia/Kolkata">${dLong(date)}, ${dd(date).getUTCFullYear()}</span>${dayLink(1)}</div>
+    </div>
+  </header>
+  <div class="daily">
+    ${gauge('recov', 'battery-high', recLabel, rec?.recovery, 100, fmt(rec?.recovery), rec?.readiness_state || 'Out of 100', 'sleep')}
+    ${gauge('sleep', 'moon-stars', 'Sleep', sleep?.sleep_minutes, sleepGoal, hm(sleep?.sleep_minutes), sleepDetail, 'sleep')}
+    ${gauge('steps', 'sneaker-move', 'Steps', steps, goal, fmt(steps), 'Goal ' + fmt(goal), 'activity')}
+  </div>
+  <div class="day-strip">
+    <div class="strain-bar">
+      <span class="strain-k">Day strain</span>
+      <strong>${row.strain != null ? fmt(row.strain, 1) : '—'}<small> / 21</small></strong>
+      ${stTarget ? `<span class="pill ${stTarget.easyDay ? 'sample' : 'real'}"><i></i>Target ${fmt(stTarget.low, 1)}–${fmt(stTarget.high, 1)}${stTarget.reason ? ` · ${esc(stTarget.reason)}` : ''}</span>` : ''}
+      ${row.acwr != null ? `<span class="strain-acwr">Load ${fmt(row.acwr, 2)} (${esc(row.acwr_band)})</span>` : ''}
+    </div>
+    <div class="day-actions">
+      ${hmData && hmData.checked > 0 ? `<button type="button" class="btn ghost why-btn${hmData.multiShift ? ' is-warn' : ''}" id="hmBtn" aria-expanded="${hmOpenDefault ? 'true' : 'false'}" aria-controls="hmPanel"><span class="dot ${hmData.allGood ? 'ok' : 'warn'}" aria-hidden="true"></span>Vitals ${hmData.inRange}/${hmData.checked}</button>` : ''}
+      ${whyData ? '<button type="button" class="btn ghost why-btn" id="whyBtn" aria-expanded="false" aria-controls="whyPanel">Why this number</button>' : ''}
+    </div>
+  </div>
+  ${whyHtml}
+  ${monitorHtml}
+  ${intradayCard()}
+  <div class="grid g2 day-detail">
   ${sleepStageStrip(sleep)}
-  ${intradayCard({ locked: true })}
-  ${stepsDayStrip(row, goal)}
+  <div class="movement">${stepsDayStrip(row, goal)}
   <section class="today-activity" aria-label="Activity mix">
     ${mixBar([
       { label: 'Light', value: row.light_minutes || 0, tone: 'light' },
@@ -776,12 +1393,59 @@ function pageToday() {
       { label: 'Very', value: row.very_active_minutes || 0, tone: 'very' },
       { label: 'Still', value: row.sedentary_minutes || 0, tone: 'still' },
     ])}
-  </section>
-  <section class="today-board" aria-label="Today’s readings">
-    <h2 class="section-label">Readings</h2>
-    ${chips.length ? `<ul class="signal-chips">${chips.join('')}</ul>` : `<p class="calm">No readings for this day yet.</p>`}
-    <p class="missing">${missing.length ? missing.join(' · ') : (haveAny ? 'Every signal available for this day has a row.' : 'Wear the band today to fill sleep, heart and activity.')}</p>
-  </section>`;
+  </section></div></div>
+  ${checkinHtml}
+  <details class="today-board" aria-label="Daily readings">
+    <summary class="disc-sum">
+      <span class="disc-title"><b>All readings</b><span>${chips.length} metrics recorded${missing.length ? ` · ${missing.length} unavailable` : ''}</span></span>
+      <svg class="disc-chev" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </summary>
+    <div class="disc-body">
+      ${chips.length ? `<ul class="signal-chips">${chips.join('')}</ul>` : `<p class="calm">No readings for this day yet.</p>`}
+      <p class="missing">${missing.length ? 'No data for ' + missing.join(', ') : ''}</p>
+    </div>
+  </details>`;
+  const whyBtn = $('#whyBtn');
+  if (whyBtn) whyBtn.onclick = () => {
+    const panel = $('#whyPanel'); if (!panel) return;
+    const open = panel.hidden;
+    panel.hidden = !open;
+    whyBtn.setAttribute('aria-expanded', String(open));
+  };
+  const hmBtn = $('#hmBtn');
+  if (hmBtn) hmBtn.onclick = () => {
+    const panel = $('#hmPanel'); if (!panel) return;
+    const open = panel.hidden;
+    panel.hidden = !open;
+    hmBtn.setAttribute('aria-expanded', String(open));
+  };
+  const saveTag = async (patch) => {
+    try {
+      const r = await api('/api/day-tag', { method: 'POST', body: JSON.stringify({ date, ...patch }) });
+      if (!r.ok) return;
+      await load();
+      _skipNextDitherAnim = true;
+      render({ keepScroll: true });
+    } catch {}
+  };
+  const sickBtn = $('#sickToggle');
+  if (sickBtn) sickBtn.onclick = () => {
+    const next = !dayTag.sick;
+    sickBtn.setAttribute('aria-pressed', String(next));
+    sickBtn.classList.toggle('ghost', !next);
+    saveTag({ sick: next });
+  };
+  const habWrap = $('#habitTags');
+  if (habWrap) habWrap.onclick = (e) => {
+    const b = e.target.closest('[data-habit]'); if (!b) return;
+    const id = b.dataset.habit;
+    const set = new Set(dayTag.habits || []);
+    const willOn = !set.has(id);
+    if (willOn) set.add(id); else set.delete(id);
+    b.classList.toggle('is-on', willOn);
+    b.setAttribute('aria-pressed', String(willOn));
+    saveTag({ habits: [...set] });
+  };
   initIntraday({ locked: true, date });
   bindTodayScrubs(sleep, row, goal);
 }
@@ -793,12 +1457,12 @@ function pageOverview() {
   const ls = recent(lsAny) ? lsAny : null;
   const recLabel = rec ? (rec.recovery_src === 'readiness' ? 'Daily Readiness' : 'Recovery (estimate)') : 'Recovery';
   const c = C();
-  view.innerHTML = `${banner()}
+  view.innerHTML = `
   <header class="page"><div><p class="dateline">Latest data ${dFull(D.range[1])}</p><h1>Good ${greet()}${D.settings.displayName && D.settings.displayName !== "there" ? `, ${esc(D.settings.displayName)}` : ""}</h1></div>${rangeSeg()}</header>
   <section class="report-sheet" aria-label="Last night">
     <p class="lede">${lede(ls, rec, s)}</p>
     <div class="readouts">
-      ${readout('Sleep last night', c.sleep, ls ? hm(ls.sleep_minutes) : '—', '', ls && ls.sleep_score != null ? `Sleep score <b>${ls.sleep_score}</b>` : ls ? delta(s.sleep_minutes.avg7, s.sleep_minutes.prev7, ' min', true) : lsAny ? `Last sleep logged ${dShort(lsAny.date)}` : 'Wear the band to bed to track sleep', spark(tail('sleep_minutes'), c.sleep))}
+      ${readout('Sleep', c.sleep, ls ? hm(ls.sleep_minutes) : '—', '', ls && ls.sleep_score != null ? `Sleep score <b>${ls.sleep_score}</b>` : ls ? delta(s.sleep_minutes.avg7, s.sleep_minutes.prev7, ' min', true) : lsAny ? `Last sleep logged ${dShort(lsAny.date)}` : 'Wear the band to bed to track sleep', spark(tail('sleep_minutes'), c.sleep))}
       ${readout(recLabel, c.recov, rec ? rec.recovery : '—', 'of 100', rec && rec.readiness_state ? `State <b>${esc(rec.readiness_state)}</b>` : rec ? 'From HRV, resting HR and sleep' : '', spark(tail('recovery'), c.recov))}
       ${readout('Steps, 7-day average', c.steps, fmt(s.steps.avg7), '', delta(s.steps.avg7, s.steps.prev7, '', true), spark(tail('steps'), c.steps, { goal: D.settings.stepGoal }))}
       ${readout('Resting heart rate', c.heart, fmt(s.resting_hr.latest, 1), 'bpm', delta(s.resting_hr.avg7, s.resting_hr.prev7, ' bpm', false, 1), spark(tail('resting_hr'), c.heart))}
@@ -807,20 +1471,34 @@ function pageOverview() {
   </section>
   <div class="grid split">
     <div class="card"><h3>Recovery and sleep ${legend([['ln', c.recov, recLabel], ['', alpha(c.sleep, 0.35), 'Hours asleep']])}</h3><div class="chart"><canvas id="c1"></canvas></div></div>
-    <div class="card"><h3>Worth a look</h3>
-      <p class="note worth-lead">Against your own 30-day baseline</p>
+    <div class="card"><h3>Resting heart rate and HRV <small>7-day averages</small></h3><div class="chart"><canvas id="c3"></canvas></div><div style="margin-top:10px">${legend([['ln', c.heart, 'Resting HR (bpm, left)'], ['ln', c.hrv, 'HRV (ms, right)']])}</div></div>
+    <div class="card"><h3>What moves your Recovery <small>90-day next-day associations</small></h3>
+      ${D.impacts && D.impacts.length ? `<ul class="impact-list">${D.impacts.slice(0, 6).map((x) => `<li>
+        <span class="imp-k">${esc(x.label)} <small>${x.yesN} yes · ${x.noN} no</small></span>
+        <span class="imp-d ${x.tone}">${x.delta >= 0 ? '+' : ''}${fmt(x.delta, 1)}<small> pts</small></span>
+      </li>`).join('')}</ul>
+      <p class="note">90% bootstrap CI over next-day Recovery. Associations from your history — not proof of causation. Tag habits on Today to track custom factors.</p>`
+      : '<p class="calm">Needs at least 4 yes and 4 no days per behavior before showing associations.</p>'}
+    </div>
+    <div class="card"><h3>Fitness age &amp; biggest lever ${D.fitnessLevel ? `<span class="pill real"><i></i>VO₂ max ${D.fitnessLevel.percentile}th pct · ${esc(D.fitnessLevel.category)}</span>` : ''}</h3>
+      ${D.fitnessAge ? `<div class="fa-head">
+        <strong>${D.fitnessAge.estimatedAge != null ? `${fmt(D.fitnessAge.estimatedAge, 1)} yrs` : `${D.fitnessAge.deltaYears > 0 ? '+' : ''}${fmt(D.fitnessAge.deltaYears, 1)} yrs`}</strong>
+        <span>${D.fitnessAge.estimatedAge != null ? `vs ${D.fitnessAge.chronologicalAge} chronological (${D.fitnessAge.deltaYears > 0 ? '+' : ''}${fmt(D.fitnessAge.deltaYears, 1)} yrs)` : 'relative to chronological age · add Age in Settings for exact figure'}</span>
+      </div>
+      ${D.fitnessAge.biggestLever ? `<p class="fa-lever"><b>Biggest lever:</b> ${esc(D.fitnessAge.biggestLever.label)} (${D.fitnessAge.biggestLever.years > 0 ? '+' : ''}${fmt(D.fitnessAge.biggestLever.years, 1)} yrs) — ${esc(D.fitnessAge.biggestLever.leverText)}.</p>` : ''}
+      <ul class="why-list">${D.fitnessAge.factors.map((f) => `<li><span class="why-k">${esc(f.label)}</span><span class="why-v">${esc(f.detail)}</span><span class="why-z ${f.years <= -0.3 ? 'good' : f.years >= 0.4 ? 'bad' : ''}">${f.years > 0 ? '+' : ''}${fmt(f.years, 1)}y</span></li>`).join('')}</ul>`
+      : '<p class="calm">Collect a few more days of heart rate, sleep and activity to estimate Fitness Age.</p>'}
+    </div>
+    <div class="card full worth-card"><h3>Worth a look <small>Against your 30-day baseline</small></h3>
       ${flagList(D.recentFlags.slice(-6).reverse(), 'Nothing standing out in the last 14 days.')}
       <p class="note">Observations from your recent history — not medical advice.</p></div>
-    <div class="card"><h3>Steps ${legend([['', c.steps, `Goal met (${fmt(D.settings.stepGoal)})`], ['', alpha(c.steps, 0.35), 'Under goal'], ['ln', c.ink, '7-day average']])}</h3><div class="chart"><canvas id="c2"></canvas></div></div>
-    <div class="card"><h3>Resting heart rate and HRV <small>7-day averages</small></h3><div class="chart"><canvas id="c3"></canvas></div><div style="margin-top:10px">${legend([['ln', c.heart, 'Resting HR (bpm, left)'], ['ln', c.hrv, 'HRV (ms, right)']])}</div></div>
   </div>`;
   const rs = rows();
   chart('c1', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [
     { type: 'line', label: recLabel, data: rs.map((r) => r.recovery), borderColor: c.recov, backgroundColor: c.recov, tension: 0.35, yAxisID: 'y', borderWidth: 2.25, order: 0 },
-    { label: 'Asleep', data: rs.map((r) => (r.sleep_minutes != null ? +(r.sleep_minutes / 60).toFixed(2) : null)), _tip: c.sleepLight, backgroundColor: alpha(c.sleep, 0.28), hoverBackgroundColor: alpha(c.sleep, 0.5), yAxisID: 'y1', order: 1 }] },
+    { label: 'Asleep', data: rs.map((r) => (r.sleep_minutes != null ? +(r.sleep_minutes / 60).toFixed(2) : null)), _tip: c.sleep, backgroundColor: 'transparent', _dither: { color: c.sleep, level: 0.62, floor: 0.1 }, yAxisID: 'y1', order: 1 }] },
     options: { plugins: { tooltip: { callbacks: { label: (x) => (x.dataset.yAxisID === 'y1' ? ` Asleep ${hm(x.raw * 60)}` : ` ${x.dataset.label} ${x.raw ?? '—'}`) } } },
       scales: { y: yScale({ min: 0, max: 100, ticks: { stepSize: 25 } }), y1: yScale({ position: 'right', min: 0, max: 12, grid: { display: false }, ticks: { stepSize: 3, callback: (v) => `${v}h` } }), x: xScale() } } });
-  stepsChart('c2', rs);
   chart('c3', { _empty: s.resting_hr.count ? 'Needs a few more days of band data' : 'No data yet', _dates: dates(rs), type: 'line', data: { labels: labels(rs), datasets: [
     { label: 'Resting HR', data: rs.map((r) => r.resting_hr_avg7), borderColor: c.heart, backgroundColor: c.heart, tension: 0.35, yAxisID: 'y', borderWidth: 2.25 },
     { label: 'HRV', data: rs.map((r) => r.hrv_avg7), borderColor: c.hrv, backgroundColor: c.hrv, tension: 0.35, yAxisID: 'y1', borderWidth: 2.25 }] },
@@ -832,7 +1510,7 @@ function stepsChart(id, rs) {
   chart(id, { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [
     { type: 'line', label: '7-day avg', data: rs.map((r) => r.steps_avg7), borderColor: c.ink, backgroundColor: c.ink, borderWidth: 1.75, tension: 0.35, order: 0 },
     { type: 'line', label: 'Goal', data: rs.map(() => goal), borderColor: alpha(c.goal, 0.45), borderDash: [3, 4], borderWidth: 1.25, pointHoverRadius: 0, order: 1 },
-    { label: 'Steps', _tip: c.steps, data: rs.map((r) => r.steps), backgroundColor: rs.map((r) => (r.steps >= goal ? c.steps : alpha(c.steps, 0.32))), hoverBackgroundColor: rs.map((r) => (r.steps >= goal ? c.steps : alpha(c.steps, 0.55))), order: 2 }] },
+    { label: 'Steps', _tip: c.steps, data: rs.map((r) => r.steps), backgroundColor: 'transparent', _dither: (i) => (rs[i].steps >= goal ? { color: c.steps, level: 1, floor: 0.42 } : { color: c.steps, level: 0.52, floor: 0.125 }), order: 2 }] },
     options: { plugins: { tooltip: { filter: (x) => x.dataset.label !== 'Goal', callbacks: { label: (x) => ` ${x.dataset.label} ${fmt(x.raw)}` } } },
       scales: { x: xScale(), y: yScale({ beginAtZero: true, ticks: { callback: (v) => compact(v) } }) } } });
 }
@@ -843,52 +1521,74 @@ function pageSleep() {
   const rec = last('recovery'); const c = C();
   const nights = D.rows.slice(-14).filter((r) => r.sleep_minutes != null).reverse(); const lastNight = last('sleep_minutes');
   const recName = rec && rec.recovery_src === 'readiness' ? 'Daily Readiness' : 'Recovery (estimate)';
-  view.innerHTML = `${banner()}
+  view.innerHTML = `
   <header class="page"><div><h1>Sleep and recovery</h1><p>Duration, stages, timing and readiness</p></div>${rangeSeg()}</header>
-  <section class="report-sheet"><div class="readouts r4" style="border-top:0;padding-top:0">
+  <section class="report-sheet"><div class="readouts r4">
     ${readout('Average sleep, 7 days', c.sleep, hm(s.sleep_minutes.avg7), '', delta(s.sleep_minutes.avg7, s.sleep_minutes.prev7, ' min', true), spark(tail('sleep_minutes', 30), c.sleep))}
     ${readout('Sleep score, 7 days', c.sleepLight, fmt(s.sleep_score.avg7), D.available.sleep_score ? 'of 100' : '', D.available.sleep_score ? delta(s.sleep_score.avg7, s.sleep_score.prev7, '', true) : 'Not in this data', D.available.sleep_score ? spark(tail('sleep_score', 30), c.sleepLight) : '')}
     ${readout('Bed and wake, 14-day average', c.ink3, cons ? `${cons.avgBedtime}<small>to</small> ${cons.avgWaketime}` : '—', '', cons ? `Regularity <b>${cons.score}</b> of 100, bedtime ±${cons.sdBedMin} min` : '')}
     ${readout(rec && rec.recovery_src === 'readiness' ? 'Readiness today' : 'Recovery (estimate)', c.recov, rec ? rec.recovery : '—', 'of 100', rec ? (rec.readiness_state ? `State <b>${esc(rec.readiness_state)}</b>` : 'HRV, resting HR and sleep against baseline') : '', spark(tail('recovery', 30), c.recov))}
   </div></section>
   <div class="grid g2">
+    ${D.sleepPlanner ? `<div class="card full"><h3>Tonight’s sleep planner <small>Expected ${esc(D.sleepPlanner.dayType)} wake ${esc(D.sleepPlanner.expectedWake)} · ${D.sleepPlanner.efficiencyPct}% avg efficiency</small></h3>
+      <div class="planner-grid">
+        <div class="planner-meta">
+          <div><span>Tonight’s need</span><strong>${hm(D.sleepPlanner.tonightNeedMin)}</strong><small>Base ${hm(D.sleepPlanner.baseNeedMin)}${D.sleepPlanner.debtMin ? ` + debt` : ''}${D.sleepPlanner.strainExtraMin ? ` + ${D.sleepPlanner.strainExtraMin}m strain` : ''}</small></div>
+          <div><span>14-night sleep debt</span><strong>${D.sleepPlanner.debtMin ? hm(D.sleepPlanner.debtMin) : '0m'}</strong><small>${D.sleepPlanner.debtMin ? '20% folded into tonight’s need' : 'Bank is clear'}</small></div>
+        </div>
+        <div class="planner-beds">${D.sleepPlanner.targets.map((t, idx) => `<div class="bed-tier${idx === 0 ? ' is-peak' : ''}">
+          <span class="tier-pct">${t.pct}% · ${idx === 0 ? 'Peak' : idx === 1 ? 'Perform' : 'Get by'}</span>
+          <strong>${esc(t.bedtime)}</strong>
+          <small>${hm(t.asleepMin)} asleep · ~${t.cycles} cycles</small>
+        </div>`).join('')}</div>
+      </div>
+    </div>` : ''}
     <div class="card full"><h3>${hasStages ? 'Sleep stages per night' : 'Sleep duration'} ${hasStages ? legend([['', c.sleep, 'Deep'], ['', c.sleepLight, 'Light'], ['', c.rem, 'REM'], ['', c.wake, 'Awake'], ['dash', c.goal, 'Goal']]) : ''}</h3><div class="chart lg"><canvas id="s1"></canvas></div></div>
     <div class="card"><h3>Bed and wake times <small>Each bar is time in bed</small></h3><div class="chart"><canvas id="s2"></canvas></div><p class="note">Keeping bedtime within about 30 minutes night to night tends to help sleep quality.</p></div>
-    <div class="card"><h3>${recName} <small>${D.available.readiness ? 'From Google Health' : 'Computed here, not a Fitbit score'}</small></h3><div class="chart"><canvas id="s3"></canvas></div><div style="margin-top:10px">${legend([['', c.recov, '70 and up'], ['', alpha(c.recov, 0.55), '45–69'], ['', alpha(c.recov, 0.25), 'Under 45']])}</div></div>
-    <div class="card"><h3>Stage mix <small>Average of the last 14 nights</small></h3>${hasStages ? `<div class="ring"><canvas id="s4"></canvas><dl>
+    <div class="card"><h3>Stage mix <small>Average of the last 14 nights</small></h3>${hasStages ? `<div class="ring"><canvas class="dither-donut" id="s4" width="42" height="42" role="img" aria-label="Sleep stage mix" data-slices='${JSON.stringify([{ v: st.sleep_deep || 0, color: c.sleep, fill: 'gradient' }, { v: st.sleep_light || 0, color: c.sleepLight, fill: 'dotted' }, { v: st.sleep_rem || 0, color: c.rem, fill: 'hatched' }, { v: st.sleep_wake || 0, color: c.wake, fill: 'gradient' }])}'></canvas><dl>
       <dt><i style="background:${c.sleep}"></i>Deep</dt><dd>${hm(st.sleep_deep)}</dd><dd class="p">${Math.round(st.sleep_deep / tot * 100)}%</dd>
       <dt><i style="background:${c.sleepLight}"></i>Light</dt><dd>${hm(st.sleep_light)}</dd><dd class="p">${Math.round(st.sleep_light / tot * 100)}%</dd>
       <dt><i style="background:${c.rem}"></i>REM</dt><dd>${hm(st.sleep_rem)}</dd><dd class="p">${Math.round(st.sleep_rem / tot * 100)}%</dd>
       <dt><i style="background:${c.wake}"></i>Awake</dt><dd>${hm(st.sleep_wake)}</dd><dd class="p"></dd></dl></div>
       <p class="note">Typical adult ranges are roughly 10–25% deep and 15–25% REM. Night-to-night variation is normal.</p>` : '<p class="calm">No stage data in this dataset.</p>'}</div>
+    <div class="card"><h3>${recName} <small>${D.available.readiness ? 'From Google Health' : 'Computed here, not a Fitbit score'}</small></h3><div class="chart"><canvas id="s3"></canvas></div><div style="margin-top:10px">${legend([['', c.recov, '70 and up'], ['', alpha(c.recov, 0.55), '45–69'], ['', alpha(c.recov, 0.25), 'Under 45']])}</div></div>
     <div class="card"><h3>Sleep score ${D.available.sleep_score ? legend([['ln', c.sleep, 'Nightly'], ['ln', c.ink, '7-day average']]) : ''}</h3>${D.available.sleep_score ? '<div class="chart sm"><canvas id="s5"></canvas></div>' : '<p class="calm">Sleep score is not in this data.</p>'}</div>
-    <div class="card full"><h3>Recent nights</h3>${nights.length ? `<div class="tablewrap"><table><thead><tr><th>Night ending</th><th class="num">Bed</th><th class="num">Wake</th><th class="num">Asleep</th><th class="num">Deep</th><th class="num">REM</th><th class="num">Awake</th><th class="num">Score</th><th class="num">Readiness</th></tr></thead><tbody>
-      ${nights.map((r) => `<tr><td>${dLong(r.date)}</td><td class="num">${clock(r.bed_clock)}</td><td class="num">${clock(r.wake_clock)}</td><td class="num">${hm(r.sleep_minutes)}</td><td class="num">${r.sleep_deep != null ? r.sleep_deep + ' min' : '—'}</td><td class="num">${r.sleep_rem != null ? r.sleep_rem + ' min' : '—'}</td><td class="num">${r.sleep_wake != null ? r.sleep_wake + ' min' : '—'}</td><td class="num">${r.sleep_score ?? '—'}</td><td class="num">${r.readiness ?? '—'}</td></tr>`).join('')}</tbody></table></div>` : `<p class="calm">No nights tracked in the last two weeks.${lastNight ? ` The last sleep on record ends ${dLong(lastNight.date)}.` : ''} Wear the band to bed to fill this in.</p>`}</div>
+    <div class="card full"><h3>Recent nights ${nights.length > 7 ? `<button type="button" class="btn ghost why-btn" id="nightsMore" aria-expanded="false">Show all ${nights.length}</button>` : ''}</h3>${nights.length ? `<div class="tablewrap"><table><thead><tr><th>Night ending</th><th class="num">Bed</th><th class="num">Wake</th><th class="num">Asleep</th><th class="num">Deep</th><th class="num">REM</th><th class="num">Awake</th><th class="num">Score</th><th class="num">Readiness</th></tr></thead><tbody>
+      ${nights.map((r, i) => `<tr${i >= 7 ? ' class="night-extra" hidden' : ''}><td>${dLong(r.date)}</td><td class="num">${clock(r.bed_clock)}</td><td class="num">${clock(r.wake_clock)}</td><td class="num">${hm(r.sleep_minutes)}</td><td class="num">${r.sleep_deep != null ? r.sleep_deep + ' min' : '—'}</td><td class="num">${r.sleep_rem != null ? r.sleep_rem + ' min' : '—'}</td><td class="num">${r.sleep_wake != null ? r.sleep_wake + ' min' : '—'}</td><td class="num">${r.sleep_score ?? '—'}</td><td class="num">${r.readiness ?? '—'}</td></tr>`).join('')}</tbody></table></div>` : `<p class="calm">No nights tracked in the last two weeks.${lastNight ? ` The last sleep on record ends ${dLong(lastNight.date)}.` : ''} Wear the band to bed to fill this in.</p>`}</div>
   </div>`;
+  const nightsMore = $('#nightsMore');
+  if (nightsMore) nightsMore.onclick = () => {
+    const extras = [...document.querySelectorAll('.night-extra')];
+    const show = extras[0] && extras[0].hidden;
+    extras.forEach((tr) => { tr.hidden = !show; });
+    nightsMore.textContent = show ? 'Show 7 nights' : `Show all ${nights.length}`;
+    nightsMore.setAttribute('aria-expanded', String(!!show));
+  };
   const h = (k) => rs.map((r) => (r[k] != null ? +(r[k] / 60).toFixed(2) : null));
   chart('s1', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: hasStages ? [
-    { label: 'Deep', data: h('sleep_deep'), backgroundColor: c.sleep, stack: 's', borderRadius: 0 }, { label: 'Light', data: h('sleep_light'), backgroundColor: c.sleepLight, stack: 's', borderRadius: 0 },
-    { label: 'REM', data: h('sleep_rem'), backgroundColor: c.rem, stack: 's', borderRadius: 0 }, { label: 'Awake', data: h('sleep_wake'), backgroundColor: c.wake, stack: 's', borderRadius: { topLeft: 3, topRight: 3 } },
+    { label: 'Deep', _tip: c.sleep, data: h('sleep_deep'), backgroundColor: 'transparent', _dither: { color: c.sleep, level: 0.9, floor: 0.45, localFade: true }, stack: 's' },
+    { label: 'Light', _tip: c.sleepLight, data: h('sleep_light'), backgroundColor: 'transparent', _dither: { color: c.sleepLight, variant: 'dotted' }, stack: 's' },
+    { label: 'REM', _tip: c.rem, data: h('sleep_rem'), backgroundColor: 'transparent', _dither: { color: c.rem, variant: 'hatched' }, stack: 's' },
+    { label: 'Awake', _tip: c.wake, data: h('sleep_wake'), backgroundColor: 'transparent', _dither: { color: c.wake, level: 0.55, floor: 0.25, localFade: true }, stack: 's' },
     { type: 'line', label: 'Goal', data: rs.map(() => D.settings.sleepGoalMinutes / 60), borderColor: alpha(c.goal, 0.5), borderDash: [3, 4], borderWidth: 1.25, pointHoverRadius: 0 }]
-    : [{ label: 'Asleep', data: h('sleep_minutes'), backgroundColor: c.sleep }] },
+    : [{ label: 'Asleep', _tip: c.sleep, data: h('sleep_minutes'), backgroundColor: 'transparent', _dither: { color: c.sleep, level: 0.85, floor: 0.15 } }] },
     options: { plugins: { tooltip: { filter: (x) => x.dataset.label !== 'Goal', callbacks: { label: (x) => ` ${x.dataset.label} ${hm(x.raw * 60)}` } } }, scales: { x: xScale({ stacked: true, ticks: { maxTicksLimit: 10, maxRotation: 0, autoSkipPadding: 14, padding: 6 } }), y: yScale({ stacked: true, ticks: { stepSize: 2, callback: (v) => `${v}h` } }) } } });
   const bc = rs.map((r) => r.bed_clock).filter((v) => v != null), wc = rs.map((r) => r.wake_clock).filter((v) => v != null);
   const yMin = bc.length ? Math.floor((Math.min(...bc) - 30) / 60) * 60 : 600, yMax = wc.length ? Math.ceil((Math.max(...wc) + 30) / 60) * 60 : 1200;
-  chart('s2', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [{ label: 'In bed', data: rs.map((r) => (r.bed_clock != null && r.wake_clock != null ? [r.bed_clock, r.wake_clock] : null)), backgroundColor: alpha(c.sleep, 0.75), hoverBackgroundColor: c.sleep, borderRadius: 3, borderSkipped: false }] },
+  chart('s2', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [{ label: 'In bed', _tip: c.sleep, data: rs.map((r) => (r.bed_clock != null && r.wake_clock != null ? [r.bed_clock, r.wake_clock] : null)), backgroundColor: 'transparent', _dither: { color: c.sleep, level: 0.85, floor: 0.22, localFade: true }, borderSkipped: false }] },
     options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${clock(x.raw[0])} to ${clock(x.raw[1])}` } } }, scales: { x: xScale(), y: yScale({ reverse: true, min: yMin, max: yMax, ticks: { stepSize: 120, callback: (v) => clock(v) } }) } } });
-  chart('s3', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [{ label: recName, data: rs.map((r) => r.recovery), backgroundColor: rs.map((r) => (r.recovery >= 70 ? c.recov : r.recovery >= 45 ? alpha(c.recov, 0.55) : alpha(c.recov, 0.25))) }] },
+  chart('s3', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [{ label: recName, _tip: c.recov, data: rs.map((r) => r.recovery), backgroundColor: 'transparent', _dither: (i) => { const v = rs[i].recovery; return v >= 70 ? { color: c.recov, level: 0.96, floor: 0.35 } : v >= 45 ? { color: c.recov, level: 0.62, floor: 0.16 } : { color: c.recov, level: 0.32, floor: 0.1 }; } }] },
     options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${x.dataset.label} ${x.raw ?? '—'}` } } }, scales: { y: yScale({ min: 0, max: 100, ticks: { stepSize: 25 } }), x: xScale() } } });
-  if (hasStages) chart('s4', { type: 'doughnut', data: { labels: ['Deep', 'Light', 'REM', 'Awake'], datasets: [{ data: [st.sleep_deep, st.sleep_light, st.sleep_rem, st.sleep_wake], backgroundColor: [c.sleep, c.sleepLight, c.rem, c.wake], borderWidth: 2, borderColor: c.ground, hoverOffset: 0, borderRadius: 2 }] },
-    options: { cutout: '70%', responsive: false, interaction: {}, plugins: { tooltip: { callbacks: { title: () => '', label: (x) => ` ${x.label} ${hm(x.raw)}` } } } } });
-  if (D.available.sleep_score) chart('s5', { _dates: dates(rs), type: 'line', data: { labels: labels(rs), datasets: [{ label: 'Score', data: rs.map((r) => r.sleep_score), borderColor: c.sleep, backgroundColor: alpha(c.sleep, 0.08), fill: 'start', tension: 0.35, borderWidth: 1.75 }, { label: '7-day avg', data: rs.map((r) => r.sleep_score_avg7), borderColor: c.ink, backgroundColor: c.ink, borderWidth: 1.5, tension: 0.35 }] },
-    options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${x.dataset.label} ${fmt(x.raw, 0)}` } } }, scales: { y: yScale({ suggestedMin: 50, max: 100 }), x: xScale() } } });
+  if (D.available.sleep_score) chart('s5', { _dates: dates(rs), type: 'line', data: { labels: labels(rs), datasets: [{ label: 'Score', data: rs.map((r) => r.sleep_score), borderColor: c.sleep, backgroundColor: 'transparent', fill: false, tension: 0.35, borderWidth: 1.75 }, { label: '7-day avg', data: rs.map((r) => r.sleep_score_avg7), borderColor: c.ink, backgroundColor: c.ink, borderWidth: 1.5, tension: 0.35 }] },
+    options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${x.dataset.label} ${fmt(x.raw, 0)}` } } }, scales: { y: yScale({ suggestedMin: 50, max: 100 }), x: xScale() } },
+    plugins: [ditherAreaPlugin({ color: () => C().sleep, level: 0.56, cell: 3 })] });
 }
 
 function pageActivity() {
   const rs = rows(); const s = D.summary; const k = D.streaks; const c = C();
-  view.innerHTML = `${banner()}
+  view.innerHTML = `
   <header class="page"><div><h1>Steps and activity</h1><p>Daily movement, active minutes and streaks</p></div>${rangeSeg()}</header>
-  <section class="report-sheet"><div class="readouts r4" style="border-top:0;padding-top:0">
+  <section class="report-sheet"><div class="readouts r4">
     ${readout('Steps, 7-day average', c.steps, fmt(s.steps.avg7), '', delta(s.steps.avg7, s.steps.prev7, '', true), spark(tail('steps', 30), c.steps, { goal: D.settings.stepGoal }))}
     ${readout('Active minutes, 7-day average', c.steps, fmt(s.active_minutes.avg7), 'min', delta(s.active_minutes.avg7, s.active_minutes.prev7, ' min', true), spark(tail('active_minutes', 30), c.steps))}
     ${readout('Goal streak', c.ink3, k.current, k.current === 1 ? 'day' : 'days', `Longest <b>${k.longest}</b>. Goal met ${k.hitLast30} of the last ${k.daysLast30} days`)}
@@ -896,35 +1596,42 @@ function pageActivity() {
   </div></section>
   <div class="grid g2">
     <div class="card full"><h3>Daily steps ${legend([['', c.steps, `Goal met (${fmt(D.settings.stepGoal)})`], ['', alpha(c.steps, 0.35), 'Under goal'], ['ln', c.ink, '7-day average'], ['dash', c.goal, 'Goal']])}</h3><div class="chart lg"><canvas id="a1"></canvas></div></div>
+    <div class="card"><h3>Day strain &amp; training load ${(() => { const lr = D.rows[D.rows.length - 1]; return lr && lr.acwr != null ? `<span class="pill ${lr.acwr <= 1.3 && lr.acwr >= 0.8 ? 'real' : 'sample'}"><i></i>ACWR ${fmt(lr.acwr, 2)} · ${esc(lr.acwr_band)}</span>` : ''; })()}</h3><div class="chart"><canvas id="a5"></canvas></div><p class="note">Log-scale cardio strain (0–21). ACWR 0.8–1.3 is the steady training sweet spot.</p></div>
     <div class="card"><h3>Active minutes ${legend([['', c.steps, 'Very active'], ['', alpha(c.steps, 0.4), 'Fairly active']])}</h3><div class="chart"><canvas id="a2"></canvas></div><p class="note">WHO guideline: 150–300 minutes of moderate activity a week, about 22–43 a day.</p></div>
-    <div class="card"><h3>Weekly averages <small>Steps per day</small></h3><div class="chart"><canvas id="a3"></canvas></div></div>
+    <div class="card"><h3>Weekly averages <small>Steps per day</small></h3><div class="chart sm"><canvas id="a3"></canvas></div></div>
     <div class="card"><h3>Calories burned</h3>${D.available.calories ? '<div class="chart sm"><canvas id="a4"></canvas></div>' : '<p class="calm">Calories are not in this data.</p>'}</div>
+    ${D.exercises && D.exercises.length ? `<div class="card"><h3>Recent workouts <small>${D.exercises.length} logged</small></h3><div class="tablewrap"><table><thead><tr><th>Date</th><th>Activity</th><th class="num">Duration</th><th class="num">Distance</th><th class="num">Calories</th></tr></thead><tbody>
+      ${D.exercises.slice(-8).reverse().map((ex) => `<tr><td>${dShort(ex.date)}</td><td>${esc(ex.name || ex.type)}</td><td class="num">${ex.duration_min} min</td><td class="num">${ex.distance_km != null ? `${fmt(ex.distance_km, 2)} km` : '—'}</td><td class="num">${ex.calories != null ? `${fmt(ex.calories)} kcal` : '—'}</td></tr>`).join('')}</tbody></table></div></div>` : ''}
     <div class="card"><h3>Week by week</h3><div class="tablewrap"><table><thead><tr><th>Week of</th><th class="num">Steps a day</th><th class="num">Active min a day</th><th class="num">Sleep</th></tr></thead><tbody>
       ${D.weekly.slice(-8).reverse().map((w) => `<tr><td>${dShort(w.week)}</td><td class="num">${fmt(w.steps)}</td><td class="num">${fmt(w.active_minutes)}</td><td class="num">${hm(w.sleep_minutes)}</td></tr>`).join('')}</tbody></table></div></div>
   </div>`;
   stepsChart('a1', rs);
   chart('a2', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [
-    { label: 'Very active', data: rs.map((r) => r.very_active_minutes ?? r.active_minutes), backgroundColor: c.steps, stack: 'a', borderRadius: 0 },
-    { label: 'Fairly active', data: rs.map((r) => r.fairly_active_minutes), _tip: alpha(c.steps, 0.6), backgroundColor: alpha(c.steps, 0.4), stack: 'a', borderRadius: { topLeft: 3, topRight: 3 } }] },
+    { label: 'Very active', _tip: c.steps, data: rs.map((r) => r.very_active_minutes ?? r.active_minutes), backgroundColor: 'transparent', _dither: { color: c.steps, level: 0.92, floor: 0.36, localFade: true }, stack: 'a' },
+    { label: 'Fairly active', data: rs.map((r) => r.fairly_active_minutes), _tip: alpha(c.steps, 0.6), backgroundColor: 'transparent', _dither: { color: c.steps, variant: 'dotted' }, stack: 'a' }] },
     options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${x.dataset.label} ${fmt(x.raw)} min` } } }, scales: { x: xScale({ stacked: true }), y: yScale({ stacked: true, beginAtZero: true }) } } });
   const wk = D.weekly.slice(range ? -Math.ceil(range / 7) - 1 : 0);
-  chart('a3', { type: 'bar', data: { labels: wk.map((w) => dShort(w.week)), datasets: [{ label: 'Average steps', data: wk.map((w) => w.steps), backgroundColor: alpha(c.steps, 0.8), hoverBackgroundColor: c.steps, borderRadius: 5 }] },
+  chart('a3', { type: 'bar', data: { labels: wk.map((w) => dShort(w.week)), datasets: [{ label: 'Average steps', _tip: c.steps, data: wk.map((w) => w.steps), backgroundColor: 'transparent', _dither: (i) => (i === wk.length - 1 ? { color: c.steps, level: 1, floor: 0.52 } : { color: c.steps, level: 0.75, floor: 0.125 }) }] },
     options: { plugins: { tooltip: { callbacks: { title: (i) => `Week of ${i[0].label}`, label: (x) => ` ${fmt(x.raw)} steps a day` } } }, scales: { x: xScale(), y: yScale({ beginAtZero: true, ticks: { callback: (v) => compact(v) } }) } } });
-  if (D.available.calories) chart('a4', { _dates: dates(rs), type: 'line', data: { labels: labels(rs), datasets: [{ label: 'Calories', data: rs.map((r) => r.calories), borderColor: c.ink2, backgroundColor: alpha(c.ink, 0.05), fill: 'start', tension: 0.35, borderWidth: 1.75 }] },
-    options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${fmt(x.raw)} kcal` } } }, scales: { x: xScale(), y: yScale({ ticks: { callback: (v) => compact(v) } }) } } });
+  if (D.available.calories) chart('a4', { _dates: dates(rs), type: 'line', data: { labels: labels(rs), datasets: [{ label: 'Calories', data: rs.map((r) => r.calories), borderColor: c.ink2, backgroundColor: 'transparent', fill: false, tension: 0.35, borderWidth: 1.75 }] },
+    options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${fmt(x.raw)} kcal` } } }, scales: { x: xScale(), y: yScale({ ticks: { callback: (v) => compact(v) } }) } },
+    plugins: [ditherAreaPlugin({ color: () => C().ink3, level: 0.45, cell: 3 })] });
+  chart('a5', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [{ label: 'Day strain', _tip: c.recov, data: rs.map((r) => r.strain), backgroundColor: 'transparent', _dither: (i) => { const v = rs[i].strain || 0; return v >= 14 ? { color: c.heart, level: 0.96, floor: 0.36 } : v >= 9 ? { color: c.recov, level: 0.78, floor: 0.2 } : { color: c.steps, level: 0.52, floor: 0.14 }; } }] },
+    options: { plugins: { tooltip: { callbacks: { label: (x) => ` Strain ${fmt(x.raw, 1)} / 21` } } }, scales: { x: xScale(), y: yScale({ min: 0, max: 21, ticks: { stepSize: 7 } }) } } });
 }
 
 function pageHeart() {
   const rs = rows(); const s = D.summary; const c = C();
   const hrFlags = D.flags.filter((f) => f.metric === 'resting_hr' || f.metric === 'hrv');
-  view.innerHTML = `${banner()}
+  view.innerHTML = `
   <header class="page"><div><h1>Heart rate and HRV</h1><p>Resting heart rate, heart-rate variability and your personal baseline</p></div>${rangeSeg()}</header>
-  <section class="report-sheet"><div class="readouts r4" style="border-top:0;padding-top:0">
+  <section class="report-sheet"><div class="readouts r4">
     ${readout('Resting heart rate, latest', c.heart, fmt(s.resting_hr.latest, 1), 'bpm', `7-day <b>${fmt(s.resting_hr.avg7, 1)}</b>, 30-day <b>${fmt(s.resting_hr.avg30, 1)}</b>`, spark(tail('resting_hr', 30), c.heart))}
     ${readout('HRV, latest', c.hrv, fmt(s.hrv.latest, 1), 'ms', `7-day <b>${fmt(s.hrv.avg7, 1)}</b>, 30-day <b>${fmt(s.hrv.avg30, 1)}</b>`, spark(tail('hrv', 30), c.hrv))}
     ${readout('SpO₂, 7-day average', c.recov, fmt(s.spo2_avg.avg7, 1), D.available.spo2_avg ? '%' : '', D.available.spo2_avg ? 'Overnight average' : 'Not in this data', D.available.spo2_avg ? spark(tail('spo2_avg', 30), c.recov) : '')}
     ${readout('Breathing rate, 7 days', c.ink3, fmt(s.breathing_rate.avg7, 1), D.available.breathing_rate ? 'per min' : '', D.available.breathing_rate ? 'During sleep' : 'Not in this data', D.available.breathing_rate ? spark(tail('breathing_rate', 30), c.ink3) : '')}
   </div></section>
+  ${intradayCard()}
   <div class="grid g2">
     <div class="card"><h3>Resting heart rate ${legend([['ln', c.heart, '7-day average'], ['', alpha(c.heart, 0.15), 'Usual range']])}</h3><div class="chart"><canvas id="h1"></canvas></div><p class="note">Lower than usual often tracks with good recovery and fitness. Higher than usual commonly follows poor sleep, alcohol, stress, heat, hard training or getting sick.</p></div>
     <div class="card"><h3>HRV (RMSSD) ${legend([['ln', c.hrv, '7-day average'], ['', alpha(c.hrv, 0.15), 'Usual range']])}</h3><div class="chart"><canvas id="h2"></canvas></div><p class="note">HRV is very personal. Compare it only with your own baseline and watch the 7-day trend rather than single nights.</p></div>
@@ -934,8 +1641,9 @@ function pageHeart() {
       <p class="note">Compared with your previous 30 days. Observations only — not a diagnosis.</p></div>
     <div class="card"><h3>${D.available.spo2_avg ? 'SpO₂ and breathing rate' : 'All-day heart rate'} ${D.available.spo2_avg ? legend([['ln', c.recov, 'SpO₂ %'], ['ln', c.ink3, 'Breaths per min']]) : legend([['ln', c.heart, 'Daily average'], ['', alpha(c.heart, 0.25), 'Low to high']])}</h3><div class="chart sm"><canvas id="h3"></canvas></div></div>
   </div>`;
+  initIntraday();
   const band = (k, color) => [
-    { label: 'Usual high', data: rs.map((r) => (r[k + '_base'] != null ? r[k + '_base'] + (r[k + '_sd'] || 0) : null)), borderWidth: 0, pointHoverRadius: 0, backgroundColor: alpha(color, 0.1), fill: '+1', tension: 0.35 },
+    { label: 'Usual high', data: rs.map((r) => (r[k + '_base'] != null ? r[k + '_base'] + (r[k + '_sd'] || 0) : null)), borderWidth: 0, pointHoverRadius: 0, backgroundColor: ditherPattern(color, 0.14, { cell: 3, bgAlpha: 0.05 }), fill: '+1', tension: 0.35 },
     { label: 'Usual low', data: rs.map((r) => (r[k + '_base'] != null ? r[k + '_base'] - (r[k + '_sd'] || 0) : null)), borderWidth: 0, pointHoverRadius: 0, tension: 0.35 }];
   const flagged = (k) => new Set(D.flags.filter((f) => f.metric === k).map((f) => f.date));
   const line = (id, k, color, unit) => { const fl = flagged(k); chart(id, { _dates: dates(rs), type: 'line', data: { labels: labels(rs), datasets: [
@@ -958,7 +1666,7 @@ function pageHeart() {
 const IH = { dates: null, date: null, cache: new Map(), chart: null, sample: false, last: null };
 const hhmm = (m) => `${String(Math.floor(m / 60) % 24).padStart(2, '0')}:${String(Math.round(m) % 60).padStart(2, '0')}`;
 const ZONE_NAME = { LIGHT: 'Light', MODERATE: 'Moderate', VIGOROUS: 'Vigorous', PEAK: 'Peak' };
-function intradayCard({ locked = false } = {}) {
+function intradayCard() {
   return `<section class="card ih" id="ih" aria-labelledby="ihTitle" aria-busy="true">
     <div class="ih-head"><h3 id="ihTitle">Heart rate through the day <small id="ihSub">Loading…</small></h3>
       <div class="daypick" id="ihPick" hidden><button class="dp-btn" id="ihPrev" aria-label="Previous day with heart-rate data">${chev(-1)}</button><span class="dp-date" id="ihDate" aria-live="polite"></span><button class="dp-btn" id="ihNext" aria-label="Next day with heart-rate data">${chev(1)}</button></div></div>
@@ -968,17 +1676,23 @@ function intradayCard({ locked = false } = {}) {
     <p class="ih-legend" id="ihLegend"></p>
   </section>`;
 }
-function chev(dir) { return `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="${dir < 0 ? 'M10 3.5 5.5 8l4.5 4.5' : 'M6 3.5 10.5 8 6 12.5'}" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`; }
+function chev(dir, cls = '') { return `<svg${cls ? ` class="${cls}"` : ''} viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="${dir < 0 ? 'M10 3.5 5.5 8l4.5 4.5' : 'M6 3.5 10.5 8 6 12.5'}" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`; }
 async function initIntraday(opts = {}) {
+  const host = $('#ih');
+  if (!host) return;
   try {
-    if (!IH.dates) { const j = await (await api('/api/intraday')).json(); IH.dates = j.dates || []; IH.sample = !!j.sample; }
-    if (!document.getElementById('ih')) return;
+    if (!IH.dates) {
+      const j = await (await api('/api/intraday')).json();
+      if (!host.isConnected) return;
+      IH.dates = j.dates || [];
+      IH.sample = !!j.sample;
+    }
     if (!IH.dates.length) return ihEmpty('No all-day heart rate yet. Wear the band and upload a new export.');
     const pick = $('#ihPick');
     if (opts.locked) {
       if (pick) pick.hidden = true;
       if (opts.date && IH.dates.includes(opts.date)) IH.date = opts.date;
-      else return ihEmpty(opts.date ? 'No heart rate for today yet. Wear the band and sync.' : 'No all-day heart rate yet.');
+      else return ihEmpty(opts.date ? 'No heart rate for this day. Wear the band and sync.' : 'No all-day heart rate yet.');
     } else {
       if (!IH.date || !IH.dates.includes(IH.date)) IH.date = IH.dates[IH.dates.length - 1];
       if (pick) pick.hidden = false;
@@ -986,7 +1700,7 @@ async function initIntraday(opts = {}) {
       $('#ihPick').onkeydown = (e) => { if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); ihStep(e.key === 'ArrowLeft' ? -1 : 1); } };
     }
     await ihShow(IH.date);
-  } catch (e) { ihEmpty('Could not load heart rate for this day.'); }
+  } catch (e) { if (host?.isConnected) ihEmpty('Could not load heart rate for this day.'); }
 }
 function ihEmpty(text) {
   const card = document.getElementById('ih'); if (!card) return; card.setAttribute('aria-busy', 'false');
@@ -1025,23 +1739,22 @@ function ihSetReadout(bpm, minute, hovering) {
   }
   el.innerHTML = `<strong>${fmt(bpm, 0)}</strong><span>bpm at ${hhmm(minute)} IST</span>`;
 }
-// Zone washes: barely-there warm bands on the olive raise — blend first, visibility second.
-// Quiet legend under the chart names Moderate / Vigorous / Peak with thresholds.
+// Quiet flat zone washes (never dithered, so they never collide with the Bayer HR area below).
 function zoneWashPlugin(zones) {
   return { id: 'zoneWash', beforeDatasetsDraw(ch) {
     if (!zones || !zones.length) return;
     const { ctx: g, chartArea: a, scales: { y } } = ch;
     if (!a || !y) return;
     g.save();
-    // Paper washes on olive raise — barely there, stronger only for Peak.
-    const opac = { MODERATE: 0.022, VIGOROUS: 0.036, PEAK: 0.055 };
+    const heart = C().heart;
+    const opac = { MODERATE: 0.032, VIGOROUS: 0.055, PEAK: 0.085 };
     zones.forEach((z) => {
       const pMax = y.getPixelForValue(Math.min(z.max, y.max));
       const pMin = y.getPixelForValue(z.min);
       const top = Math.max(a.top, Math.min(pMax, pMin));
       const bot = Math.min(a.bottom, Math.max(pMax, pMin));
       if (bot - top < 2) return;
-      g.fillStyle = `rgba(243, 239, 228, ${opac[z.type] ?? 0.03})`;
+      g.fillStyle = alpha(heart, opac[z.type] ?? 0.04);
       g.fillRect(a.left, top, a.right - a.left, bot - top);
     });
     g.restore();
@@ -1060,11 +1773,11 @@ async function ihShow(date) {
   const card = document.getElementById('ih'); if (!card) return;
   const i = IH.dates.indexOf(date); $('#ihPrev').disabled = i <= 0; $('#ihNext').disabled = i >= IH.dates.length - 1;
   $('#ihDate').textContent = dFull(date);
-  const day = await ihDay(date); if (!document.getElementById('ih') || IH.date !== date) return;
+  const day = await ihDay(date); if (!card.isConnected || IH.date !== date) return;
   if (!day) return ihEmpty('No heart rate for this day.');
   const c = C(); const A = ihAnalyse(day); const row = D.rows.find((r) => r.date === date); const rhr = row && row.resting_hr != null ? row.resting_hr : null;
   card.setAttribute('aria-busy', 'false');
-  $('#ihSub').textContent = A.first != null ? `Band worn ${hhmm(A.first)}–${hhmm(A.last + 1)} IST${IH.sample ? ' · sample' : ''}` : '';
+  $('#ihSub').textContent = A.first != null ? `Readings from ${hhmm(A.first)} to ${A.last === 1439 ? '24:00' : hhmm(A.last + 1)} IST` : '';
   const zoneStat = A.zones.length ? A.zones.map((z) => [`${ZONE_NAME[z.type] || z.type} <small>${z.min}+</small>`, hmShort(A.inZone[z.type])]) : [['Above 100 bpm', hmShort(A.above)]];
   const mets = [
     ['Lowest', `${fmt(A.lo)}<small>bpm</small>`, `at ${hhmm(A.loAt)}`],
@@ -1078,10 +1791,10 @@ async function ihShow(date) {
   const zoneLeg = A.zones.length
     ? A.zones.map((z) => {
         const o = ({ MODERATE: 0.22, VIGOROUS: 0.36, PEAK: 0.55 })[z.type] ?? 0.3;
-        return `<span class="zleg"><i style="background:rgba(243,239,228,${o})"></i>${ZONE_NAME[z.type] || z.type} <small>${z.min}+</small></span>`;
+        return `<span class="zleg"><i style="background:${alpha(c.heart, o)}"></i>${ZONE_NAME[z.type] || z.type} <small>${z.min}+</small></span>`;
       }).join('')
     : '';
-  $('#ihLegend').innerHTML = `${zoneLeg}<span class="gapnote">Gaps are times the band was off.</span>`;
+  $('#ihLegend').innerHTML = `${zoneLeg}<span class="gapnote">Gaps indicate missing readings.</span>`;
   // Default readout = last worn sample (Fathom: show last until pointer moves)
   IH.last = A.last != null ? { bpm: day.avg[A.last], minute: A.last } : null;
   ihSetReadout(IH.last ? IH.last.bpm : null, IH.last ? IH.last.minute : 0, false);
@@ -1090,7 +1803,7 @@ async function ihShow(date) {
   const zoneTop = A.zones.length ? A.zones[A.zones.length - 1].min + 8 : 0;
   const yMax = Math.ceil((Math.max(A.hi || 120, zoneTop) + yPad) / 5) * 5;
   const cfg = { type: 'line', _noGuide: true, data: { datasets: [
-    { label: 'Heart rate', data: A.pts, borderColor: c.heart, backgroundColor: c.ink, borderWidth: 2.2,
+    { label: 'Heart rate', data: A.pts, borderColor: c.heart, backgroundColor: 'transparent', fill: false, borderWidth: 1.85,
       spanGaps: false, tension: 0, pointRadius: 0, pointHoverRadius: 0, pointHitRadius: 0,
       borderCapStyle: 'round', borderJoinStyle: 'round' }] },
     options: { parsing: false, normalized: true,
@@ -1103,13 +1816,13 @@ async function ihShow(date) {
       scales: {
         x: { type: 'linear', min: 0, max: 1440, grid: { display: false },
           border: { display: true, color: alpha(c.ink, 0.22), width: 1 },
-          ticks: { stepSize: 360, maxRotation: 0, padding: 10, autoSkip: false, color: alpha(c.ink, 0.42),
-            font: { size: 11, family: '"Schibsted Grotesk","Avenir Next",system-ui,sans-serif' },
+          ticks: { stepSize: 360, maxRotation: 0, padding: 10, autoSkip: false, color: c.ink3,
+            font: { size: 11, family: '"Instrument Sans","Avenir Next",system-ui,sans-serif' },
             callback: (v) => (v % 360 === 0 ? (v === 1440 ? '24:00' : hhmm(v)) : '') } },
-        y: { min: yMin, max: yMax, display: false, border: { display: false }, grid: { display: false }, ticks: { display: false } } } },
-    plugins: [zoneWashPlugin(A.zones), ihHoverDot] };
+        y: yScale({ min: yMin, max: yMax, ticks: { maxTicksLimit: 5 } }) } },
+    plugins: [zoneWashPlugin(A.zones), ditherAreaPlugin({ color: () => C().heart, level: 0.66, cell: 3, intraday: true }), ihHoverDot] };
   if (IH.chart) { charts = charts.filter((x) => x !== IH.chart); IH.chart.destroy(); IH.chart = null; }
-  const cv = document.getElementById('ihc'); if (!cv) return;
+  const cv = $('#ihc'); if (!cv) return;
   chart('ihc', cfg); IH.chart = charts[charts.length - 1];
   ihBindPointer(cv, A.pts);
   const nb = IH.dates[i - 1], na = IH.dates[i + 1]; [nb, na].forEach((d) => d && ihDay(d));
@@ -1191,15 +1904,15 @@ function pageCoach() {
   const cs = D.coach || {};
   const sugg = ['How has my sleep been this week?', 'Why might my resting HR have gone up recently?', 'Am I recovered enough for a hard workout today?', 'How can I make my bedtime more consistent?', 'Compare my steps this week with last week'];
   const pathLabel = cs.path === 'oauth' ? 'SuperGrok' : (cs.path === 'apikey' ? (cs.provider || 'API key') : null);
-  view.innerHTML = `<div class="coach-page">${banner()}
-  <header class="page"><div><h1>Coach</h1><p>Ask about your sleep, activity and heart data. General wellness guidance, not medical advice.</p></div>
-  <div class="row">${cs.configured && pathLabel ? `<span class="pill real"><i></i>${esc(pathLabel)}</span>` : ''}<button type="button" class="btn ghost" id="ctxBtn" aria-expanded="false" aria-controls="ctx">What the coach sees</button><button type="button" class="btn ghost" id="coachConnBtn">${cs.configured ? 'Connection' : 'Set up'}</button>${cs.configured ? '<button type="button" class="btn ghost" id="clearChat">New chat</button>' : ''}</div></header>
+  view.innerHTML = `<div class="coach-page">
+  <header class="page"><div><h1>Coach</h1><p>For general wellness only. Ask a clinician for medical advice.</p></div>
+  <div class="row">${cs.configured && pathLabel ? `<span class="pill real"><i></i>${esc(pathLabel)}</span>` : ''}<button type="button" class="btn ghost" id="ctxBtn" aria-expanded="false" aria-controls="ctx">What the coach sees</button>${cs.configured ? '<button type="button" class="btn ghost" id="coachConnBtn">Connection</button>' : ''}${cs.configured ? '<button type="button" class="btn ghost" id="clearChat">New chat</button>' : ''}</div></header>
   <pre class="report" id="ctx" hidden style="margin:0 0 16px"></pre>
   <div id="coachSetup" class="coach-setup" ${cs.configured ? 'hidden' : ''}></div>
   <div class="chat" id="coachChat"${cs.configured ? '' : ' hidden'}>
     <div class="msgs" id="msgs" aria-live="polite"></div>
     ${cs.configured ? `<div class="chips" id="chips">${sugg.map((q) => `<button type="button" class="chip">${esc(q)}</button>`).join('')}</div>` : ''}
-    <form class="composer" id="composer"${cs.configured ? '' : ' hidden'}><label for="q" class="sr" style="position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)">Message</label><textarea id="q" rows="1" placeholder="${cs.configured ? 'Ask about your data…' : 'Coach is off'}" ${cs.configured ? '' : 'disabled'}></textarea><button class="btn" ${cs.configured ? '' : 'disabled'}>Send</button></form>
+    <form class="composer" id="composer"${cs.configured ? '' : ' hidden'}><label for="q" class="sr" style="position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)">Message</label><textarea id="q" rows="1" enterkeyhint="send" placeholder="${cs.configured ? 'Ask about your data…' : 'Coach is off'}" ${cs.configured ? '' : 'disabled'}></textarea><button class="btn" ${cs.configured ? '' : 'disabled'}>Send</button></form>
   </div></div>`;
 
   const box = $('#msgs');
@@ -1240,7 +1953,7 @@ function pageCoach() {
         </div>`
       : `<div class="conn-card" id="oauthCard">
           <div class="conn-head"><h3>Connect SuperGrok</h3><span class="pill">Subscription</span></div>
-          <p>Sign in with your SuperGrok or X Premium+ account. No API key needed — usage comes from your subscription.</p>
+          <p>Sign in with your SuperGrok or X Premium+ account. Usage comes from your subscription.</p>
           <div class="row"><button type="button" class="btn" id="oauthStart">Connect SuperGrok</button></div>
           <div id="oauthFlow"></div>
           <p class="note">If your plan blocks this connection, use an API key from console.x.ai instead.</p>
@@ -1257,7 +1970,7 @@ function pageCoach() {
           </div>
           <form id="keyForm" class="key-form" hidden>
             <label>Provider<select name="provider"><option value="xai">xAI (Grok)</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Gemini</option></select></label>
-            <label>API key<input name="key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste key — stored only on this server" required minlength="8"></label>
+            <label>API key<input name="key" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Paste your API key" required minlength="8"></label>
             <div class="row"><button class="btn" type="submit">Save key</button><button class="btn ghost" type="button" id="keyCancel">Cancel</button></div>
           </form>
         </div>`
@@ -1266,14 +1979,14 @@ function pageCoach() {
           <p>Add a key from console.x.ai (or OpenAI, Anthropic, Gemini). It is saved on this server only and never shown again in full.</p>
           <form id="keyForm" class="key-form">
             <label>Provider<select name="provider"><option value="xai" selected>xAI (Grok)</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Gemini</option></select></label>
-            <label>API key<input name="key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste key — stored only on this server" required minlength="8"></label>
+            <label>API key<input name="key" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Paste your API key" required minlength="8"></label>
             <div class="row"><button class="btn" type="submit">Save key</button></div>
           </form>
         </div>`;
 
     setupEl.innerHTML = `<div class="setup">
       <h2>${cs.configured ? 'Coach connection' : 'Connect the coach'}</h2>
-      <p>It answers from ${D.isSample ? 'the sample data' : 'your data'} (${dShort(D.range[0])} – ${dShort(D.range[1])}). Pick one path — or keep both and switch which is active.</p>
+      <p>When you send a message, your provider receives the conversation and a summary of ${D.isSample ? 'sample data' : 'your health data'} from ${dShort(D.range[0])} to ${dShort(D.range[1])}.</p>
       <div class="conn-grid">${oauthCard}${keyForm}</div>
       ${cs.configured ? '<div class="row" style="margin-top:14px"><button type="button" class="btn ghost" id="setupDone">Back to chat</button></div>' : `<p class="asks">Once it’s on, you can ask things like:</p><div class="chips">${sugg.slice(0, 3).map((q) => `<button type="button" class="chip" disabled>${esc(q)}</button>`).join('')}</div>`}
       <p id="setupMsg" class="note" role="status"></p>
@@ -1418,12 +2131,22 @@ function pageCoach() {
 
 function pageData() {
   const st = D.status;
-  view.innerHTML = `${banner()}
-  <header class="page"><div><h1>Data</h1><p>Upload your Google Health export, choose what’s shown and set your goals</p></div></header>
-  <div class="grid g2">
+  view.innerHTML = `
+  <header class="page"><div><h1>Settings</h1></div></header>
+  <div class="grid g2 settings">
+    <div class="card"><h3>Goals &amp; profile</h3>
+      <form id="setForm" class="row" style="align-items:flex-end"><label>Display name<br><input name="displayName" type="text" maxlength="40" value="${D.settings.displayName === 'there' ? '' : esc(D.settings.displayName || '')}" placeholder="Optional" style="width:140px;margin-top:6px"></label>
+      <label>Daily step goal<br><input name="stepGoal" type="number" inputmode="numeric" min="1000" step="500" value="${D.settings.stepGoal}" style="width:130px;margin-top:6px"></label>
+      <label>Sleep goal (hrs)<br><input name="sleepH" type="number" inputmode="decimal" min="4" max="12" step="0.25" value="${D.settings.sleepGoalMinutes / 60}" style="width:110px;margin-top:6px"></label>
+      <label>Age<br><input name="age" type="number" inputmode="numeric" min="13" max="100" value="${D.settings.age || ''}" placeholder="Optional" style="width:92px;margin-top:6px"></label>
+      <label>Sex<br><select name="sex" class="set-sel" style="width:112px;margin-top:6px"><option value="">Optional</option><option value="male"${D.settings.sex === 'male' ? ' selected' : ''}>Male</option><option value="female"${D.settings.sex === 'female' ? ' selected' : ''}>Female</option></select></label>
+      <button class="btn">Save goals</button><output id="goalStatus" role="status"></output></form>
+      <h4>Recent imports</h4>${st.real.imports.length ? `<div class="tablewrap"><table><tbody>${st.real.imports.slice().reverse().map((i) => `<tr><td>${new Date(i.at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST</td><td class="num">${i.source === 'health-connect' ? `Phone sync, ${i.days} days` : i.source === 'google-health-api' ? `Google Health API, ${i.days} days` : `${i.days} days, ${i.files} file${i.files === 1 ? '' : 's'}`}</td></tr>`).join('')}</tbody></table></div>` : '<p class="calm">None yet.</p>'}
+    </div>
+    <div class="card" id="ghCard"><h3>Google Health API (live sync)</h3><p class="calm">Loading…</p></div>
     <div class="card"><h3>Showing now ${D.isSample ? '<span class="pill sample"><i></i>Sample data</span>' : '<span class="pill real"><i></i>Your data</span>'}</h3>
       <p style="margin:0 0 14px">${st.real.days ? `Your uploaded data covers <b>${st.real.days}</b> days (${dShort(st.real.range[0])} – ${dShort(st.real.range[1])}) and ${st.real.sleepSessions} sleep ${st.real.sleepSessions === 1 ? 'session' : 'sessions'}.` : 'No export uploaded yet, so the dashboards show generated <b>sample data</b>.'}</p>
-      ${st.real.days ? `<div class="row"><button type="button" class="btn ghost" id="toggleSrc">${D.isSample ? 'Show my data' : 'Show sample data'}</button><button type="button" class="btn danger" id="clearReal">Delete uploaded data</button></div>` : ''}
+      ${st.real.days ? `<div class="row"><button type="button" class="btn ghost" id="toggleSrc">${D.isSample ? 'Show my data' : 'Show sample data'}</button><a class="btn ghost" href="/api/export.csv" download>Export CSV</a><a class="btn ghost" href="/api/export.json" download>Export JSON</a><button type="button" class="btn danger" id="clearReal">Delete uploaded data</button></div>` : `<div class="row"><a class="btn ghost" href="/api/export.csv" download>Export CSV</a><a class="btn ghost" href="/api/export.json" download>Export JSON</a></div>`}
       <h4>Sources</h4><div class="sources">${D.sources.map((s) => `<div class="s"><span><b>${esc(s.label)}</b><small>${esc(s.note)}</small></span>${s.available ? '<span class="pill real"><i></i>Ready</span>' : '<span class="pill">Planned</span>'}</div>`).join('')}</div>
     </div>
     <div class="card"><h3>Upload export</h3>
@@ -1432,7 +2155,7 @@ function pageData() {
       <div id="upStatus" class="note" role="status"></div><pre class="report" id="upReport" style="display:none"></pre>
       <p class="note">Files are parsed on this server. Results go to <code>data/store.json</code>, and the latest raw export is kept privately in <code>data/takeout-raw/</code> so it can be re-read. Uploading again merges new days in.</p>
     </div>
-    <div class="card"><h3>How to get your export</h3>
+    <details class="card full"><summary>How to get your export</summary>
       <h4 style="margin-top:0">Google Takeout (full history, recommended)</h4>
       <ol class="steps"><li>Open <a href="https://takeout.google.com/" target="_blank" rel="noopener">takeout.google.com</a> with the Google account you use in the Google Health app.</li>
       <li>Select <b>Deselect all</b>, then tick <b>Google Health</b> (it may still be called <b>Fitbit</b>).</li>
@@ -1440,14 +2163,7 @@ function pageData() {
       <h4>Quick option (recent data)</h4>
       <ol class="steps"><li>In the Google Health app or your Google Account, open <b>Data & privacy</b>, then Google Health data, then export. The legacy fitbit.com <b>Data Export</b> (CSV or JSON) also works.</li></ol>
       <p class="note">Recognised: Google Health Takeout (Physical Activity and Health Fitness Data folders: steps, distance, calories, active and zone minutes, heart rate, resting heart rate, wrist temperature, weight, sleep and stages), Global Export Data JSON (reconciled steps, distance, calories, activity minutes, VO2 max), and the legacy Fitbit HRV, SpO2, breathing rate, readiness, stress and sleep score files. Phone, Health Connect and band copies of the same minutes are not double counted.</p>
-    </div>
-    <div class="card"><h3>Goals</h3>
-      <form id="setForm" class="row" style="align-items:flex-end"><label>Display name<br><input name="displayName" type="text" maxlength="40" value="${esc(D.settings.displayName || '')}" placeholder="Optional" style="width:150px;margin-top:6px"></label>
-      <label>Daily step goal<br><input name="stepGoal" type="number" inputmode="numeric" min="1000" step="500" value="${D.settings.stepGoal}" style="width:150px;margin-top:6px"></label>
-      <label>Sleep goal (hours)<br><input name="sleepH" type="number" inputmode="decimal" min="4" max="12" step="0.25" value="${D.settings.sleepGoalMinutes / 60}" style="width:130px;margin-top:6px"></label>
-      <button class="btn">Save goals</button></form>
-      <h4>Recent imports</h4>${st.real.imports.length ? `<div class="tablewrap"><table><tbody>${st.real.imports.slice().reverse().map((i) => `<tr><td>${new Date(i.at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST</td><td class="num">${i.source === 'health-connect' ? `Phone sync, ${i.days} days` : `${i.days} days, ${i.files} file${i.files === 1 ? '' : 's'}`}</td></tr>`).join('')}</tbody></table></div>` : '<p class="calm">None yet.</p>'}
-    </div>
+    </details>
   </div>`;
   const drop = $('#drop');
   ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
@@ -1457,8 +2173,161 @@ function pageData() {
   $('#dirIn').onchange = (e) => uploadFiles([...e.target.files].map((f) => ({ file: f, path: f.webkitRelativePath || f.name })));
   const t = $('#toggleSrc'); if (t) t.onclick = async () => { await api('/api/source', { method: 'POST', body: JSON.stringify({ active: D.isSample ? 'real' : 'sample' }) }); await load(); render(); };
   const cr = $('#clearReal'); if (cr) cr.onclick = async () => { if (!confirm('Delete all uploaded data from this app? Your Google data is not affected.')) return; await api('/api/clear-real', { method: 'POST' }); await load(); render(); };
-  $('#setForm').onsubmit = async (e) => { e.preventDefault(); const f = new FormData(e.target); await api('/api/settings', { method: 'POST', body: JSON.stringify({ displayName: String(f.get('displayName') || '').trim(), stepGoal: +f.get('stepGoal'), sleepGoalMinutes: Math.round(+f.get('sleepH') * 60) }) }); await load(); render(); };
+  $('#setForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const f = new FormData(form);
+    const status = $('#goalStatus');
+    const body = {
+      displayName: String(f.get('displayName') || '').trim(),
+      stepGoal: +f.get('stepGoal'),
+      sleepGoalMinutes: Math.round(+f.get('sleepH') * 60),
+      age: f.get('age') ? +f.get('age') : null,
+      sex: String(f.get('sex') || ''),
+    };
+    try {
+      const response = await api('/api/settings', { method: 'POST', body: JSON.stringify(body) });
+      if (!response.ok) throw new Error();
+      await load();
+      if (!form.isConnected) return;
+      render({ keepScroll: true });
+      $('#goalStatus').textContent = 'Saved';
+    } catch {
+      status.textContent = 'Could not save goals. Try again.';
+    }
+  };
   if (window.hcCard) window.hcCard(view.querySelector('.grid.g2')); // Phone sync (Health Connect) card, public/hc.js
+  initGoogleHealthCard();
+}
+
+function initGoogleHealthCard() {
+  const card = $('#ghCard');
+  if (!card) return;
+  const qParam = new URLSearchParams(location.hash.split('?')[1]).get('google');
+  const MSG = {
+    connected: 'Google account connected. Initial sync started — data will appear shortly.',
+    account_not_linked: 'This Google account has no Google Health profile yet. Set it up in Google Health / Fitbit first.',
+    expired: 'Sign-in link expired. Please try Connect Google again.',
+    access_denied: 'Google sign-in was cancelled.',
+    auth_revoked: 'Google access expired or was revoked. Connect again to resume syncing.',
+    no_id_token: 'Google did not return an account identity. Please try again.',
+    email_unverified: 'Your Google account email is not verified.',
+    not_configured: 'Save your Google OAuth Client ID and Secret first.',
+  };
+  let pollTimer = null;
+  const stopPoll = () => { if (pollTimer) clearInterval(pollTimer); pollTimer = null; };
+
+  const renderCard = (s, notice = null) => {
+    if (!card.isConnected) { stopPoll(); return; }
+    const pill = s.connected
+      ? '<span class="pill real"><i></i>Connected</span>'
+      : s.revoked
+        ? '<span class="pill sample"><i></i>Reconnect needed</span>'
+        : s.clientConfigured
+          ? '<span class="pill">Ready</span>'
+          : '<span class="pill">Setup needed</span>';
+    const noteText = notice || (qParam && MSG[qParam]) || null;
+    const isErr = qParam && qParam !== 'connected' && !notice;
+    const errHtml = noteText
+      ? `<p class="note" style="margin:0 0 12px;color:${isErr ? 'var(--neg)' : 'var(--pos)'}">${esc(noteText)}${qParam === 'account_not_linked' && s.signupUrl ? ` <a href="${esc(s.signupUrl)}" target="_blank" rel="noopener">Open Google Health signup</a>` : ''}</p>`
+      : '';
+    const lastSync = s.lastSyncAt
+      ? `${new Date(s.lastSyncAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false })} IST`
+      : null;
+    const summaryLine = s.connected
+      ? `<p style="margin:0 0 10px">Connected as <b>${esc(s.email || 'Google account')}</b>${lastSync ? ` · last sync ${esc(lastSync)}` : ''}.${s.syncing ? ' Syncing now…' : ''}</p>`
+      : `<p style="margin:0 0 12px">Pull steps, sleep stages, resting HR, HRV, SpO₂, breathing rate and intraday heart rate directly from Google Health API v4 (same OAuth setup as Pulse).</p>`;
+    const deviceWarn = s.connected && s.pairedDevices === 'none'
+      ? `<p class="note" style="margin:0 0 10px;color:var(--neg)">Google Health reports no paired Fitbit device on this account yet.</p>`
+      : '';
+    const lastErr = s.lastError && !s.syncing
+      ? `<p class="note" style="margin:0 0 10px;color:var(--neg)">Last sync note: <code>${esc(s.lastError)}</code></p>`
+      : '';
+    const actions = s.connected
+      ? `<div class="row" style="margin-top:10px">
+          <button type="button" class="btn" id="ghSyncNow" ${s.syncing ? 'disabled' : ''}>${s.syncing ? 'Syncing…' : 'Sync now'}</button>
+          <button type="button" class="btn ghost" id="ghSync90" ${s.syncing ? 'disabled' : ''}>Sync 90 days</button>
+          <a class="btn ghost" href="/oauth/start?switch=1">Switch account</a>
+          <button type="button" class="btn danger" id="ghDisconnect" ${s.syncing ? 'disabled' : ''}>Disconnect</button>
+        </div>`
+      : s.clientConfigured
+        ? `<div class="row" style="margin-top:10px">
+            <a class="btn" href="/oauth/start">Connect Google</a>
+            ${!s.fromEnv ? '<button type="button" class="btn ghost" id="ghEditCfg">OAuth client</button>' : ''}
+          </div>`
+        : '';
+    const showForm = !s.clientConfigured;
+    const cfgForm = `<form id="ghCfgForm" class="key-form" style="margin-top:12px" ${showForm ? '' : 'hidden'}>
+        <label>Google OAuth Client ID<input name="clientId" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="123456789-abc.apps.googleusercontent.com" required></label>
+        <label>Google OAuth Client Secret<input name="clientSecret" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="GOCSPX-…" required></label>
+        <label>Redirect URI (optional — defaults to this host)<input name="redirectUri" type="url" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="${esc(s.redirectUri || '')}"></label>
+        <div class="row"><button class="btn">Save OAuth client</button><output id="ghCfgOut" role="status"></output></div>
+      </form>`;
+    const redirHint = `<p class="note" style="margin-top:12px">Authorized redirect URI for Google Cloud Console: <code>${esc(s.redirectUri || (location.origin + '/oauth/callback'))}</code>${s.fromEnv ? ' · OAuth client loaded from <code>.env</code>.' : s.clientIdMasked ? ` · Saved client: <code>${esc(s.clientIdMasked)}</code>.` : ' · You can also set <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code> in <code>.env</code>.'}</p>`;
+
+    card.innerHTML = `<h3>Google Health API (live sync) ${pill}</h3>${errHtml}${summaryLine}${deviceWarn}${lastErr}${actions}${cfgForm}${redirHint}`;
+
+    const editBtn = $('#ghEditCfg', card);
+    if (editBtn) editBtn.onclick = () => { const f = $('#ghCfgForm', card); if (f) f.hidden = !f.hidden; };
+
+    const cfgF = $('#ghCfgForm', card);
+    if (cfgF) cfgF.onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(cfgF);
+      const out = $('#ghCfgOut', card);
+      if (out) out.textContent = 'Saving…';
+      try {
+        const r = await api('/api/google-health/config', {
+          method: 'POST',
+          body: JSON.stringify({ clientId: fd.get('clientId'), clientSecret: fd.get('clientSecret'), redirectUri: fd.get('redirectUri') }),
+        });
+        const j = await r.json();
+        if (!r.ok) { if (out) out.textContent = j.error || 'Failed to save'; return; }
+        renderCard(j.status, 'OAuth client saved. Click Connect Google to authorize.');
+      } catch (err) { if (out) out.textContent = err.message; }
+    };
+
+    const runSync = async (days) => {
+      renderCard({ ...s, syncing: true });
+      try {
+        const r = await api('/api/google-health/sync', { method: 'POST', body: JSON.stringify({ days, intradayDays: days > 14 ? 7 : 3 }) });
+        const j = await r.json();
+        if (!r.ok) { renderCard(j.status || { ...s, syncing: false, lastError: j.error || 'sync_failed' }); return; }
+        await load();
+        if (!card.isConnected) return;
+        render({ keepScroll: true });
+      } catch (err) {
+        renderCard({ ...s, syncing: false, lastError: err.message });
+      }
+    };
+    const bNow = $('#ghSyncNow', card); if (bNow) bNow.onclick = () => runSync(7);
+    const b90 = $('#ghSync90', card); if (b90) b90.onclick = () => runSync(90);
+    const bDisc = $('#ghDisconnect', card); if (bDisc) bDisc.onclick = async () => {
+      if (!confirm('Disconnect Google Health API? Synced data already on this dashboard stays.')) return;
+      const r = await api('/api/google-health/disconnect', { method: 'POST' });
+      const j = await r.json();
+      if (r.ok && j.status) renderCard(j.status, 'Disconnected from Google Health API.');
+    };
+
+    if (s.syncing && !pollTimer) {
+      pollTimer = setInterval(async () => {
+        if (!card.isConnected) return stopPoll();
+        try {
+          const cur = await (await api('/api/google-health/status')).json();
+          if (!cur.syncing) {
+            stopPoll();
+            await load();
+            if (card.isConnected) render({ keepScroll: true });
+          }
+        } catch { stopPoll(); }
+      }, 2500);
+    }
+  };
+
+  api('/api/google-health/status')
+    .then((r) => (r.ok ? r.json() : Promise.reject(new Error(r.status))))
+    .then((s) => renderCard(s))
+    .catch(() => { if (card.isConnected) card.innerHTML = '<h3>Google Health API (live sync)</h3><p class="calm">Unavailable in offline preview.</p>'; });
 }
 async function filesFromDrop(dt) {
   const out = []; const items = [...(dt.items || [])].map((i) => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
@@ -1486,7 +2355,15 @@ async function uploadFiles(list) {
     const r = j.report;
     s.innerHTML = j.ok ? `<span style="color:var(--pos)">Imported ${r.daysWithData} days (${r.dateRange[0]} to ${r.dateRange[1]}) and ${r.sleepSessions} sleep ${r.sleepSessions === 1 ? 'session' : 'sessions'}.</span> The dashboards now show your data.` : '<span style="color:var(--neg)">No recognisable health data in those files.</span> Check that you exported Google Health or Fitbit data.';
     rep.style.display = 'block'; rep.textContent = JSON.stringify({ recognisedFiles: r.byType, filesSeen: r.filesSeen, filesParsed: r.filesParsed, skipped: r.skippedCount, sampleSkipped: r.skipped.slice(0, 8), warnings: r.warnings.slice(0, 8) }, null, 2);
-    if (j.ok) { await load(); srcPill(); }
+    if (j.ok) {
+      await load();
+      srcPill();
+      if (s.isConnected) {
+        render({ keepScroll: true });
+        $('#upStatus').replaceWith(s);
+        $('#upReport').replaceWith(rep);
+      }
+    }
   };
   xhr.onerror = () => { s.innerHTML = '<span style="color:var(--neg)">Network error during upload. Check your connection and try again.</span>'; };
   xhr.send(fd);
@@ -1507,8 +2384,8 @@ function applyTheme(pref = themePref()) {
   const resolved = resolveTheme(pref);
   document.documentElement.setAttribute('data-theme', resolved);
   document.documentElement.style.colorScheme = resolved;
-  const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.content = css('--theme-meta') || (resolved === 'light' ? '#f3efe4' : '#12140f');
+  const metaColor = css('--theme-meta') || (resolved === 'light' ? '#f6f6f3' : '#141414');
+  document.querySelectorAll('meta[name="theme-color"]').forEach((m) => { m.content = metaColor; });
   const ctl = document.getElementById('themeCtl');
   if (ctl) {
     ctl.querySelectorAll('[data-theme-pref]').forEach((b) => {
@@ -1523,6 +2400,7 @@ function setThemePref(pref) {
   if (pref === 'system') localStorage.removeItem(THEME_KEY);
   else localStorage.setItem(THEME_KEY, pref);
   applyTheme(pref);
+  clearDitherCache();
   chartDefaultsSet = false;
   if (D) render({ keepScroll: true });
 }
@@ -1538,24 +2416,46 @@ if (themeCtl) {
 
 // ---------------- router ----------------
 const PAGES = { today: pageToday, overview: pageOverview, sleep: pageSleep, activity: pageActivity, heart: pageHeart, coach: pageCoach, data: pageData };
+let _seenDitherKeys = new Set();
 function render(opts = {}) {
   if (!D) return;
   destroyCharts();
   const r = (location.hash.replace(/^#\//, '') || 'today').split('?')[0];
   document.querySelectorAll('nav a.tab').forEach((a) => { const on = a.dataset.r === r; a.classList.toggle('active', on); if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
-  view.classList.toggle('enter', firstPaint);
-  if (D.empty && r !== 'data' && r !== 'coach') view.innerHTML = `${banner()}<div class="card empty"><p>No data yet.</p><a class="btn" href="#/data">Upload your export</a></div>`;
+  if (D.empty && r !== 'data' && r !== 'coach') view.innerHTML = `<div class="card empty"><p>No data yet.</p><a class="btn" href="#/data">Upload your export</a></div>`;
   else (PAGES[r] || pageToday)();
   bindRange(); srcPill();
+  const ditherKey = `${r}:${location.hash}:${D.range ? D.range[1] : ''}:${D.isSample ? 's' : 'r'}`;
+  const shouldSweep = !_seenDitherKeys.has(ditherKey);
+  _seenDitherKeys.add(ditherKey);
+  requestAnimationFrame(() => drawDitherCanvases(view, { animate: shouldSweep }));
   if (!opts.keepScroll) window.scrollTo(0, 0);
-  if (firstPaint) { firstPaint = false; setTimeout(() => view.classList.remove('enter'), 900); }
+  firstPaint = false;
   animMode = 'page';
 }
 window.addEventListener('hashchange', () => render());
+// Keyboard Left/Right day stepping on Today (instant, no animation — Fathom pattern)
+window.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  const tag = (document.activeElement && document.activeElement.tagName) || '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (document.activeElement && document.activeElement.isContentEditable)) return;
+  const r = (location.hash.replace(/^#\//, '') || 'today').split('?')[0];
+  if (r !== 'today') return;
+  const sel = e.key === 'ArrowLeft' ? 'a[aria-label="Previous recorded day"]' : 'a[aria-label="Next recorded day"]';
+  const link = view.querySelector(sel);
+  if (link) { e.preventDefault(); _skipNextDitherAnim = true; location.hash = link.getAttribute('href'); }
+});
+let _ditherResizeRaf = 0;
+window.addEventListener('resize', () => {
+  const seg = $('#rangeSeg'); if (seg) placeThumb(seg);
+  if (!_ditherResizeRaf) _ditherResizeRaf = requestAnimationFrame(() => { _ditherResizeRaf = 0; drawDitherCanvases(view); });
+});
 // re-theme charts when OS scheme changes and preference is System
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
   if (themePref() !== 'system') return;
   applyTheme('system');
+  clearDitherCache();
   chartDefaultsSet = false;
   if (D) render({ keepScroll: true });
 });
