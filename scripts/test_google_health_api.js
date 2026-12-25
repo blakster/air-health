@@ -1189,11 +1189,11 @@ async function run() {
             const u = String(url);
             if (u.includes('/dataTypes/heart-rate/dataPoints?')) {
               const filter = new URL(u).searchParams.get('filter') || '';
-              // Hold the first background HR day (day 15 = 2026-08-29) and return 429 Retry-After: 5 after replacement sync cancels BG
+              // Hold the first background HR day (day 15 = 2026-08-29) and return 429 Retry-After: 60 after replacement sync cancels BG
               if (!bgHitOnce && filter.includes('2026-08-28T18:30:00.000Z')) {
                 bgHitOnce = true;
                 await bgHrGate;
-                return { ok: false, status: 429, headers: new Headers({ 'retry-after': '5' }), text: async () => '{}', body: { cancel: async () => {} } };
+                return { ok: false, status: 429, headers: new Headers({ 'retry-after': '60' }), text: async () => '{}', body: { cancel: async () => {} } };
               }
               return jsonRes({ dataPoints: [] });
             }
@@ -1215,12 +1215,12 @@ async function run() {
         for (let i = 0; i < 40 && !bgHitOnce; i++) await new Promise((r) => setTimeout(r, 10));
         assert.equal(bgHitOnce, true, 'background HR worker started');
         sleeps.length = 0;
-        // Start replacement sync (cancels BG worker), then release BG's 429 Retry-After: 5 response
+        // Start replacement sync (cancels BG worker), then release BG's 429 Retry-After: 60 response
         const repP = conn429.sync({ days: 2, intradayDays: 0 });
         releaseBgHr();
         await new Promise((r) => setTimeout(r, 15));
         await repP;
-        assert.ok(sleeps.some((ms) => ms >= 4900), `expected replacement sync to honor 5s Retry-After from canceled BG 429, sleeps=${JSON.stringify(sleeps)}`);
+        assert.ok(sleeps.some((ms) => ms >= 60000), `expected replacement sync to honor full 60s Retry-After from canceled BG 429, sleeps=${JSON.stringify(sleeps)}`);
       } finally { fs.rmSync(tmp429, { recursive: true, force: true }); }
     }
 
