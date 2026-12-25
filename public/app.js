@@ -942,8 +942,8 @@ function sleepStageStrip(sleep) {
   const timing = (sleep.bed_clock != null || sleep.wake_clock != null)
     ? `<span class="ts-timing"><span class="n">${bed}</span><span class="ts-arrow" aria-hidden="true">→</span><span class="n">${wakeClk}</span></span>`
     : '';
-  const score = sleep.sleep_score != null
-    ? `<li><span>Score</span><strong class="n">${fmt(sleep.sleep_score)}</strong></li>`
+  const score = sleep.sleep_score_val != null
+    ? `<li><span>${sleep.sleep_score_src === 'estimate' ? 'Score (est.)' : 'Score'}</span><strong class="n">${fmt(sleep.sleep_score_val)}</strong></li>`
     : '';
   const sub = sleep.date ? `Night ending ${esc(dShort(sleep.date))}` : 'Asleep last night';
   const legend = hasStages
@@ -1302,7 +1302,11 @@ function pageToday() {
   const push = (label, ok, value, detail) => { if (ok) chips.push(chip(label, value, detail)); else missing.push(label); };
 
   push('Sleep', sleep && sleep.sleep_minutes != null, sleep ? hm(sleep.sleep_minutes) : '—',
-    sleep && sleep.sleep_score != null ? `Sleep score ${sleep.sleep_score}` : (sleep && sleep.date !== date ? `Logged ${dShort(sleep.date)}` : 'Asleep last night'));
+    sleep && sleep.sleep_score != null
+      ? `Sleep score ${sleep.sleep_score}`
+      : (sleep && sleep.date !== date
+        ? `Logged ${dShort(sleep.date)}`
+        : (sleep && sleep.sleep_score_val != null ? `Score ${sleep.sleep_score_val} (est.)` : 'Asleep last night')));
   const rec = (row.recovery != null ? row : null) || (sleep && sleep.recovery != null ? sleep : null);
   const recLabel = rec && rec.recovery_src === 'readiness' ? 'Readiness' : 'Recovery';
   push(recLabel, rec && rec.recovery != null, rec ? String(rec.recovery) : '—',
@@ -1634,7 +1638,7 @@ function pageOverview() {
   <section class="report-sheet" aria-label="Last night">
     <p class="lede">${lede(ls, rec)}</p>
     <div class="readouts">
-      ${readout('Sleep', c.sleep, ls ? hm(ls.sleep_minutes) : '—', '', ls && ls.sleep_score != null ? `Score <b>${ls.sleep_score}</b>` : ls ? delta(s.sleep_minutes.avg7, s.sleep_minutes.prev7, ' min', true) : lsAny ? `Last ${dShort(lsAny.date)}` : 'No sleep', spark(tail('sleep_minutes'), c.sleep))}
+      ${readout('Sleep', c.sleep, ls ? hm(ls.sleep_minutes) : '—', '', ls && ls.sleep_score_val != null ? (ls.sleep_score != null ? `Score <b>${ls.sleep_score}</b>` : `Score <b>${ls.sleep_score_val}</b> est.`) : ls ? delta(s.sleep_minutes.avg7, s.sleep_minutes.prev7, ' min', true) : lsAny ? `Last ${dShort(lsAny.date)}` : 'No sleep', spark(tail('sleep_minutes'), c.sleep))}
       ${readout(recLabel, c.recov, rec ? rec.recovery : '—', '/100', rec && rec.readiness_state ? `<b>${esc(rec.readiness_state)}</b>` : '', spark(tail('recovery'), c.recov))}
       ${readout('Steps · 7d avg', c.steps, fmt(s.steps.avg7), '', delta(s.steps.avg7, s.steps.prev7, '', true), spark(tail('steps'), c.steps, { goal: D.settings.stepGoal }))}
       ${readout('Resting HR', c.heart, fmt(s.resting_hr.latest, 1), 'bpm', delta(s.resting_hr.avg7, s.resting_hr.prev7, ' bpm', false, 1), spark(tail('resting_hr'), c.heart))}
@@ -1737,11 +1741,18 @@ function pageSleep() {
   const customWake = savedWake && parseHHMM(savedWake) != null ? savedWake : null;
   const activeWake = sp ? (customWake || sp.expectedWake) : null;
   const plannerTargets = sp ? (customWake ? computeBedTargets(customWake, sp.tonightNeedMin, sp.efficiencyPct) : sp.targets) : null;
+  const ss = D.sleepScore || { avg7: s.sleep_score.avg7, prev7: s.sleep_score.prev7, count: s.sleep_score.count, isEstimate: false, hasEstimate: false };
+  const hasSleepScore = ss.count > 0;
+  const ssTitle = ss.isEstimate ? 'Sleep score (estimate)' : 'Sleep score';
+  const ssReadoutLabel = ss.isEstimate ? 'Sleep score (est.), 7 days' : 'Sleep score, 7 days';
+  const ssSub = hasSleepScore
+    ? (delta(ss.avg7, ss.prev7, '', true) || (ss.isEstimate ? 'Duration, efficiency, stages & timing' : ''))
+    : 'No sleep logged yet';
   view.innerHTML = `
   <header class="page"><div><h1>Sleep and recovery</h1><p>Duration, stages, timing and readiness</p></div>${rangeSeg()}</header>
   <section class="report-sheet"><div class="readouts r4">
     ${readout('Average sleep, 7 days', c.sleep, hm(s.sleep_minutes.avg7), '', delta(s.sleep_minutes.avg7, s.sleep_minutes.prev7, ' min', true), spark(tail('sleep_minutes', 30), c.sleep))}
-    ${readout('Sleep score, 7 days', c.sleepLight, fmt(s.sleep_score.avg7), D.available.sleep_score ? 'of 100' : '', D.available.sleep_score ? delta(s.sleep_score.avg7, s.sleep_score.prev7, '', true) : 'Not in this data', D.available.sleep_score ? spark(tail('sleep_score', 30), c.sleepLight) : '')}
+    ${readout(ssReadoutLabel, c.sleepLight, fmt(ss.avg7), hasSleepScore ? 'of 100' : '', ssSub, hasSleepScore ? spark(tail('sleep_score_val', 30), c.sleepLight) : '')}
     ${readout('Bed and wake, 14-day average', c.ink3, cons ? `${cons.avgBedtime}<small>to</small> ${cons.avgWaketime}` : '—', '', cons ? `Regularity <b>${cons.score}</b> of 100, bedtime ±${cons.sdBedMin} min` : '')}
     ${readout(rec && rec.recovery_src === 'readiness' ? 'Readiness today' : 'Recovery (estimate)', c.recov, rec ? rec.recovery : '—', 'of 100', rec ? (rec.readiness_state ? `State <b>${esc(rec.readiness_state)}</b>` : 'HRV, resting HR and sleep against baseline') : '', spark(tail('recovery', 30), c.recov))}
   </div></section>
@@ -1763,9 +1774,9 @@ function pageSleep() {
       <dt><i style="background:${c.rem}"></i>REM</dt><dd>${hm(st.sleep_rem)}</dd><dd class="p">${Math.round(st.sleep_rem / tot * 100)}%</dd>
       <dt><i style="background:${c.wake}"></i>Awake</dt><dd>${hm(st.sleep_wake)}</dd><dd class="p"></dd></dl></div>` : '<p class="calm">No stage data.</p>'}</div>
     <div class="card"><h2>${recName} ${legend([['', c.recov, '70+'], ['', alpha(c.recov, 0.55), '45–69'], ['', alpha(c.recov, 0.25), '<45']])}</h2><div class="chart"><canvas id="s3"></canvas></div></div>
-    <div class="card"><h2>Sleep score ${D.available.sleep_score ? legend([['ln', c.sleep, 'Nightly'], ['ln', c.ink, '7-day average']]) : ''}</h2>${D.available.sleep_score ? '<div class="chart"><canvas id="s5"></canvas></div>' : '<p class="calm">Sleep score is not in this data.</p>'}</div>
-    <div class="card full"><h2>Recent nights ${nights.length > 7 ? `<button type="button" class="btn ghost why-btn" id="nightsMore" aria-expanded="false">Show all ${nights.length}</button>` : ''}</h2>${nights.length ? `<div class="tablewrap"><table><thead><tr><th>Night ending</th><th class="num">Bed</th><th class="num">Wake</th><th class="num">Asleep</th><th class="num">Deep</th><th class="num">REM</th><th class="num">Awake</th><th class="num">Score</th><th class="num">Readiness</th></tr></thead><tbody>
-      ${nights.map((r, i) => `<tr class="is-link${i >= 7 ? ' night-extra' : ''}" data-href="#/today?day=${esc(r.date)}"${i >= 7 ? ' hidden' : ''}><td><a class="row-date" href="#/today?day=${esc(r.date)}">${dLong(r.date)}</a></td><td class="num">${clock(r.bed_clock)}</td><td class="num">${clock(r.wake_clock)}</td><td class="num">${hm(r.sleep_minutes)}</td><td class="num">${r.sleep_deep != null ? r.sleep_deep + ' min' : '—'}</td><td class="num">${r.sleep_rem != null ? r.sleep_rem + ' min' : '—'}</td><td class="num">${r.sleep_wake != null ? r.sleep_wake + ' min' : '—'}</td><td class="num">${r.sleep_score ?? '—'}</td><td class="num">${r.readiness ?? '—'}</td></tr>`).join('')}</tbody></table></div>` : `<p class="calm">No nights tracked in the last two weeks.${lastNight ? ` The last sleep on record ends ${dLong(lastNight.date)}.` : ''} Wear the band to bed to fill this in.</p>`}</div>
+    <div class="card"><h2>${ssTitle} ${hasSleepScore ? legend([['ln', c.sleep, 'Nightly'], ['ln', c.ink, '7-day average']]) : ''}</h2>${hasSleepScore ? '<div class="chart"><canvas id="s5"></canvas></div>' : '<p class="calm">No sleep nights logged yet.</p>'}</div>
+    <div class="card full"><h2>Recent nights ${nights.length > 7 ? `<button type="button" class="btn ghost why-btn" id="nightsMore" aria-expanded="false">Show all ${nights.length}</button>` : ''}</h2>${nights.length ? `<div class="tablewrap"><table><thead><tr><th>Night ending</th><th class="num">Bed</th><th class="num">Wake</th><th class="num">Asleep</th><th class="num">Deep</th><th class="num">REM</th><th class="num">Awake</th><th class="num">${ss.isEstimate ? 'Score (est.)' : 'Score'}</th><th class="num">Readiness</th></tr></thead><tbody>
+      ${nights.map((r, i) => `<tr class="is-link${i >= 7 ? ' night-extra' : ''}" data-href="#/today?day=${esc(r.date)}"${i >= 7 ? ' hidden' : ''}><td><a class="row-date" href="#/today?day=${esc(r.date)}">${dLong(r.date)}</a></td><td class="num">${clock(r.bed_clock)}</td><td class="num">${clock(r.wake_clock)}</td><td class="num">${hm(r.sleep_minutes)}</td><td class="num">${r.sleep_deep != null ? r.sleep_deep + ' min' : '—'}</td><td class="num">${r.sleep_rem != null ? r.sleep_rem + ' min' : '—'}</td><td class="num">${r.sleep_wake != null ? r.sleep_wake + ' min' : '—'}</td><td class="num"${r.sleep_score_src === 'estimate' ? ' title="Estimated from duration, efficiency, stages &amp; timing"' : ''}>${r.sleep_score_val ?? '—'}</td><td class="num">${r.readiness ?? '—'}</td></tr>`).join('')}</tbody></table></div>` : `<p class="calm">No nights tracked in the last two weeks.${lastNight ? ` The last sleep on record ends ${dLong(lastNight.date)}.` : ''} Wear the band to bed to fill this in.</p>`}</div>
   </div>`;
   const wakeIn = $('#plannerWake');
   const wakeReset = $('#plannerReset');
@@ -1809,8 +1820,8 @@ function pageSleep() {
     options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${clock(x.raw[0])} to ${clock(x.raw[1])}` } } }, scales: { x: xScale(), y: yScale({ reverse: true, min: yMin, max: yMax, ticks: { stepSize: 120, callback: (v) => clock(v) } }) } } });
   chart('s3', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [{ label: recName, _tip: c.recov, data: rs.map((r) => r.recovery), backgroundColor: 'transparent', _dither: (i) => { const v = rs[i].recovery; return v >= 70 ? { color: c.recov, level: 0.96, floor: 0.35 } : v >= 45 ? { color: c.recov, level: 0.62, floor: 0.16 } : { color: c.recov, level: 0.32, floor: 0.1 }; } }] },
     options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${x.dataset.label} ${x.raw ?? '—'}` } } }, scales: { y: yScale({ min: 0, max: 100, ticks: { stepSize: 25 } }), x: xScale() } } });
-  if (D.available.sleep_score) chart('s5', { _dates: dates(rs), type: 'line', data: { labels: labels(rs), datasets: [{ label: 'Score', data: rs.map((r) => r.sleep_score), borderColor: c.sleep, backgroundColor: 'transparent', fill: false, tension: 0.35, borderWidth: 1.75 }, { label: '7-day avg', data: rs.map((r) => r.sleep_score_avg7), borderColor: c.ink, backgroundColor: c.ink, borderWidth: 1.5, tension: 0.35 }] },
-    options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${x.dataset.label} ${fmt(x.raw, 0)}` } } }, scales: { y: yScale({ suggestedMin: 50, max: 100 }), x: xScale() } },
+  if (hasSleepScore) chart('s5', { _dates: dates(rs), type: 'line', data: { labels: labels(rs), datasets: [{ label: ss.isEstimate ? 'Score (est.)' : 'Score', data: rs.map((r) => r.sleep_score_val), borderColor: c.sleep, backgroundColor: 'transparent', fill: false, tension: 0.35, borderWidth: 1.75 }, { label: '7-day avg', data: rs.map((r) => r.sleep_score_val_avg7), borderColor: c.ink, backgroundColor: c.ink, borderWidth: 1.5, tension: 0.35 }] },
+    options: { plugins: { tooltip: { callbacks: { label: (x) => { const row = rs[x.dataIndex]; const est = x.datasetIndex === 0 && row && row.sleep_score_src === 'estimate' && !ss.isEstimate ? ' (est.)' : ''; return ` ${x.dataset.label} ${fmt(x.raw, 0)}${est}`; } } } }, scales: { y: yScale({ suggestedMin: 50, max: 100 }), x: xScale() } },
     plugins: [ditherAreaPlugin({ color: () => C().sleep, level: 0.56, cell: 3 })] });
 }
 

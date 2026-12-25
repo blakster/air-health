@@ -57,6 +57,11 @@ function makeDay(date, overrides = {}) {
   assert.equal(afterRow.sleep_need, beforeRow.sleep_need, 'historical sleep_need leaked future nights');
   assert.equal(afterRow.sleep_perf, beforeRow.sleep_perf, 'historical sleep_perf leaked future nights');
   assert.equal(afterRow.recovery, beforeRow.recovery, 'historical recovery changed when future nights were added');
+  assert.equal(afterRow.sleep_score ?? null, null, 'raw sleep_score stays unset when Fitbit did not provide one');
+  assert.equal(afterRow.sleep_score_val, afterRow.sleep_perf, 'sleep_score_val falls back to sleep_perf estimate');
+  assert.equal(afterRow.sleep_score_src, 'estimate');
+  assert.equal(after.sleepScore.isEstimate, true);
+  assert.ok(after.sleepScore.avg7 > 0 && afterRow.sleep_score_val_avg7 > 0, 'sleepScore 7-day averages compute from estimate');
 }
 
 // 2) Sleep debt strictly enforces the 14-night rolling cutoff (discriminating fixture:
