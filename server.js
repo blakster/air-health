@@ -62,9 +62,9 @@ app.post('/api/login', (req, res) => {
 });
 app.post('/api/logout', (req, res) => { res.set('Set-Cookie', 'fa_session=; HttpOnly; Path=/; Max-Age=0'); res.json({ ok: true }); });
 
-app.get('/vendor/chart.umd.min.js', (req, res) => res.sendFile(path.join(__dirname, 'node_modules', 'chart.js', 'dist', 'chart.umd.min.js')));
-app.get(['/login', '/login.html'], (req, res) => res.sendFile(path.join(__dirname, 'public', 'login.html')));
-app.get('/styles.css', (req, res) => res.sendFile(path.join(__dirname, 'public', 'styles.css')));
+app.get('/vendor/chart.umd.min.js', (req, res) => res.sendFile('node_modules/chart.js/dist/chart.umd.min.js', { root: __dirname }));
+app.get(['/login', '/login.html'], (req, res) => res.sendFile('public/login.html', { root: __dirname }));
+app.get('/styles.css', (req, res) => res.sendFile('public/styles.css', { root: __dirname }));
 app.use('/fonts', express.static(path.join(__dirname, 'public', 'fonts'), { maxAge: '30d', immutable: true }));
 
 app.use(require('./lib/sources/healthConnect').publicRouter()); // phone sync: pairing claim + token-auth ingest (no session)
@@ -76,6 +76,7 @@ app.use((req, res, next) => {
 });
 app.use(express.static(path.join(__dirname, 'public'), { index: 'index.html' }));
 app.use(require('./lib/sources/healthConnect').privateRouter()); // phone sync: pairing, status, APK download
+app.use(require('./lib/sources/googleHealthApi').privateRouter()); // Google Health API v4 OAuth + live sync
 
 app.get('/api/dashboard', (req, res) => {
   const a = analytics.build(store.active(), store.settings());
@@ -83,6 +84,47 @@ app.get('/api/dashboard', (req, res) => {
 });
 app.get('/api/status', (req, res) => res.json({ status: store.status(), coach: coach.status(), sources: sources.list(), settings: store.settings() }));
 app.post('/api/settings', (req, res) => res.json(store.updateSettings(req.body || {})));
+app.post('/api/day-tag', (req, res) => {
+  try {
+    const { date, sick, habits } = req.body || {};
+    const tag = store.setDayTag(date, { sick, habits });
+    res.json({ ok: true, date, tag });
+  } catch (e) {
+    res.status(400).json({ error: e.message || 'bad_tag' });
+  }
+});
+app.get('/api/export.json', (req, res) => {
+  const ds = store.active();
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    isSample: ds.isSample,
+    settings: store.settings(),
+    days: ds.days,
+    sleep: ds.sleep,
+    exercises: ds.exercises || [],
+    tags: ds.tags || {},
+  };
+  res.set('Content-Disposition', `attachment; filename="air-health-${ds.isSample ? 'sample' : 'data'}.json"`);
+  res.json(payload);
+});
+app.get('/api/export.csv', (req, res) => {
+  const a = analytics.build(store.active(), store.settings());
+  const cols = ['date', 'recovery', 'recovery_src', 'strain', 'acwr', 'steps', 'distance_km', 'calories', 'active_minutes', 'azm', 'resting_hr', 'hrv', 'spo2_avg', 'breathing_rate', 'skin_temp_c', 'vo2_max', 'sleep_minutes', 'sleep_perf', 'sleep_debt', 'sleep_deep', 'sleep_light', 'sleep_rem', 'sleep_wake', 'sleep_score', 'bedtime', 'waketime'];
+  const csvEsc = (v) => {
+    if (v == null) return '';
+    const s = String(v);
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const lines = [cols.concat(['sick', 'habits']).join(',')];
+  for (const r of (a.rows || [])) {
+    const vals = cols.map((c) => csvEsc(r[c]));
+    vals.push(r.tag && r.tag.sick ? 'true' : '', csvEsc(r.tag && r.tag.habits ? r.tag.habits.join(';') : ''));
+    lines.push(vals.join(','));
+  }
+  res.set('Content-Type', 'text/csv; charset=utf-8');
+  res.set('Content-Disposition', `attachment; filename="air-health-${a.isSample ? 'sample' : 'data'}.csv"`);
+  res.send(lines.join('\n') + '\n');
+});
 app.post('/api/source', (req, res) => { store.setActive(req.body?.active); res.json(store.status()); });
 app.post('/api/clear-real', (req, res) => { store.clearReal(); intraday.clear(store.DATA_DIR); res.json(store.status()); });
 
@@ -215,6 +257,6 @@ app.post('/api/coach', async (req, res) => {
 });
 app.get('/api/coach/context', (req, res) => { const a = analytics.build(store.active(), store.settings()); res.type('text/plain').send(coach.buildContext(a, req.query.q || '')); });
 
-app.get(/^\/(?!api\/).*/, (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+app.get(/^\/(?!api\/).*/, (req, res) => res.sendFile('public/index.html', { root: __dirname }));
 
 app.listen(PORT, HOST, () => console.log(`Fitbit Air dashboard on http://${HOST}:${PORT} (coach: ${coach.status().configured ? 'configured' : 'not configured'})`));

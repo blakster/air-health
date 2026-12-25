@@ -1,0 +1,241 @@
+'use strict';
+// Offline tests for Google Health API v4 OAuth, mappers, sync, and token hygiene.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const gh = require('../lib/sources/googleHealthApi');
+
+function makeJwt(payload) {
+  const b64 = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  return `${b64({ alg: 'RS256', typ: 'JWT' })}.${b64(payload)}.sig`;
+}
+function jsonRes(body, status = 200, headers = {}) {
+  const map = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => map.get(String(k).toLowerCase()) || null },
+    text: async () => JSON.stringify(body),
+    body: { cancel: async () => {} },
+  };
+}
+
+async function run() {
+  // 1) Pure mappers
+  const dailyHr = gh.mapDaily('daily-resting-heart-rate', [
+    { dailyRestingHeartRate: { date: { year: 2026, month: 9, day: 12 }, beatsPerMinute: 61.44 } },
+  ]);
+  assert.deepEqual(dailyHr.get('2026-09-12'), { resting_hr: 61.4 });
+
+  const dailyHrv = gh.mapDaily('daily-heart-rate-variability', [
+    { dailyHeartRateVariability: { date: { year: 2026, month: 9, day: 12 }, averageHeartRateVariabilityMilliseconds: 48.26 } },
+  ]);
+  assert.deepEqual(dailyHrv.get('2026-09-12'), { hrv: 48.3 });
+
+  const rollSteps = gh.mapRollup('steps', [
+    { civilStartTime: { date: { year: 2026, month: 9, day: 12 } }, steps: { countSum: '11234' } },
+  ]);
+  assert.deepEqual(rollSteps.get('2026-09-12'), { steps: 11234 });
+
+  const rollActive = gh.mapRollup('active-minutes', [
+    {
+      civilStartTime: { date: { year: 2026, month: 9, day: 12 } },
+      activeMinutes: {
+        activeMinutesRollupByActivityLevel: [
+          { activityLevel: 'LIGHT', activeMinutesSum: '180' },
+          { activityLevel: 'MODERATE', activeMinutesSum: '25' },
+          { activityLevel: 'VIGOROUS', activeMinutesSum: '15' },
+        ],
+      },
+    },
+  ]);
+  assert.deepEqual(rollActive.get('2026-09-12'), {
+    active_minutes: 40,
+    light_minutes: 180,
+    fairly_active_minutes: 25,
+    very_active_minutes: 15,
+  });
+
+  // Sleep: mainSleep wins over nap, hypnogram stages convert to offset minutes
+  const { sessions, daySleep } = gh.mapSleep([
+    {
+      name: 'users/me/dataTypes/sleep/dataPoints/main-1',
+      sleep: {
+        interval: { startTime: '2026-09-11T17:30:00Z', endTime: '2026-09-12T01:30:00Z' }, // 23:00 -> 07:00 IST
+        metadata: { mainSleep: true, stagesStatus: 'SUCCEEDED' },
+        summary: {
+          minutesAsleep: 420,
+          minutesAwake: 60,
+          stagesSummary: [
+            { type: 'DEEP', minutes: 90 },
+            { type: 'LIGHT', minutes: 230 },
+            { type: 'REM', minutes: 100 },
+          ],
+        },
+        stages: [
+          { type: 'LIGHT', startTime: '2026-09-11T17:30:00Z', endTime: '2026-09-11T18:30:00Z' },
+          { type: 'DEEP', startTime: '2026-09-11T18:30:00Z', endTime: '2026-09-11T20:00:00Z' },
+          { type: 'REM', startTime: '2026-09-11T20:00:00Z', endTime: '2026-09-11T21:40:00Z' },
+        ],
+      },
+    },
+    {
+      name: 'users/me/dataTypes/sleep/dataPoints/nap-1',
+      sleep: {
+        interval: { startTime: '2026-09-12T08:00:00Z', endTime: '2026-09-12T08:45:00Z' },
+        metadata: { mainSleep: false },
+        summary: { minutesAsleep: 40, minutesAwake: 5 },
+      },
+    },
+  ], 'Asia/Kolkata');
+  assert.equal(sessions.length, 2);
+  assert.equal(daySleep['2026-09-12'].sleep_minutes, 420);
+  assert.equal(daySleep['2026-09-12'].bedtime, '2026-09-11T23:00');
+  assert.equal(daySleep['2026-09-12'].waketime, '2026-09-12T07:00');
+  assert.deepEqual(daySleep['2026-09-12'].sleep_stages, [
+    { t: 'light', s: 0, d: 60 },
+    { t: 'deep', s: 60, d: 90 },
+    { t: 'rem', s: 150, d: 100 },
+  ]);
+
+  // Intraday HR: skips HEALTH_CONNECT, keeps band samples
+  const hrDay = gh.mapHeartRateDay('2026-09-12', [
+    { dataSource: { platform: 'FITBIT' }, heartRate: { sampleTime: { physicalTime: '2026-09-12T03:00:10Z' }, beatsPerMinute: 70 } }, // 08:30 IST
+    { dataSource: { platform: 'FITBIT' }, heartRate: { sampleTime: { physicalTime: '2026-09-12T03:00:40Z' }, beatsPerMinute: 74 } },
+    { dataSource: { platform: 'HEALTH_CONNECT' }, heartRate: { sampleTime: { physicalTime: '2026-09-12T03:00:50Z' }, beatsPerMinute: 199 } },
+  ], [{ type: 'MODERATE', min: 130, max: 150 }], 'Asia/Kolkata');
+  assert.equal(hrDay.intraday.samples, 2);
+  assert.equal(hrDay.intraday.avg[8 * 60 + 30], 72);
+  assert.equal(hrDay.summary.hr_max, 74);
+
+  // Hourly steps: max across sources (never double-counted)
+  const hourly = gh.mapStepsHourly([
+    { dataSource: { platform: 'FITBIT' }, steps: { interval: { startTime: '2026-09-12T03:00:00Z', endTime: '2026-09-12T03:01:00Z' }, count: '110' } },
+    { dataSource: { platform: 'HEALTH_CONNECT' }, steps: { interval: { startTime: '2026-09-12T03:00:00Z', endTime: '2026-09-12T03:01:00Z' }, count: '95' } },
+  ], 'Asia/Kolkata');
+  assert.equal(hourly['2026-09-12'][8], 110);
+
+  // 2) Full OAuth + refresh + sync + disconnect flow with mocked fetch
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-gh-test-'));
+  try {
+    let nowMs = Date.parse('2026-09-12T10:00:00Z');
+    let merged = null;
+    let savedIntraday = null;
+    let force401Once = true;
+    let revokeCalled = false;
+    const calls = [];
+
+    const mockFetch = async (url, opts = {}) => {
+      const u = String(url);
+      calls.push(u);
+      if (u === 'https://oauth2.googleapis.com/token') {
+        const body = opts.body.toString();
+        if (body.includes('grant_type=authorization_code')) {
+          return jsonRes({
+            access_token: 'tok-initial',
+            refresh_token: 'ref-1',
+            expires_in: 3600,
+            scope: gh.ALL_SCOPES.join(' '),
+            id_token: makeJwt({ aud: 'cid-1234567890.apps.googleusercontent.com', email: 'TestUser@Example.com', email_verified: true, name: 'Test User' }),
+          });
+        }
+        if (body.includes('grant_type=refresh_token')) {
+          return jsonRes({ access_token: 'tok-refreshed', expires_in: 3600 });
+        }
+      }
+      if (u === 'https://oauth2.googleapis.com/revoke') {
+        revokeCalled = true;
+        return jsonRes({}, 200);
+      }
+      if (u === 'https://health.googleapis.com/v4/users/me/identity') {
+        return jsonRes({ name: 'users/me/identity' });
+      }
+      if (u.startsWith('https://health.googleapis.com/v4/users/me/pairedDevices')) {
+        if (force401Once) { force401Once = false; return jsonRes({ error: { status: 'UNAUTHENTICATED' } }, 401); }
+        return jsonRes({ pairedDevices: [{ displayName: 'Fitbit Air' }] });
+      }
+      if (u.includes('/daily-resting-heart-rate/dataPoints?')) {
+        return jsonRes({ dataPoints: [{ dailyRestingHeartRate: { date: { year: 2026, month: 9, day: 12 }, beatsPerMinute: 59.5 } }] });
+      }
+      if (u.includes('/steps/dataPoints:dailyRollUp')) {
+        return jsonRes({ rollupDataPoints: [{ civilStartTime: { date: { year: 2026, month: 9, day: 12 } }, steps: { countSum: '9876' } }] });
+      }
+      if (u.includes('/sleep/dataPoints?')) {
+        return jsonRes({
+          dataPoints: [{
+            name: 'users/me/dataTypes/sleep/dataPoints/s1',
+            sleep: {
+              interval: { startTime: '2026-09-11T17:30:00Z', endTime: '2026-09-12T01:30:00Z' },
+              metadata: { mainSleep: true, stagesStatus: 'SUCCEEDED' },
+              summary: { minutesAsleep: 440, minutesAwake: 40, stagesSummary: [{ type: 'DEEP', minutes: 95 }, { type: 'LIGHT', minutes: 245 }, { type: 'REM', minutes: 100 }] },
+            },
+          }],
+        });
+      }
+      if (u.includes('/heart-rate/dataPoints?')) {
+        return jsonRes({
+          dataPoints: [{ dataSource: { platform: 'FITBIT' }, heartRate: { sampleTime: { physicalTime: '2026-09-12T03:00:00Z' }, beatsPerMinute: 68 } }],
+        });
+      }
+      if (u.includes(':dailyRollUp')) return jsonRes({ rollupDataPoints: [] });
+      return jsonRes({ dataPoints: [] });
+    };
+
+    const conn = gh.createConnector({
+      dataDir: tmp,
+      fetch: mockFetch,
+      now: () => nowMs,
+      sleep: async () => {},
+      env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+      mergeReal: (parsed, meta) => { merged = { parsed, meta }; },
+      saveIntraday: (_dir, map) => { savedIntraday = map; return Object.keys(map).length; },
+    });
+
+    conn.saveConfig({ clientId: 'cid-1234567890.apps.googleusercontent.com', clientSecret: 'sec-super-secret' });
+    const preInfo = conn.info('https://example.ts.net');
+    assert.equal(preInfo.clientConfigured, true);
+    assert.equal(preInfo.redirectUri, 'https://example.ts.net/oauth/callback');
+    assert.ok(!JSON.stringify(preInfo).includes('sec-super-secret'), 'clientSecret must never leak in info()');
+
+    const { url, state } = conn.authUrl({ reqOrigin: 'https://example.ts.net' });
+    assert.match(url, /prompt=consent/);
+    assert.match(url, /access_type=offline/);
+    assert.match(url, /googlehealth\.sleep\.readonly/);
+
+    // Invalid state rejected
+    await assert.rejects(() => conn.handleCallback({ code: 'abc', state: 'bad-state' }), (e) => e.code === 'expired');
+
+    // Valid callback connects and saves 0600 auth file
+    const acct = await conn.handleCallback({ code: 'valid-code', state });
+    assert.equal(acct.email, 'testuser@example.com');
+    const stat = fs.statSync(path.join(tmp, 'google-health-auth.json'));
+    assert.equal(stat.mode & 0o777, 0o600);
+
+    // State cannot be replayed
+    await assert.rejects(() => conn.handleCallback({ code: 'valid-code', state }), (e) => e.code === 'expired');
+
+    // Sync triggers 401 refresh retry, merges daily/sleep/rollup/intraday
+    const res = await conn.sync({ days: 2, intradayDays: 1 });
+    assert.equal(res.ok, true);
+    assert.equal(res.report.pairedDevices, 'some');
+    assert.equal(merged.meta.source, 'google-health-api');
+    assert.equal(merged.parsed.days['2026-09-12'].resting_hr, 59.5);
+    assert.equal(merged.parsed.days['2026-09-12'].steps, 9876);
+    assert.equal(merged.parsed.days['2026-09-12'].sleep_minutes, 440);
+    assert.equal(savedIntraday['2026-09-12'].avg[8 * 60 + 30], 68);
+    assert.ok(!JSON.stringify(conn.info()).includes('tok-refreshed'), 'tokens must never leak in info()');
+
+    // Disconnect revokes grant and preserves client config
+    const after = await conn.disconnect();
+    assert.equal(revokeCalled, true);
+    assert.equal(after.connected, false);
+    assert.equal(after.clientConfigured, true);
+
+    console.log('OK: Google Health API v4 OAuth, mappers, 401 refresh, sync merge, intraday HR & revoke');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+run().catch((e) => { console.error(e); process.exitCode = 1; });
