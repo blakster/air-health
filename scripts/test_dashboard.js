@@ -262,6 +262,13 @@ async function test() {
             assert.notEqual(afterBed, beforeBed, 'Sleep planner wake-time edit must recompute bedtime');
             await page.click('#plannerReset');
             assert.equal(await page.innerText('#plannerBeds .bed-tier.is-peak strong'), beforeBed, 'Sleep planner reset must restore expected bedtime');
+            // Test interactive Stage Mix donut lock/unlock & center readout
+            const deepRow = '.ring-row[data-slice="0"]';
+            await page.click(deepRow);
+            assert.equal(await page.getAttribute(deepRow, 'aria-pressed'), 'true', 'Stage mix row click must lock slice');
+            assert.match(await page.innerText('.donut-center'), /Deep/, 'Stage mix center readout must show active stage');
+            await page.click(deepRow);
+            assert.equal(await page.getAttribute(deepRow, 'aria-pressed'), 'false', 'Second click unlocks stage mix slice');
             // Test interactive chart legend click-to-toggle
             const legBtn = '.legend button.leg-btn[data-ds="0"]';
             await page.click(legBtn);

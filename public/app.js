@@ -382,56 +382,197 @@ function drawDitherCanvases(root = view, { animate = false } = {}) {
     }
   };
 
-  const drawDonutAt = (cv, prog) => {
+  const drawDonutAt = (cv, prog, state = null) => {
     const slices = JSON.parse(cv.dataset.slices || '[]').filter((s) => s.v > 0);
     const total = slices.reduce((a, s) => a + s.v, 0);
     if (!total) return;
-    const size = 126, cell = 3;
-    const side = Math.floor(size / cell);
+    const size = 156, cell = 3;
+    const side = Math.floor(size / cell); // 52x52 Bayer grid
     if (cv.width !== side || cv.height !== side) { cv.width = side; cv.height = side; }
     const ctx = cv.getContext('2d');
     const img = ctx.createImageData(side, side);
     const d = img.data;
-    const outer = side / 2 - 1;
+    const popMax = 2.2; // cell units outward pop (~6.5px) on active slice
+    const outer = side / 2 - popMax - 1;
     const inner = Math.round(outer * 0.62);
     const TAU = Math.PI * 2;
     const maxAngle = TAU * prog;
+    const activeIdx = state ? state.activeIdx : -1;
+    const activeMix = state ? state.mix : 0;
     let ang = 0;
-    const geom = slices.map((s) => {
+    const geom = slices.map((s, idx) => {
       const from = ang; ang += (s.v / total) * TAU;
-      return { from, to: ang, rgb: colorRgb(s.color), fill: s.fill || 'gradient' };
+      const mid = (from + ang) / 2;
+      const isAct = idx === activeIdx;
+      const pop = isAct && !reduceMotion() ? popMax * activeMix : 0;
+      return {
+        idx, from, to: ang, mid,
+        ox: Math.sin(mid) * pop,
+        oy: -Math.cos(mid) * pop,
+        rgb: colorRgb(s.color),
+        fill: s.fill || 'gradient',
+      };
     });
     const nearRay = (dx, dy, a, half) => {
       const sx = Math.sin(a), sy = -Math.cos(a);
       const along = dx * sx + dy * sy;
       return along > -half && Math.abs(dx * sy - dy * sx) < half;
     };
-    for (let y = 0; y < side; y++) {
-      for (let x = 0; x < side; x++) {
-        const dx = x + 0.5 - side / 2, dy = y + 0.5 - side / 2;
-        const rad = Math.hypot(dx, dy);
-        if (rad >= outer || rad < inner) continue;
-        let a = Math.atan2(dx, -dy); if (a < 0) a += TAU;
-        if (a > maxAngle) continue;
-        const sl = geom.find((s) => a >= s.from && a < s.to) || geom[geom.length - 1];
-        if (!sl) continue;
-        if (geom.length > 1 && geom.some((s) => nearRay(dx, dy, s.from, 0.55))) continue;
-        const edge = geom.length > 1 && geom.some((s) => nearRay(dx, dy, s.from, 1.55));
-        const outline = outer - rad < 1 || rad - inner < 1 || edge;
-        const depth = (outer - rad) / Math.max(1, outer - inner);
-        let on = outline;
-        if (!on) {
-          if (sl.fill === 'hatched') on = (x + y) % 4 === 3;
-          else if (sl.fill === 'dotted') on = (y & 1) === 0 && ((x + (y >> 1)) & 1) === 0;
-          else on = (3 / 16 + (13 / 16) * Math.pow(1 - depth, 1.4)) > bayerAt(x, y);
-        }
-        if (on) {
+    // Render dimmed slices first, then active popped slice on top so pop-out never clips behind neighbors
+    const order = activeIdx >= 0
+      ? [...geom.filter((g) => g.idx !== activeIdx), ...geom.filter((g) => g.idx === activeIdx)]
+      : geom;
+    for (const sl of order) {
+      const isAct = sl.idx === activeIdx;
+      const isDim = activeIdx >= 0 && !isAct;
+      const alphaScale = isDim ? (1 - 0.68 * activeMix) : 1;
+      for (let y = 0; y < side; y++) {
+        for (let x = 0; x < side; x++) {
+          const dx = x + 0.5 - side / 2 - sl.ox;
+          const dy = y + 0.5 - side / 2 - sl.oy;
+          const rad = Math.hypot(dx, dy);
+          if (rad >= outer || rad < inner) continue;
+          let a = Math.atan2(dx, -dy); if (a < 0) a += TAU;
+          if (a > maxAngle || a < sl.from || a >= sl.to) continue;
+          if (geom.length > 1 && (nearRay(dx, dy, sl.from, 0.45) || nearRay(dx, dy, sl.to, 0.45))) continue;
+          const edge = geom.length > 1 && (nearRay(dx, dy, sl.from, 1.35) || nearRay(dx, dy, sl.to, 1.35));
+          const outline = outer - rad < 1.05 || rad - inner < 1.05 || edge;
+          const depth = (outer - rad) / Math.max(1, outer - inner);
+          let on = outline;
+          if (!on) {
+            const boost = isAct ? 0.22 * activeMix : 0;
+            if (sl.fill === 'hatched') on = ((x + y) % 4 === 3) || (isAct && activeMix > 0.5 && (x + y) % 4 === 1);
+            else if (sl.fill === 'dotted') on = ((y & 1) === 0 && ((x + (y >> 1)) & 1) === 0) || (isAct && activeMix > 0.5 && ((x + y) & 1) === 0);
+            else on = Math.min(1, 3 / 16 + (13 / 16) * Math.pow(1 - depth, 1.35) + boost) > bayerAt(x, y);
+          }
           const i = (y * side + x) * 4;
-          d[i] = sl.rgb[0]; d[i + 1] = sl.rgb[1]; d[i + 2] = sl.rgb[2]; d[i + 3] = 255;
+          if (on) {
+            d[i] = sl.rgb[0]; d[i + 1] = sl.rgb[1]; d[i + 2] = sl.rgb[2]; d[i + 3] = Math.round(255 * alphaScale);
+          } else {
+            // Subtle base tint inside each slice so patterns stay solid & legible on light/dark backgrounds
+            const tintA = Math.round((isAct ? 64 : 36) * alphaScale);
+            if (tintA > d[i + 3]) {
+              d[i] = sl.rgb[0]; d[i + 1] = sl.rgb[1]; d[i + 2] = sl.rgb[2]; d[i + 3] = tintA;
+            }
+          }
         }
       }
     }
     ctx.putImageData(img, 0, 0);
+  };
+
+  const bindDonutInteractive = (cv) => {
+    if (cv._donutBound) return;
+    cv._donutBound = true;
+    const wrap = cv.closest('.ring');
+    const centerEl = wrap && wrap.querySelector('.donut-center');
+    const rowBtns = wrap ? [...wrap.querySelectorAll('.ring-row[data-slice]')] : [];
+    const slices = JSON.parse(cv.dataset.slices || '[]').filter((s) => s.v > 0);
+    const total = slices.reduce((a, s) => a + s.v, 0);
+    if (!total) return;
+    const defaultVal = centerEl ? centerEl.dataset.defaultVal : '';
+    const defaultSub = centerEl ? centerEl.dataset.defaultSub : '';
+    const st = { activeIdx: -1, lockedIdx: -1, mix: 0, targetMix: 0, raf: 0 };
+    cv._donutState = st;
+
+    const updateCenter = () => {
+      if (centerEl) {
+        if (st.activeIdx >= 0 && slices[st.activeIdx]) {
+          const sl = slices[st.activeIdx];
+          centerEl.innerHTML = `<strong style="color:${esc(sl.color)}">${esc(sl.val || hm(sl.v))}</strong><span>${esc(sl.label || '')}${sl.pct != null ? ` · ${sl.pct}%` : ''}</span>`;
+        } else {
+          centerEl.innerHTML = `<strong>${esc(defaultVal)}</strong><span>${esc(defaultSub)}</span>`;
+        }
+      }
+      rowBtns.forEach((b) => {
+        const idx = +b.dataset.slice;
+        const on = st.activeIdx === idx;
+        b.classList.toggle('is-active', on);
+        b.classList.toggle('is-dim', st.activeIdx >= 0 && !on);
+        b.setAttribute('aria-pressed', String(st.lockedIdx === idx));
+      });
+    };
+
+    const animateMix = () => {
+      if (st.raf) cancelAnimationFrame(st.raf);
+      if (reduceMotion()) {
+        st.mix = st.targetMix;
+        drawDonutAt(cv, 1, st);
+        st.raf = 0;
+        return;
+      }
+      const from = st.mix, to = st.targetMix;
+      const t0 = performance.now(), dur = 180;
+      const step = (now) => {
+        if (!cv.isConnected) { st.raf = 0; return; }
+        const raw = Math.min(1, (now - t0) / dur);
+        const e = 1 - Math.pow(1 - raw, 3);
+        st.mix = from + (to - from) * e;
+        drawDonutAt(cv, 1, st);
+        if (raw < 1) st.raf = requestAnimationFrame(step);
+        else { st.mix = to; if (to === 0) st.activeIdx = -1; st.raf = 0; }
+      };
+      st.raf = requestAnimationFrame(step);
+    };
+
+    const setActive = (idx) => {
+      if (idx >= 0) {
+        st.activeIdx = idx;
+        st.targetMix = 1;
+      } else {
+        st.targetMix = 0;
+        if (reduceMotion()) st.activeIdx = -1;
+      }
+      updateCenter();
+      animateMix();
+    };
+
+    const sliceAtPoint = (e) => {
+      const r = cv.getBoundingClientRect();
+      if (!r.width || !r.height) return -1;
+      const dx = e.clientX - (r.left + r.width / 2);
+      const dy = e.clientY - (r.top + r.height / 2);
+      const rad = Math.hypot(dx, dy) / (r.width / 2);
+      if (rad < 0.45 || rad > 1.02) return -1;
+      let a = Math.atan2(dx, -dy); if (a < 0) a += Math.PI * 2;
+      let acc = 0;
+      for (let i = 0; i < slices.length; i++) {
+        acc += (slices[i].v / total) * Math.PI * 2;
+        if (a <= acc) return i;
+      }
+      return slices.length - 1;
+    };
+
+    const canHover = matchMedia('(hover: hover) and (pointer: fine)').matches;
+    if (canHover) {
+      cv.addEventListener('pointermove', (e) => {
+        if (st.lockedIdx >= 0) return;
+        const hit = sliceAtPoint(e);
+        cv.style.cursor = hit >= 0 ? 'pointer' : '';
+        if (hit !== (st.targetMix > 0 ? st.activeIdx : -1)) setActive(hit);
+      });
+      cv.addEventListener('pointerleave', () => {
+        cv.style.cursor = '';
+        if (st.lockedIdx < 0 && st.targetMix > 0) setActive(-1);
+      });
+    }
+    cv.addEventListener('click', (e) => {
+      const hit = sliceAtPoint(e);
+      if (hit < 0) { st.lockedIdx = -1; setActive(-1); return; }
+      st.lockedIdx = st.lockedIdx === hit ? -1 : hit;
+      setActive(st.lockedIdx);
+    });
+    rowBtns.forEach((b) => {
+      const idx = +b.dataset.slice;
+      if (canHover) {
+        b.addEventListener('pointerenter', () => { if (st.lockedIdx < 0) setActive(idx); });
+        b.addEventListener('pointerleave', () => { if (st.lockedIdx < 0) setActive(-1); });
+      }
+      b.addEventListener('click', () => {
+        st.lockedIdx = st.lockedIdx === idx ? -1 : idx;
+        setActive(st.lockedIdx);
+      });
+    });
   };
 
   // Trend sparklines draw once immediately (removed decorative corner dot noise)
@@ -529,22 +670,23 @@ function drawDitherCanvases(root = view, { animate = false } = {}) {
   const rings = [...root.querySelectorAll('canvas.ring-canvas')];
   const bars = [...root.querySelectorAll('canvas.dither-bar')];
   const donuts = [...root.querySelectorAll('canvas.dither-donut')];
+  donuts.forEach(bindDonutInteractive);
   const shouldAnim = animate && !reduceMotion() && !_skipNextDitherAnim && (rings.length || bars.length || donuts.length);
   _skipNextDitherAnim = false;
   if (!shouldAnim) {
     rings.forEach((cv) => drawRingAt(cv, 1));
     bars.forEach((cv) => drawBarAt(cv, 1));
-    donuts.forEach((cv) => drawDonutAt(cv, 1));
+    donuts.forEach((cv) => drawDonutAt(cv, 1, cv._donutState));
     return;
   }
   const t0 = performance.now();
-  const dur = 240;
+  const dur = donuts.length ? 420 : 280;
   const tick = (now) => {
     const raw = Math.min(1, (now - t0) / dur);
     const p = 1 - Math.pow(1 - raw, 3); // strong ease-out
-    rings.forEach((cv) => drawRingAt(cv, p));
-    bars.forEach((cv) => drawBarAt(cv, p));
-    donuts.forEach((cv) => drawDonutAt(cv, p));
+    rings.forEach((cv) => drawRingAt(cv, Math.min(1, (now - t0) / 280 < 1 ? 1 - Math.pow(1 - (now - t0) / 280, 3) : 1)));
+    bars.forEach((cv) => drawBarAt(cv, Math.min(1, (now - t0) / 280 < 1 ? 1 - Math.pow(1 - (now - t0) / 280, 3) : 1)));
+    donuts.forEach((cv) => drawDonutAt(cv, p, cv._donutState));
     if (raw < 1) _ditherAnimRaf = requestAnimationFrame(tick);
     else _ditherAnimRaf = 0;
   };
@@ -1888,11 +2030,26 @@ function pageSleep() {
     </div>` : ''}
     <div class="card full"><h2>${hasStages ? 'Sleep stages per night' : 'Sleep duration'} ${hasStages ? legend([['', c.sleep, 'Deep', 0], ['', c.sleepLight, 'Light', 1], ['', c.rem, 'REM', 2], ['', c.wake, 'Awake', 3], ['dash', c.goal, 'Goal']]) : ''}</h2><div class="chart lg"><canvas id="s1"></canvas></div></div>
     <div class="card"><h2>Bed &amp; wake <small>Target ±30m</small></h2><div class="chart"><canvas id="s2"></canvas></div></div>
-    <div class="card"><h2>Stage mix <small>14-night avg</small></h2>${hasStages ? `<div class="ring"><canvas class="dither-donut" id="s4" width="42" height="42" role="img" aria-label="Sleep stage mix" data-slices='${JSON.stringify([{ v: st.sleep_deep || 0, color: c.sleep, fill: 'gradient' }, { v: st.sleep_light || 0, color: c.sleepLight, fill: 'dotted' }, { v: st.sleep_rem || 0, color: c.rem, fill: 'hatched' }, { v: st.sleep_wake || 0, color: c.wake, fill: 'gradient' }])}'></canvas><dl>
-      <dt><i style="background:${c.sleep}"></i>Deep</dt><dd>${hm(st.sleep_deep)}</dd><dd class="p">${Math.round(st.sleep_deep / tot * 100)}%</dd>
-      <dt><i style="background:${c.sleepLight}"></i>Light</dt><dd>${hm(st.sleep_light)}</dd><dd class="p">${Math.round(st.sleep_light / tot * 100)}%</dd>
-      <dt><i style="background:${c.rem}"></i>REM</dt><dd>${hm(st.sleep_rem)}</dd><dd class="p">${Math.round(st.sleep_rem / tot * 100)}%</dd>
-      <dt><i style="background:${c.wake}"></i>Awake</dt><dd>${hm(st.sleep_wake)}</dd><dd class="p"></dd></dl></div>` : '<p class="calm">No stage data.</p>'}</div>
+    <div class="card"><h2>Stage mix <small>14-night avg · hover or tap</small></h2>${hasStages ? (() => {
+      const stageRows = [
+        { label: 'Deep', v: st.sleep_deep || 0, color: c.sleep, fill: 'gradient', pct: Math.round((st.sleep_deep || 0) / tot * 100) },
+        { label: 'Light', v: st.sleep_light || 0, color: c.sleepLight, fill: 'dotted', pct: Math.round((st.sleep_light || 0) / tot * 100) },
+        { label: 'REM', v: st.sleep_rem || 0, color: c.rem, fill: 'hatched', pct: Math.round((st.sleep_rem || 0) / tot * 100) },
+        { label: 'Awake', v: st.sleep_wake || 0, color: c.wake, fill: 'gradient', pct: null },
+      ];
+      const activeSlices = stageRows.filter((x) => x.v > 0);
+      const sliceData = activeSlices.map((x) => ({ label: x.label, v: x.v, val: hm(x.v), pct: x.pct, color: x.color, fill: x.fill }));
+      return `<div class="ring">
+        <div class="donut-wrap">
+          <canvas class="dither-donut" id="s4" width="52" height="52" role="img" aria-label="Sleep stage mix" data-slices='${JSON.stringify(sliceData)}'></canvas>
+          <div class="donut-center" data-default-val="${esc(hm(tot))}" data-default-sub="asleep" aria-live="polite"><strong>${hm(tot)}</strong><span>asleep</span></div>
+        </div>
+        <div class="ring-list">${stageRows.map((x) => {
+          const sIdx = activeSlices.indexOf(x);
+          return `<button type="button" class="ring-row"${sIdx >= 0 ? ` data-slice="${sIdx}" aria-pressed="false"` : ' disabled'}><span class="rr-k"><i style="background:${x.color}"></i>${x.label}</span><span class="rr-v">${hm(x.v)}</span><span class="rr-p">${x.pct != null ? `${x.pct}%` : ''}</span></button>`;
+        }).join('')}</div>
+      </div>`;
+    })() : '<p class="calm">No stage data.</p>'}</div>
     <div class="card"><h2>${recName} ${legend([['', c.pos, '70+'], ['', c.recov, '45–69'], ['', c.heart, '<45']])}</h2><div class="chart"><canvas id="s3"></canvas></div></div>
     <div class="card"><h2>${ssTitle} ${hasSleepScore ? legend([['ln', c.sleep, 'Nightly', 0], ['ln', c.ink, '7-day average', 1]]) : ''}</h2>${hasSleepScore ? '<div class="chart"><canvas id="s5"></canvas></div>' : '<p class="calm">No sleep nights logged yet.</p>'}</div>
     <div class="card full"><h2>Recent nights ${nights.length > 7 ? `<button type="button" class="btn ghost why-btn" id="nightsMore" aria-expanded="false">Show all ${nights.length}</button>` : ''}</h2>${nights.length ? `<div class="tablewrap"><table><thead><tr><th>Night ending</th><th class="num">Bed</th><th class="num">Wake</th><th class="num">Asleep</th><th class="num">Deep</th><th class="num">REM</th><th class="num">Awake</th><th class="num">${ss.isEstimate ? 'Score (est.)' : 'Score'}</th><th class="num">Readiness</th></tr></thead><tbody>
@@ -3122,9 +3279,7 @@ function render(opts = {}) {
   if (D.empty && r !== 'data' && r !== 'coach') view.innerHTML = `<div class="card empty"><p>No data yet.</p><a class="btn" href="#/data">Upload your export</a></div>`;
   else (PAGES[r] || pageToday)();
   bindRange(); srcPill();
-  const ditherKey = `${r}:${location.hash}:${D.range ? D.range[1] : ''}:${D.isSample ? 's' : 'r'}`;
-  const shouldSweep = !_seenDitherKeys.has(ditherKey);
-  _seenDitherKeys.add(ditherKey);
+  const shouldSweep = !opts.keepScroll;
   requestAnimationFrame(() => drawDitherCanvases(view, { animate: shouldSweep }));
   if (!opts.keepScroll) window.scrollTo(0, 0);
   firstPaint = false;
