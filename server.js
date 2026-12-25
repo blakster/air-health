@@ -98,10 +98,16 @@ function effectiveSources(ds) {
     : s));
 }
 
+function effectiveStatus(ds) {
+  const st = store.status();
+  if (!ds.isSample) return st;
+  return { ...st, accountKey: 'local' };
+}
+
 app.get('/api/dashboard', (req, res) => {
   const ds = store.active();
   const a = analytics.build(ds, effectiveSettings(ds));
-  res.json({ ...a, status: store.status(), coach: coach.status(), sources: effectiveSources(ds) });
+  res.json({ ...a, status: effectiveStatus(ds), coach: coach.status(), sources: effectiveSources(ds) });
 });
 app.get('/api/status', (req, res) => res.json({ status: store.status(), coach: coach.status(), sources: sources.list(), settings: store.settings() }));
 app.post('/api/settings', (req, res) => res.json(store.updateSettings(req.body || {})));
@@ -155,7 +161,7 @@ app.get('/api/export.json', (req, res) => {
 app.get('/api/export.csv', (req, res) => {
   const ds = store.active();
   const a = analytics.build(ds, effectiveSettings(ds));
-  const cols = ['date', 'recovery', 'recovery_src', 'strain', 'acwr', 'steps', 'distance_km', 'calories', 'active_minutes', 'azm', 'resting_hr', 'hrv', 'spo2_avg', 'breathing_rate', 'skin_temp_c', 'vo2_max', 'sleep_minutes', 'sleep_perf', 'sleep_debt', 'sleep_deep', 'sleep_light', 'sleep_rem', 'sleep_wake', 'sleep_score', 'bedtime', 'waketime'];
+  const cols = ['date', 'recovery', 'recovery_src', 'readiness', 'readiness_state', 'strain', 'acwr', 'steps', 'distance_km', 'calories', 'active_minutes', 'azm', 'resting_hr', 'hrv', 'spo2_avg', 'breathing_rate', 'skin_temp_c', 'vo2_max', 'sleep_minutes', 'sleep_perf', 'sleep_debt', 'sleep_deep', 'sleep_light', 'sleep_rem', 'sleep_wake', 'sleep_score', 'bedtime', 'waketime'];
   const csvEsc = (v) => {
     if (v == null) return '';
     const s = String(v);
