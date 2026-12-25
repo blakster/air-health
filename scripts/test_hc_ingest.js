@@ -233,6 +233,31 @@ const rec = (t, id, s, e, v, o = FB, lm = 1000, extra = {}) => ({ t, id, lm, o, 
   assert.ok((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.hrResync, 'mismatched at must not clear hrResync');
   await j(`/api/hc/status?ack=hrResync&at=${hr1.at}`, { headers: { authorization: `Bearer ${token}` } });
   assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.hrResync, null, 'exact matching at clears hrResync');
+
+  // Replacement phone must NOT inherit previous phone's pending hrResync!
+  await j('/api/hc/resync', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hr: true, days: 14 }) });
+  assert.ok(hc.summary().hrResync, 'hrResync armed before replacement phone');
+  const pair2 = await j('/api/hc/pair', { method: 'POST', headers: { host: 'YOUR_TAILSCALE_IP:4870' } });
+  const claim2 = await j('/api/hc/claim', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: pair2.body.code, device: 'Pixel 2' }) });
+  assert.strictEqual(claim2.status, 200);
+  assert.strictEqual(hc.summary().hrResync, null, 'replacement phone must clear stale pending hrResync');
+  const token2 = claim2.body.token;
+  assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token2}` } })).body.paired, true);
+
+  // Crash before state write: raw day file exists while derivedCache/pendingApply missing -> replaying identical batch still repairs!
+  const crashDay = '2026-10-09';
+  const crashRec = rec('HeartRate', 'hrCrash', `${crashDay}T04:00:00Z`, `${crashDay}T04:05:00Z`, { hr: [[T(`${crashDay}T04:00:00Z`), 72]] });
+  const crashIng = hc.ingest({ kind: 'changes', records: [crashRec] }, { deferApply: true });
+  assert.strictEqual(crashIng._changed, true);
+  // Simulate crash: wipe pendingApply from state.json while leaving raw day file intact
+  const stPath = path.join(DATA, 'hc', 'state.json');
+  const stCrash = JSON.parse(fs.readFileSync(stPath, 'utf8'));
+  stCrash.pendingApply = null;
+  fs.writeFileSync(stPath, JSON.stringify(stCrash), { mode: 0o600 });
+  const replayCrash = hc.ingest({ kind: 'changes', records: [crashRec] }, { deferApply: true });
+  assert.strictEqual(replayCrash._changed, true, 'duplicate replay on stranded raw day must self-heal');
+  await hc.flushPendingApply();
+  assert.ok(intraday.get(DATA, crashDay) && intraday.get(DATA, crashDay).samples === 1, 'self-healed stranded HR day');
   assert.strictEqual((await fetch(base + '/download/AirHealthSync.apk')).status, fs.existsSync(path.join(__dirname, '..', 'dist', 'AirHealthSync.apk')) ? 200 : 404);
   await j('/api/hc/unpair', { method: 'POST' }); assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).status, 401, 'unpair revokes the token');
   srv.close();

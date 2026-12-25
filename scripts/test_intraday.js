@@ -45,7 +45,13 @@ const files = [
   const partialOther = { ...day, source: 'Health Connect', samples: 12, avg: Object.assign(new Array(1440).fill(null), { 10: 75 }) };
   assert.strictEqual(intraday.save(data, { '2026-09-14': partialOther }), 0, 'partial refresh from another source must not clobber richer day');
   assert.strictEqual(intraday.get(data, '2026-09-14').samples, 6000);
-  assert.deepStrictEqual(intraday.list(data), ['2026-09-12', '2026-09-13', '2026-09-14']);
+  // Even a 30-minute smaller day (70 min vs 100 min) from another source must NOT clobber the richer day!
+  const avg100 = new Array(1440).fill(null); for (let i = 0; i < 100; i++) avg100[i] = 70;
+  const avg70 = new Array(1440).fill(null); for (let i = 0; i < 70; i++) avg70[i] = 71;
+  assert.strictEqual(intraday.save(data, { '2026-09-15': { ...day, source: 'Health Connect', samples: 1000, avg: avg100 } }), 1);
+  assert.strictEqual(intraday.save(data, { '2026-09-15': { ...day, source: 'google-health-api', samples: 700, avg: avg70 } }), 0, 'smaller cross-source day must never replace fuller day');
+  assert.strictEqual(intraday.get(data, '2026-09-15').samples, 1000);
+  assert.deepStrictEqual(intraday.list(data), ['2026-09-12', '2026-09-13', '2026-09-14', '2026-09-15']);
   assert.strictEqual((fs.statSync(path.join(data, 'intraday')).mode & 0o777), 0o700);
   assert.strictEqual((fs.statSync(path.join(data, 'intraday', `${D}.json`)).mode & 0o777), 0o600);
   assert.deepStrictEqual(intraday.get(data, D).avg[565], 90);

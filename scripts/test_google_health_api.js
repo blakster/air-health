@@ -791,6 +791,7 @@ async function run() {
     {
       const savedDays = new Set();
       const fetchedHrDays = [];
+      let mergedDays = {};
       let stepsRollupCalls = 0;
       let stepsRollupPaged = false;
       const connPerf = gh.createConnector({
@@ -802,13 +803,13 @@ async function run() {
             const body = JSON.parse(opts.body);
             if (!body.pageToken) {
               return jsonRes({
-                rollupDataPoints: [{ startTime: '2026-09-12T00:00:00Z', steps: { countSum: '9100' } }],
+                rollupDataPoints: [{ civilStartTime: { date: { year: 2026, month: 9, day: 12 } }, steps: { countSum: '9100' } }],
                 nextPageToken: 'rollup-page-2',
               });
             }
             stepsRollupPaged = true;
             return jsonRes({
-              rollupDataPoints: [{ startTime: '2026-09-11T00:00:00Z', steps: { countSum: '8200' } }],
+              rollupDataPoints: [{ civilStartTime: { date: { year: 2026, month: 9, day: 11 } }, steps: { countSum: '8200' } }],
             });
           }
           if (u.includes('/dataTypes/heart-rate/dataPoints?')) {
@@ -828,7 +829,7 @@ async function run() {
         now: () => nowMs,
         sleep: async () => {},
         env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
-        mergeReal: () => {},
+        mergeReal: (parsed) => { Object.assign(mergedDays, parsed.days || {}); },
         saveIntraday: (_d, map) => { for (const k of Object.keys(map)) savedDays.add(k); return Object.keys(map).length; },
         listIntraday: () => [...savedDays].sort(),
         getAccount: () => boundAccount,
@@ -837,12 +838,19 @@ async function run() {
         getClearGeneration: () => clearGen,
       });
 
-      const r90 = await connPerf.sync({ days: 90, intradayDays: 14 });
+      // Full 90d sync with progressive background HR: Phase 1 returns fast with newest 14d HR, Phase 2 completes remaining 76d!
+      const r90 = await connPerf.sync({ days: 90, intradayDays: 90 });
       assert.equal(r90.ok, true);
       assert.equal(stepsRollupCalls, 2, '90-day steps rollup must use 1×90d chunk (+1 paginated page), not 7×14d chunks');
       assert.equal(stepsRollupPaged, true, 'dailyRollUp must follow nextPageToken');
-      assert.ok(fetchedHrDays.includes('2026-09-05'), 'HR sync must recover 7 days prior (2026-09-05 on 2026-09-12)');
-      assert.ok(fetchedHrDays.includes('2026-08-30'), 'HR sync must recover 14 days prior');
+      assert.equal(mergedDays['2026-09-12'].steps, 9100, 'page 1 rollup steps must map');
+      assert.equal(mergedDays['2026-09-11'].steps, 8200, 'page 2 paginated rollup steps must map');
+      assert.ok(fetchedHrDays.includes('2026-09-05'), 'Phase 1 HR sync must immediately recover 7 days prior (2026-09-05 on 2026-09-12)');
+      assert.equal(r90.backgroundHrPending, 76, 'remaining 76 older HR days must offload to progressive background backfill');
+      // Wait for background HR backfill to finish in synthetic 0ms clock
+      for (let i = 0; i < 40 && connPerf.info().hrBackfill; i++) await new Promise((r) => setTimeout(r, 15));
+      assert.equal(connPerf.info().hrBackfill, null, 'background HR backfill finishes cleanly');
+      assert.ok(fetchedHrDays.includes('2026-06-15'), 'background HR backfill must reach 89 days prior (2026-06-15)');
 
       // Routine 15-min auto sync right after: skips fresh overnight metrics & already-covered historical HR!
       let autoReqCount = 0;
@@ -897,7 +905,7 @@ async function run() {
       assert.ok(!fourthUrls.some((u) => u.includes('2026-09-01T18%3A30%3A00.000Z') || u.includes('2026-09-02')),
         'empty historical HR day must stop retrying after bounded attempt cap');
 
-      // Single-flight deduplicated token refresh under 3 concurrent workers hitting 401 simultaneously!
+      // Single-flight deduplicated token refresh under concurrent staggered 401s with token rotation!
       let tokenPostCount = 0;
       let apiHitCount = 0;
       const connDedup = gh.createConnector({
@@ -907,10 +915,14 @@ async function run() {
           if (u === 'https://oauth2.googleapis.com/token') {
             tokenPostCount++;
             await new Promise((r) => setTimeout(r, 20));
-            return jsonRes({ access_token: 'tok-dedup-fresh', expires_in: 3600 });
+            return jsonRes({ access_token: `tok-dedup-fresh-${tokenPostCount}`, refresh_token: `ref-dedup-${tokenPostCount}`, expires_in: 3600 });
           }
           apiHitCount++;
-          if (opts?.headers?.authorization !== 'Bearer tok-dedup-fresh') return jsonRes({ error: { message: 'expired' } }, 401);
+          // Stagger first 401 responses so worker 2/3 see 401 AFTER worker 1 already saved fresh token!
+          if (!String(opts?.headers?.authorization || '').startsWith('Bearer tok-dedup-fresh-')) {
+            if (apiHitCount > 1) await new Promise((r) => setTimeout(r, 35));
+            return jsonRes({ error: { message: 'expired' } }, 401);
+          }
           return mockFetch(url, opts);
         },
         now: () => nowMs,
@@ -925,8 +937,72 @@ async function run() {
       });
       const dedupRes = await connDedup.sync({ days: 2, intradayDays: 0 });
       assert.equal(dedupRes.ok, true);
-      assert.equal(tokenPostCount, 1, `expected 1 shared token refresh across concurrent 401s, got ${tokenPostCount}`);
+      assert.equal(tokenPostCount, 1, `expected 1 shared token refresh across staggered concurrent 401s, got ${tokenPostCount}`);
+      assert.equal(connDedup.info().revoked, false, 'staggered concurrent 401s must never falsely revoke grant');
       assert.ok(apiHitCount > 5);
+
+      // Failed HR date 75 days old must NEVER disappear from failedSync under a capped routine auto-sync!
+      const authPath2 = path.join(tmp, 'google-health-auth.json');
+      const a75 = JSON.parse(fs.readFileSync(authPath2, 'utf8'));
+      a75.failedSync = { fromDay: '2026-06-29', toDay: '2026-09-12', metrics: ['heart-rate'], windows: { 'heart-rate': { fromDay: '2026-06-29', toDay: '2026-09-12', dates: ['2026-06-29'] } }, at: new Date(nowMs).toISOString() };
+      fs.writeFileSync(authPath2, JSON.stringify(a75), { mode: 0o600 });
+      const tried75 = [];
+      const conn75 = gh.createConnector({
+        dataDir: tmp,
+        fetch: async (url, opts) => {
+          const u = String(url);
+          if (u.includes('/dataTypes/heart-rate/dataPoints?')) {
+            const filter = new URL(u).searchParams.get('filter') || '';
+            const m = filter.match(/>=\s*"([^"]+)"/);
+            const startMs = m ? Date.parse(m[1]) : 0;
+            const d = startMs ? new Date(startMs + (5.5 * 3600 + 60) * 1000).toISOString().slice(0, 10) : '';
+            tried75.push(d);
+            const sampleIso = new Date(startMs + 8 * 3600 * 1000).toISOString();
+            return jsonRes({ dataPoints: [{ dataSource: { platform: 'GOOGLE_FITBIT' }, heartRate: { sampleTime: { physicalTime: sampleIso }, beatsPerMinute: '65' } }] });
+          }
+          return mockFetch(url, opts);
+        },
+        now: () => nowMs + 45 * 60 * 1000,
+        sleep: async () => {},
+        env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+        mergeReal: () => {},
+        saveIntraday: (_d, map) => { for (const k of Object.keys(map)) savedDays.add(k); return Object.keys(map).length; },
+        listIntraday: () => [...savedDays].sort(),
+        getAccount: () => boundAccount,
+        setAccount: (a) => { boundAccount = a; },
+        hasRealData: () => hasReal,
+        getClearGeneration: () => clearGen,
+      });
+      await conn75.sync({ days: 7, auto: true });
+      assert.ok(tried75.includes('2026-06-29'), 'prioritized failed HR date 75d ago must be retried on routine auto-sync');
+      assert.equal(conn75.info().failedSync, null, 'failedSync clears once failed HR date succeeds');
+
+      // 6-hour audit must actually fire after 6h even after repeated 15m auto-syncs!
+      let sixHourStepsFrom = null;
+      const conn6h = gh.createConnector({
+        dataDir: tmp,
+        fetch: async (url, opts) => {
+          const u = String(url);
+          if (u.includes('/dataTypes/steps/dataPoints:dailyRollUp')) {
+            const b = JSON.parse(opts.body);
+            const dt = b.range && b.range.start && b.range.start.date;
+            if (dt) sixHourStepsFrom = `${dt.year}-${String(dt.month).padStart(2, '0')}-${String(dt.day).padStart(2, '0')}`;
+          }
+          return mockFetch(url, opts);
+        },
+        now: () => nowMs + 7 * 3600 * 1000, // > 6h after initial audit!
+        sleep: async () => {},
+        env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+        mergeReal: () => {},
+        saveIntraday: () => 0,
+        listIntraday: () => [...savedDays].sort(),
+        getAccount: () => boundAccount,
+        setAccount: (a) => { boundAccount = a; },
+        hasRealData: () => hasReal,
+        getClearGeneration: () => clearGen,
+      });
+      await conn6h.sync({ days: 7, auto: true });
+      assert.equal(sixHourStepsFrom, '2026-09-06', '6-hour full 7-day audit must fire after 6h despite intervening 15m ticks');
     }
 
     // Disconnect revokes grant and preserves client config

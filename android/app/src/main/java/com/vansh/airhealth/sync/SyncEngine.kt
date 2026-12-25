@@ -133,13 +133,13 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
             progress("No sleep records in Health Connect for the last $days day(s)")
             return false
         }
-        send(api, token, "sleep-recover", recs, emptyList(), emptyList())
-        val hasSleep = recs.any { it.type == "SleepSession" }
-        if (!hasSleep) progress("No SleepSession in Health Connect yet; will retry next sync")
+        val persisted = send(api, token, "sleep-recover", recs, emptyList(), emptyList())
+        val hasSleep = recs.any { it.type == "SleepSession" } && persisted > 0
+        if (!hasSleep) progress("No SleepSession accepted yet; will retry next sync")
         return hasSleep
     }
 
-    /** Targeted HR recovery: re-reads HeartRate in newest-first 7-day chunks. Returns true only when HR records uploaded. */
+    /** Targeted HR recovery: re-reads HeartRate in newest-first 7-day chunks. Returns true only when server persisted HR records. */
     private suspend fun hrRecover(client: HealthConnectClient, api: Api, token: String, types: List<HcType>, days: Int): Boolean {
         val hrTypes = types.filter { it.key == "HeartRate" }
         if (hrTypes.isEmpty()) {
@@ -149,19 +149,19 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
         val now = Instant.now()
         val from = now.minus(Duration.ofDays(days.toLong()))
         var cursor = now
-        var uploadedAny = false
+        var persistedAny = false
         while (cursor.isAfter(from)) {
             val winStart = maxOf(from, cursor.minus(Duration.ofDays(WINDOW_DAYS)))
             progress("Recovering heart rate · ${fmtDay(winStart)}–${fmtDay(cursor)}")
             val recs = readTypesParallel(client, hrTypes, winStart, cursor)
             if (recs.any { it.type == "HeartRate" }) {
-                send(api, token, "hr-recover", recs, emptyList(), emptyList())
-                uploadedAny = true
+                val persisted = send(api, token, "hr-recover", recs, emptyList(), emptyList())
+                if (persisted > 0) persistedAny = true
             }
             cursor = winStart
         }
-        if (!uploadedAny) progress("No HeartRate records in Health Connect for the last $days day(s)")
-        return uploadedAny
+        if (!persistedAny) progress("No HeartRate records accepted by dashboard for the last $days day(s)")
+        return persistedAny
     }
 
     private fun featureOn(client: HealthConnectClient, f: Int) =
@@ -282,15 +282,18 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
         } catch (e: SecurityException) { throw e } catch (e: Exception) { emptyList() } // aggregates are optional
     }
 
-    private suspend fun send(api: Api, token: String, kind: String, recs: List<WireRecord>, deleted: List<String>, aggs: List<DayAggregate>) {
+    private suspend fun send(api: Api, token: String, kind: String, recs: List<WireRecord>, deleted: List<String>, aggs: List<DayAggregate>): Int {
         val chunks = Batcher.chunk(recs, deleted, aggs, zone)
+        var persisted = 0
         chunks.forEachIndexed { i, ch ->
             if (chunks.size > 1) progress("Sending ${ch.days.firstOrNull() ?: "changes"} (${i + 1} of ${chunks.size})")
             val p = Payload(kind, ch.days, ch.records, ch.deleted, ch.aggregates, zone.id, BuildConfig.VERSION_NAME, deviceLabel(), UUID.randomUUID().toString())
-            api.ingest(token, p.gzip())
+            val resp = api.ingest(token, p.gzip())
+            persisted += resp.optInt("accepted", 0) + resp.optInt("duplicates", 0)
             sent += ch.records.size + ch.deleted.size
             state.totalSent = state.totalSent + ch.records.size + ch.deleted.size
         }
+        return persisted
     }
 
     private fun fmtDay(i: Instant) = i.atZone(zone).toLocalDate().let { "${it.dayOfMonth} ${it.month.name.take(3).lowercase().replaceFirstChar { c -> c.uppercase() }}" }
