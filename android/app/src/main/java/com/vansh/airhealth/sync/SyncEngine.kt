@@ -133,8 +133,11 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
             progress("No sleep records in Health Connect for the last $days day(s)")
             return false
         }
-        val persisted = send(api, token, "sleep-recover", recs, emptyList(), emptyList())
-        val hasSleep = recs.any { it.type == "SleepSession" } && persisted > 0
+        val sleepOnly = recs.filter { it.type == "SleepSession" }
+        val companions = recs.filter { it.type != "SleepSession" }
+        val sleepPersisted = if (sleepOnly.isNotEmpty()) send(api, token, "sleep-recover", sleepOnly, emptyList(), emptyList()) else 0
+        if (companions.isNotEmpty()) send(api, token, "sleep-recover", companions, emptyList(), emptyList())
+        val hasSleep = sleepPersisted > 0
         if (!hasSleep) progress("No SleepSession accepted yet; will retry next sync")
         return hasSleep
     }
