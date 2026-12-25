@@ -54,10 +54,10 @@ class Api(private val server: String) {
      * [ackResync]: sync engine takes a "resend everything" request.
      * [ackSleepResync]: sync engine takes a sleep-only recent-window re-read (no full history).
      */
-    fun status(token: String, ackResync: Boolean = false, ackSleepResync: Boolean = false): JSONObject {
+    fun status(token: String, ackResync: Boolean = false, ackSleepResync: Boolean = false, sleepResyncAt: Long? = null): JSONObject {
         val ack = when {
             ackResync -> "?ack=resync"
-            ackSleepResync -> "?ack=sleepResync"
+            ackSleepResync -> if (sleepResyncAt != null && sleepResyncAt > 0L) "?ack=sleepResync&at=$sleepResyncAt" else "?ack=sleepResync"
             else -> ""
         }
         val c = open("/api/hc/status$ack", "GET")

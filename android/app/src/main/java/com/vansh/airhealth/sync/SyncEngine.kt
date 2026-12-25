@@ -92,12 +92,13 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
         val st = api.status(token, ackResync = true)
         if (st.optBoolean("resync", false)) state.resetSync()
         // Sleep-only recovery: re-read recent SleepSession (+ overnight companions) without wiping the changes token / full history.
-        // Acknowledge only after sleepRecover completes durably so a failed upload stays armed for the next sync.
+        // Acknowledge only after sleepRecover actually uploads records, matched to this request's timestamp.
         val sleepObj = st.optJSONObject("sleepResync")
         val sleepDays = sleepObj?.optInt("days", 0) ?: 0
+        val sleepAt = sleepObj?.optLong("at", 0L)?.takeIf { it > 0L }
         if (sleepDays > 0) {
-            sleepRecover(client, api, token, types, sleepDays.coerceIn(1, 14))
-            api.status(token, ackSleepResync = true)
+            val uploaded = sleepRecover(client, api, token, types, sleepDays.coerceIn(1, 14))
+            if (uploaded) api.status(token, ackSleepResync = true, sleepResyncAt = sleepAt)
         }
         val keySet = types.joinToString(",") { it.key }
         val history = HcTypes.HISTORY in granted && featureOn(client, HealthConnectFeatures.FEATURE_READ_HEALTH_DATA_HISTORY)
@@ -107,13 +108,13 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
         return SyncResult(true, sent, null)
     }
 
-    /** Recent nights only: SleepSession + overnight vitals. Does not reset the incremental changes token. */
-    private suspend fun sleepRecover(client: HealthConnectClient, api: Api, token: String, types: List<HcType>, days: Int) {
+    /** Recent nights only: SleepSession + overnight vitals. Returns true only when records were uploaded durably. */
+    private suspend fun sleepRecover(client: HealthConnectClient, api: Api, token: String, types: List<HcType>, days: Int): Boolean {
         val want = setOf("SleepSession", "HeartRateVariabilityRmssd", "RespiratoryRate", "OxygenSaturation", "SkinTemperature", "RestingHeartRate")
         val sleepTypes = types.filter { it.key in want }
         if (sleepTypes.none { it.key == "SleepSession" }) {
             progress("Sleep recovery skipped (no SleepSession permission)")
-            return
+            return false
         }
         val now = Instant.now()
         val from = now.minus(Duration.ofDays(days.toLong()))
@@ -121,9 +122,12 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
         val recs = readTypesParallel(client, sleepTypes, from, now)
         if (recs.isEmpty()) {
             progress("No sleep records in Health Connect for the last $days day(s)")
-            return
+            return false
         }
         send(api, token, "sleep-recover", recs, emptyList(), emptyList())
+        val hasSleep = recs.any { it.type == "SleepSession" }
+        if (!hasSleep) progress("No SleepSession in Health Connect yet; will retry next sync")
+        return hasSleep
     }
 
     private fun featureOn(client: HealthConnectClient, f: Int) =

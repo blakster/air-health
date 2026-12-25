@@ -6,7 +6,39 @@ let charts = [];
 let range = +(localStorage.getItem('range') || 30);
 let firstPaint = true;   // the one orchestrated entrance happens only on first load
 let animMode = 'page';   // 'page' | 'range' — how long chart draw-in runs
-const chat = JSON.parse(sessionStorage.getItem('chat') || '[]');
+let chat = [];
+let chatStorageKey = null;
+function currentChatKey() {
+  const mode = D && D.isSample ? 'sample' : 'real';
+  const acct = D && D.status && D.status.accountKey ? D.status.accountKey : 'local';
+  const gen = D && D.status && Number.isFinite(D.status.clearGen) ? D.status.clearGen : 0;
+  return `air_chat:${mode}:${mode === 'real' ? `${acct}:${gen}` : 'sample'}`;
+}
+function syncChatStore() {
+  const nextKey = currentChatKey();
+  if (nextKey === chatStorageKey) return;
+  chatStorageKey = nextKey;
+  try {
+    const raw = sessionStorage.getItem(nextKey);
+    const parsed = raw ? JSON.parse(raw) : [];
+    chat = Array.isArray(parsed) ? parsed : [];
+  } catch { chat = []; }
+}
+function saveChatStore() {
+  if (!chatStorageKey) return;
+  try { sessionStorage.setItem(chatStorageKey, JSON.stringify(chat.filter((m) => m.role !== 'sys'))); } catch {}
+}
+function clearAllChats() {
+  chat = [];
+  chatStorageKey = null;
+  try {
+    sessionStorage.removeItem('chat');
+    for (let i = sessionStorage.length - 1; i >= 0; i--) {
+      const k = sessionStorage.key(i);
+      if (k && k.startsWith('air_chat:')) sessionStorage.removeItem(k);
+    }
+  } catch {}
+}
 const reduceMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
@@ -573,6 +605,7 @@ async function api(path, opts = {}) {
 }
 async function load() {
   D = await (await api('/api/dashboard')).json();
+  syncChatStore();
   // A source switch or reimport may change readings for the same date.
   IH.dates = null;
   IH.cache.clear();
@@ -1432,8 +1465,9 @@ function pageToday() {
     panel.hidden = !open;
     hmBtn.setAttribute('aria-expanded', String(open));
   };
+  const expectedDataset = D.isSample ? 'sample' : 'real';
+  const expectedClearGen = D.status && Number.isFinite(D.status.clearGen) ? D.status.clearGen : 0;
   let tagTimer = null;
-  let tagSaveSeq = 0;
   let tagInFlight = false;
   let tagDirty = false;
   const syncCheckinMeta = () => {
@@ -1446,37 +1480,56 @@ function pageToday() {
   };
   const flushTag = async () => {
     if (tagInFlight) { tagDirty = true; return; }
+    if (!tagDirty) return;
+    if (D && ((D.isSample ? 'sample' : 'real') !== expectedDataset || (D.status && Number.isFinite(D.status.clearGen) ? D.status.clearGen : 0) !== expectedClearGen)) {
+      tagDirty = false;
+      return;
+    }
     tagInFlight = true;
-    tagDirty = false;
-    const seq = ++tagSaveSeq;
-    const statusEl = $('#tagStatus');
-    if (statusEl) { statusEl.className = 'tag-status'; statusEl.textContent = 'Saving…'; }
-    const snapshot = { date, sick: localTag.sick, habits: { ...localTag.habits } };
     try {
-      const r = await api('/api/day-tag', { method: 'POST', body: JSON.stringify(snapshot) });
-      if (!r.ok) {
-        const j = await r.json().catch(() => ({}));
-        throw new Error(j.error || `HTTP ${r.status}`);
-      }
-      if (tagDirty) {
-        tagInFlight = false;
-        return flushTag();
-      }
-      await load();
-      if (seq !== tagSaveSeq || tagDirty || !view.querySelector('#habitTags')) {
-        tagInFlight = false;
-        if (tagDirty) flushTag();
-        return;
-      }
-      // Refresh dashboard silently when sick baseline flag changed; otherwise confirm inline so rapid clicks stay uninterrupted.
-      if (snapshot.sick !== !!dayTag.sick) {
-        _skipNextDitherAnim = true;
-        render({ keepScroll: true });
-      } else {
-        const st = $('#tagStatus');
-        if (st) { st.className = 'tag-status ok'; st.textContent = 'Saved'; }
+      while (tagDirty) {
+        let lastSickChanged = false;
+        while (tagDirty) {
+          tagDirty = false;
+          const snapshot = {
+            date,
+            expectedDataset,
+            clearGen: expectedClearGen,
+            sick: localTag.sick,
+            habits: { ...localTag.habits },
+          };
+          const statusEl = $('#tagStatus');
+          if (statusEl) { statusEl.className = 'tag-status'; statusEl.textContent = 'Saving…'; }
+          const r = await api('/api/day-tag', { method: 'POST', body: JSON.stringify(snapshot) });
+          if (r.status === 409) {
+            const j = await r.json().catch(() => ({}));
+            const st = $('#tagStatus');
+            if (st) { st.className = 'tag-status err'; st.textContent = j.error || 'Dataset changed — reloading…'; }
+            await load();
+            if (view.querySelector('#habitTags')) { _skipNextDitherAnim = true; render({ keepScroll: true }); }
+            return;
+          }
+          if (!r.ok) {
+            const j = await r.json().catch(() => ({}));
+            throw new Error(j.error || `HTTP ${r.status}`);
+          }
+          lastSickChanged = snapshot.sick !== !!dayTag.sick;
+        }
+        await load();
+        if (!view.querySelector('#habitTags')) return;
+        if (!tagDirty) {
+          if (lastSickChanged) {
+            _skipNextDitherAnim = true;
+            render({ keepScroll: true });
+          } else {
+            const st = $('#tagStatus');
+            if (st) { st.className = 'tag-status ok'; st.textContent = 'Saved'; }
+          }
+        }
       }
     } catch (err) {
+      // Preserve queued edits so the next interaction retries the full state.
+      tagDirty = true;
       const st = $('#tagStatus');
       if (st) { st.className = 'tag-status err'; st.textContent = `Save failed (${err.message || 'network'})`; }
     } finally {
@@ -1484,6 +1537,7 @@ function pageToday() {
     }
   };
   const scheduleTagSave = () => {
+    tagDirty = true;
     syncCheckinMeta();
     const st = $('#tagStatus');
     if (st) { st.className = 'tag-status'; st.textContent = 'Saving…'; }
@@ -1997,7 +2051,7 @@ function pageCoach() {
       if (m.role === 'assistant') return `<div class="msg assistant md">${mdHtml(m.content)}</div>`;
       return `<div class="msg ${m.role}">${esc(m.content)}</div>`;
     }).join('');
-    sessionStorage.setItem('chat', JSON.stringify(chat.filter((m) => m.role !== 'sys'))); requestAnimationFrame(() => { const c = document.getElementById('composer'); if (c) c.scrollIntoView({ block: 'end' }); else window.scrollTo(0, document.documentElement.scrollHeight); });
+    saveChatStore(); requestAnimationFrame(() => { const c = document.getElementById('composer'); if (c) c.scrollIntoView({ block: 'end' }); else window.scrollTo(0, document.documentElement.scrollHeight); });
   };
 
   function stopPoll() { if (pollTimer) clearInterval(pollTimer); pollTimer = null; if (leftTimer) clearInterval(leftTimer); leftTimer = null; }
@@ -2181,13 +2235,19 @@ function pageCoach() {
     q.addEventListener('input', grow);
     const send = async (text) => {
       if (!text.trim() || !cs.configured) return;
+      syncChatStore();
+      const sendKey = chatStorageKey;
       chat.push({ role: 'user', content: text.trim() }); paintChat(); q.value = ''; grow();
       const thinking = document.createElement('div'); thinking.className = 'msg assistant thinking'; thinking.setAttribute('aria-label', 'Thinking'); thinking.innerHTML = 'Thinking<span>.</span><span>.</span><span>.</span>'; box.appendChild(thinking); requestAnimationFrame(() => { const c = document.getElementById('composer'); if (c) c.scrollIntoView({ block: 'end' }); else window.scrollTo(0, document.documentElement.scrollHeight); });
       try {
         const r = await api('/api/coach', { method: 'POST', body: JSON.stringify({ messages: chat.filter((m) => m.role !== 'sys') }) });
         const j = await r.json();
+        if (chatStorageKey !== sendKey) return;
         chat.push(r.ok ? { role: 'assistant', content: j.answer || '(empty reply)' } : { role: 'sys', content: j.error || 'The coach returned an error. Try again.' });
-      } catch (e) { chat.push({ role: 'sys', content: 'Unable to reach the server. Check your connection and try again.' }); }
+      } catch (e) {
+        if (chatStorageKey !== sendKey) return;
+        chat.push({ role: 'sys', content: 'Unable to reach the server. Check your connection and try again.' });
+      }
       paintChat();
     };
     const composer = $('#composer'); if (composer) composer.onsubmit = (e) => { e.preventDefault(); send(q.value); };
@@ -2244,8 +2304,21 @@ function pageData() {
   $('#fileIn').onchange = (e) => uploadFiles([...e.target.files].map((f) => ({ file: f, path: f.name })));
   $('#dirIn').onchange = (e) => uploadFiles([...e.target.files].map((f) => ({ file: f, path: f.webkitRelativePath || f.name })));
   const t = $('#toggleSrc'); if (t) t.onclick = async () => { await api('/api/source', { method: 'POST', body: JSON.stringify({ active: D.isSample ? 'real' : 'sample' }) }); await load(); render(); };
-  const cr = $('#clearReal'); if (cr) cr.onclick = async () => { if (!confirm('Delete all uploaded data from this app? Your Google data is not affected.')) return; await api('/api/clear-real', { method: 'POST' }); await load(); render(); };
-  $('#setForm').onsubmit = async (e) => {
+  const cr = $('#clearReal'); if (cr) cr.onclick = async () => { if (!confirm('Delete all uploaded data from this app? Your Google data is not affected.')) return; await api('/api/clear-real', { method: 'POST' }); clearAllChats(); await load(); render(); };
+  const setForm = $('#setForm');
+  setForm.addEventListener('input', () => { setForm.dataset.dirty = '1'; });
+  if (D.isSample) {
+    api('/api/status').then((r) => (r.ok ? r.json() : null)).then((j) => {
+      if (!j || !j.settings || !setForm.isConnected || setForm.dataset.dirty) return;
+      const s = j.settings;
+      if (setForm.elements.displayName) setForm.elements.displayName.value = s.displayName && s.displayName !== 'there' ? s.displayName : '';
+      if (setForm.elements.stepGoal && Number.isFinite(s.stepGoal)) setForm.elements.stepGoal.value = s.stepGoal;
+      if (setForm.elements.sleepH && Number.isFinite(s.sleepGoalMinutes)) setForm.elements.sleepH.value = s.sleepGoalMinutes / 60;
+      if (setForm.elements.age) setForm.elements.age.value = s.age || '';
+      if (setForm.elements.sex) setForm.elements.sex.value = s.sex || '';
+    }).catch(() => {});
+  }
+  setForm.onsubmit = async (e) => {
     e.preventDefault();
     const form = e.currentTarget;
     const f = new FormData(form);
@@ -2532,5 +2605,5 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
   chartDefaultsSet = false;
   if (D) render({ keepScroll: true });
 });
-$('#logout').onclick = async (e) => { e.preventDefault(); await api('/api/logout', { method: 'POST' }); location.href = '/login'; };
+$('#logout').onclick = async (e) => { e.preventDefault(); clearAllChats(); await api('/api/logout', { method: 'POST' }); location.href = '/login'; };
 load().then(() => render()).catch((e) => { if (e.message !== 'auth') view.innerHTML = `<div class="card empty">Unable to load the dashboard: ${esc(e.message)}. Reload to try again.</div>`; });
