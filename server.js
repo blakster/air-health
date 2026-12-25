@@ -105,16 +105,33 @@ app.get('/api/dashboard', (req, res) => {
 });
 app.get('/api/status', (req, res) => res.json({ status: store.status(), coach: coach.status(), sources: sources.list(), settings: store.settings() }));
 app.post('/api/settings', (req, res) => res.json(store.updateSettings(req.body || {})));
+function assertDatasetGuard(body) {
+  const { expectedDataset, clearGen, accountKey } = body || {};
+  const st = store.status();
+  const curDs = st.active;
+  const curGen = st.clearGen;
+  const curAcct = st.accountKey;
+  if (expectedDataset !== 'sample' && expectedDataset !== 'real') {
+    return 'Missing dataset context. Reload before retrying.';
+  }
+  if (!Number.isInteger(Number(clearGen)) || Number(clearGen) !== curGen) {
+    return 'Data was cleared or reset. Reload before retrying.';
+  }
+  if (expectedDataset !== curDs) {
+    return 'Active dataset changed. Reload before retrying.';
+  }
+  if (curDs === 'real' && String(accountKey || '') !== curAcct) {
+    return 'Active account changed. Reload before retrying.';
+  }
+  return null;
+}
+
 app.post('/api/day-tag', (req, res) => {
   try {
-    const { date, sick, habits, expectedDataset, clearGen } = req.body || {};
+    const conflict = assertDatasetGuard(req.body);
+    if (conflict) return res.status(409).json({ error: conflict, code: 'DATASET_CONFLICT' });
+    const { date, sick, habits } = req.body || {};
     const curDs = store.active().isSample ? 'sample' : 'real';
-    if (expectedDataset && expectedDataset !== curDs) {
-      return res.status(409).json({ error: 'Active dataset changed. Reload before saving check-in.', code: 'DATASET_CONFLICT' });
-    }
-    if (clearGen != null && Number(clearGen) !== store.getClearGeneration()) {
-      return res.status(409).json({ error: 'Data was cleared or reset. Reload before saving check-in.', code: 'DATASET_CONFLICT' });
-    }
     const tag = store.setDayTag(date, { sick, habits }, { isSample: curDs === 'sample' });
     res.json({ ok: true, date, tag, dataset: curDs, clearGen: store.getClearGeneration() });
   } catch (e) {
@@ -295,6 +312,8 @@ app.post('/api/coach/secrets/clear', (req, res) => {
 });
 
 app.post('/api/coach', async (req, res) => {
+  const conflict = assertDatasetGuard(req.body);
+  if (conflict) return res.status(409).json({ error: conflict, code: 'DATASET_CONFLICT' });
   const ds = store.active();
   const a = analytics.build(ds, effectiveSettings(ds));
   try { res.json(await coach.ask(a, req.body?.messages || [])); }
