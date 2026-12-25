@@ -45,8 +45,9 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
     companion object {
         const val BACKFILL_DAYS = 30L
         const val BACKFILL_DAYS_WITH_HISTORY = 365L
-        /** One local day per window: earlier first paint + "day N of M" progress. */
-        const val WINDOW_DAYS = 1L
+        /** Newest day first for instant Today visibility, then 7-day windows (3-7x faster backfill, chunked by Batcher). */
+        const val FIRST_WINDOW_DAYS = 1L
+        const val WINDOW_DAYS = 7L
         const val CHANGES_FLUSH = 8000
         /** Cap concurrent HC reads so we don't overwhelm the binder. */
         const val READ_PARALLELISM = 4
@@ -100,6 +101,14 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
             val uploaded = sleepRecover(client, api, token, types, sleepDays.coerceIn(1, 14))
             if (uploaded) api.status(token, ackSleepResync = true, sleepResyncAt = sleepAt)
         }
+        // Targeted HeartRate-only recovery: re-read HeartRate records for recent days without wiping changesToken.
+        val hrObj = st.optJSONObject("hrResync")
+        val hrDays = hrObj?.optInt("days", 0) ?: 0
+        val hrAt = hrObj?.optLong("at", 0L)?.takeIf { it > 0L }
+        if (hrDays > 0) {
+            val uploaded = hrRecover(client, api, token, types, hrDays.coerceIn(1, 30))
+            if (uploaded) api.status(token, ackHrResync = true, hrResyncAt = hrAt)
+        }
         val keySet = types.joinToString(",") { it.key }
         val history = HcTypes.HISTORY in granted && featureOn(client, HealthConnectFeatures.FEATURE_READ_HEALTH_DATA_HISTORY)
 
@@ -130,6 +139,31 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
         return hasSleep
     }
 
+    /** Targeted HR recovery: re-reads HeartRate in newest-first 7-day chunks. Returns true only when HR records uploaded. */
+    private suspend fun hrRecover(client: HealthConnectClient, api: Api, token: String, types: List<HcType>, days: Int): Boolean {
+        val hrTypes = types.filter { it.key == "HeartRate" }
+        if (hrTypes.isEmpty()) {
+            progress("HR recovery skipped (no HeartRate permission)")
+            return false
+        }
+        val now = Instant.now()
+        val from = now.minus(Duration.ofDays(days.toLong()))
+        var cursor = now
+        var uploadedAny = false
+        while (cursor.isAfter(from)) {
+            val winStart = maxOf(from, cursor.minus(Duration.ofDays(WINDOW_DAYS)))
+            progress("Recovering heart rate · ${fmtDay(winStart)}–${fmtDay(cursor)}")
+            val recs = readTypesParallel(client, hrTypes, winStart, cursor)
+            if (recs.any { it.type == "HeartRate" }) {
+                send(api, token, "hr-recover", recs, emptyList(), emptyList())
+                uploadedAny = true
+            }
+            cursor = winStart
+        }
+        if (!uploadedAny) progress("No HeartRate records in Health Connect for the last $days day(s)")
+        return uploadedAny
+    }
+
     private fun featureOn(client: HealthConnectClient, f: Int) =
         try { client.features.getFeatureStatus(f) == HealthConnectFeatures.FEATURE_STATUS_AVAILABLE } catch (e: Throwable) { false }
 
@@ -149,8 +183,11 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
         // Resume point: the cursor only moves down after a window was fully sent. Data written after the backfill
         // started is covered by the changes token taken above.
         var cursor = Instant.ofEpochMilli(state.backfillCursor)
+        var firstWindow = (state.backfillCursor >= endMs)
         while (cursor.isAfter(from)) {
-            val winStart = maxOf(from, cursor.minus(Duration.ofDays(WINDOW_DAYS)))
+            val stepDays = if (firstWindow) FIRST_WINDOW_DAYS else WINDOW_DAYS
+            firstWindow = false
+            val winStart = maxOf(from, cursor.minus(Duration.ofDays(stepDays)))
             val remaining = (((cursor.toEpochMilli() - state.backfillFrom) / 86_400_000L).toInt()).coerceAtLeast(0)
             val dayNum = (totalDays - remaining + 1).coerceIn(1, totalDays)
             progress("Backfill day $dayNum of $totalDays · ${fmtDay(winStart)}")
