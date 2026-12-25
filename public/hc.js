@@ -6,7 +6,7 @@
   .hc .pairbox{display:flex;gap:18px;align-items:center;flex-wrap:wrap;padding:14px;border-radius:var(--r-ctl);background:var(--sheet-2);box-shadow:inset 0 0 0 1px var(--rule);margin:12px 0}
   .hc .qr{width:148px;height:148px;background:#fff;border-radius:8px;padding:6px;flex:none}.hc .qr svg{width:100%;height:100%;display:block}
   .hc dl{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;margin:0 0 4px;font-size:.875rem}.hc dt{color:var(--text-3)}.hc dd{margin:0;font-variant-numeric:tabular-nums}
-  .hc .types{color:var(--text-3);font-size:.8125rem}.hc a.btn{text-decoration:none}`;
+  .hc .types{color:var(--text-3);font-size:.8125rem}`;
   document.head.appendChild(style);
 
   const e = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -24,9 +24,9 @@
       <p style="margin:0 0 4px">Sync your Fitbit Air about every 15 minutes through Health Connect on your Android phone, instead of exporting.</p>
       <ol class="steps"><li>On the phone, open this dashboard (over Tailscale) and download the app. Allow your browser to install unknown apps when Android asks.</li>
       <li>In the Google Health app, tap <b>Connections › Partner apps › Sync your favorite health apps › Set up</b> and allow all, so the Air's data is shared to Health Connect.</li><li>Open <b>Air Health Sync</b>, then select <b>Pair phone</b> below and enter the code, or scan the QR code with the phone camera.</li></ol>
-      <div class="row">${apk}<button type="button" class="btn" id="hcPair">Pair phone</button></div><div id="hcCode"></div>`;
+      <div class="row">${apk}<button type="button" class="btn${s.apk ? '' : ' ghost'}" id="hcPair">Pair phone</button></div><div id="hcCode"></div>`;
     const list = Array.isArray(s.origins) ? s.origins.filter((o) => o && typeof o === 'object') : [];
-    const origins = list.length ? `<h4>Where the data comes from</h4><div class="sources">${list.map((o) => `<div class="s"><span><b>${e(o.label || o.pkg || 'Source')}</b><small>${e(o.pkg || '')}${Array.isArray(o.devices) && o.devices.length ? ` · ${e(o.devices.join(', '))}` : ''}</small><small class="types">${Object.entries(o.types || {}).filter(([, n]) => n).map(([t, n]) => `${e(TYPE[t] || t)} ${Number(n).toLocaleString('en-IN')}`).join(' · ') || 'no new records'}</small></span>${o.preferred ? '<span class="pill real"><i></i>Preferred</span>' : '<span class="pill">Fallback</span>'}</div>`).join('')}</div>` : '';
+    const origins = list.length ? `<h3>Where the data comes from</h3><div class="sources">${list.map((o) => `<div class="s"><span><b>${e(o.label || o.pkg || 'Source')}</b><small>${e(o.pkg || '')}${Array.isArray(o.devices) && o.devices.length ? ` · ${e(o.devices.join(', '))}` : ''}</small><small class="types">${Object.entries(o.types || {}).filter(([, n]) => n).map(([t, n]) => `${e(TYPE[t] || t)} ${Number(n).toLocaleString('en-IN')}`).join(' · ') || 'no new records'}</small></span>${o.preferred ? '<span class="pill real"><i></i>Preferred</span>' : '<span class="pill">Fallback</span>'}</div>`).join('')}</div>` : '';
     const dev = s.device && typeof s.device === 'object' ? s.device : {};
     const rng = Array.isArray(s.range) && s.range.length === 2 ? ` (${day(s.range[0])} – ${day(s.range[1])})` : '';
     return `
@@ -55,7 +55,7 @@
   let card = null;
   function render(s) {
     if (!card || !card.isConnected) return;
-    card.innerHTML = `<h3>Phone sync (Health Connect) ${s.paired ? '<span class="pill real"><i></i>Paired</span>' : '<span class="pill">Not paired</span>'}</h3>${body(s)}`;
+    card.innerHTML = `<h2>Phone sync (Health Connect) ${s.paired ? '<span class="pill real"><i></i>Paired</span>' : '<span class="pill">Not paired</span>'}</h2>${body(s)}`;
     const p = card.querySelector('#hcPair'); if (p) p.onclick = async () => { if (s.paired && !confirm('Pair a different phone? The current phone will stop syncing.')) return; p.disabled = true; try { showCode(await post('/api/hc/pair')); } finally { p.disabled = false; } };
     const sl = card.querySelector('#hcSleepResync'); if (sl) sl.onclick = async () => { sl.disabled = true; try { render(await post('/api/hc/resync', { sleep: true, days: 3 })); } finally { sl.disabled = false; } };
     const hr = card.querySelector('#hcHrResync'); if (hr) hr.onclick = async () => { hr.disabled = true; try { render(await post('/api/hc/resync', { hr: true, days: 14 })); } finally { hr.disabled = false; } };
@@ -65,9 +65,12 @@
 
   window.hcCard = async function (grid) {
     if (!grid) return;
-    card = document.createElement('div'); card.className = 'card hc'; card.innerHTML = '<h3>Phone sync (Health Connect)</h3><p class="calm">Loading…</p>';
-    const first = grid.firstElementChild; grid.insertBefore(card, first ? first.nextSibling : null);
+    card = document.createElement('div'); card.className = 'card hc'; card.innerHTML = '<h2>Phone sync (Health Connect)</h2><p class="calm">Loading…</p>';
+    const gh = grid.querySelector('#ghCard');
+    const first = grid.firstElementChild;
+    const anchor = gh || first;
+    grid.insertBefore(card, anchor ? anchor.nextSibling : null);
     try { const r = await fetch('/api/hc/info'); if (r.status === 401) return (location.href = '/login'); render(await r.json()); }
-    catch (err) { card.innerHTML = `<h3>Phone sync (Health Connect)</h3><p class="calm">Couldn't load phone sync status (${e(err.message)}).</p>`; }
+    catch (err) { card.innerHTML = `<h2>Phone sync (Health Connect)</h2><p class="calm">Couldn't load phone sync status (${e(err.message)}).</p>`; }
   };
 })();

@@ -178,12 +178,35 @@ async function test() {
           assert.equal(maxConcurrentTags, 1, `expected serialized /api/day-tag requests across navigation, got ${maxConcurrentTags} concurrent`);
           assert.equal(tagPostCount, 2, 'queued second edit must flush sequentially after first completes');
         }
-        if (section === 'sleep') await page.click('[data-v="14"]');
+        if (section === 'sleep') {
+          await page.click('[data-v="14"]');
+          if (width === 1600) {
+            const beforeBed = await page.innerText('#plannerBeds .bed-tier.is-peak strong');
+            await page.fill('#plannerWake', '05:30');
+            await page.dispatchEvent('#plannerWake', 'input');
+            const afterBed = await page.innerText('#plannerBeds .bed-tier.is-peak strong');
+            assert.notEqual(afterBed, beforeBed, 'Sleep planner wake-time edit must recompute bedtime');
+            await page.click('#plannerReset');
+            assert.equal(await page.innerText('#plannerBeds .bed-tier.is-peak strong'), beforeBed, 'Sleep planner reset must restore expected bedtime');
+          }
+        }
+        if (section === 'overview' && width === 1600) {
+          // Verify theme radiogroup roving tabindex + keyboard arrow support
+          const checkedTab = await page.evaluate(() => [...document.querySelectorAll('#themeCtl [role="radio"]')].map((b) => [b.getAttribute('aria-checked'), b.tabIndex]));
+          assert.equal(checkedTab.filter(([c, t]) => c === 'true' && t === 0).length, 1, 'Theme radiogroup must have exactly one checked radio with tabindex=0');
+          assert.equal(checkedTab.filter(([c, t]) => c === 'false' && t === -1).length, 2, 'Unchecked theme radios must have tabindex=-1');
+        }
         if (section === 'heart') {
           await page.click('#ihPrev');
           await page.waitForSelector('#ihDate:has-text("13 June")');
         }
         if (section === 'coach') {
+          if (width === 1600) {
+            await page.goto('http://dashboard.test/#/coach?q=Why%20did%20my%20HRV%20drop%3F');
+            await page.waitForSelector('#q');
+            assert.equal(await page.inputValue('#q'), 'Why did my HRV drop?', 'Coach deep link must pre-fill composer');
+            await page.fill('#q', '');
+          }
           await page.fill('#q', 'Sample secret question');
           await page.press('#q', 'Enter');
           await page.waitForSelector('#msgs strong:has-text("Test response")');
@@ -248,6 +271,17 @@ async function test() {
           assert.deepEqual(recoveryRequest, { sleep: true, days: 3 });
         }
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), section + ' overflow at ' + width);
+        const a11yOk = await page.evaluate(() => {
+          const hs = [...document.querySelectorAll('main h1, main h2, main h3, main h4')].filter((el) => el.offsetParent !== null).map((el) => +el.tagName[1]);
+          let skip = false;
+          for (let i = 1; i < hs.length; i++) if (hs[i] > hs[i - 1] + 1) skip = true;
+          const namelessBtn = [...document.querySelectorAll('main .dp-btn')].some((b) => !b.getAttribute('aria-label'));
+          const crushedPill = [...document.querySelectorAll('.sources .pill')].some((p) => p.getBoundingClientRect().height > 34);
+          return { skip, namelessBtn, crushedPill, hs };
+        });
+        assert.equal(a11yOk.skip, false, section + ' skipped heading level at ' + width + ': ' + JSON.stringify(a11yOk.hs));
+        assert.equal(a11yOk.namelessBtn, false, section + ' has nameless .dp-btn at ' + width);
+        assert.equal(a11yOk.crushedPill, false, section + ' has crushed source pill at ' + width);
       }
     }
     assert.deepEqual(errors, []);
