@@ -67,7 +67,6 @@ input,textarea{caret-color:var(--heart)}
 button,a,summary,[role="button"],.chip,.tab{touch-action:manipulation;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 a{color:inherit;text-decoration-line:underline;text-decoration-thickness:from-font;text-underline-offset:.18em;text-decoration-color:color-mix(in oklab,currentColor 40%,transparent)}
 button,input,select,textarea{font:inherit;color:inherit}
-@media (pointer:coarse){input,textarea,select{font-size:16px}}
 :focus-visible{outline:2px solid var(--chartreuse);outline-offset:3px;border-radius:6px}
 ::selection{background:var(--persimmon);color:var(--ink)}
 b,strong{font-weight:560}
@@ -969,4 +968,7 @@ input:focus-visible,.composer:focus-within{outline:2px solid var(--steps);outlin
 @media(max-width:375px){
  .mark{font-size:0;gap:0}
  .navfoot{display:contents}
+}
+@media (pointer:coarse){
+ input,input[type],textarea,select,.key-form input,.key-form select,.planner-ctl input[type="time"],.settings input,.settings select,.settings select.set-sel,.set-fields input,.set-fields select,.box input,.composer textarea{font-size:16px}
 }

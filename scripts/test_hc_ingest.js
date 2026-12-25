@@ -258,13 +258,26 @@ const rec = (t, id, s, e, v, o = FB, lm = 1000, extra = {}) => ({ t, id, lm, o, 
   assert.strictEqual(replayCrash._changed, true, 'duplicate replay on stranded raw day must self-heal');
   await hc.flushPendingApply();
   assert.ok(intraday.get(DATA, crashDay) && intraday.get(DATA, crashDay).samples === 1, 'self-healed stranded HR day');
-  // Fallback HC-wins protection when derived.json is missing (e.g. cold rebuild): persisted real.hcFields & hc: sleep must survive mergeReal
+  // Fallback HC-wins protection when derived.json is missing or partially rebuilt:
+  // persisted real.hcFields, hc: sleep overlap dedup, and raw HC intraday HR must ALL survive mergeReal!
   const derivedFile = path.join(DATA, 'hc', 'derived.json');
-  if (fs.existsSync(derivedFile)) fs.unlinkSync(derivedFile);
+  const fullDerived = JSON.parse(fs.readFileSync(derivedFile, 'utf8'));
+  // Keep only an unrelated day in derived.json (partially rebuilt cache, omitting 2026-10-06 and 2026-10-03!)
+  fs.writeFileSync(derivedFile, JSON.stringify({ '2026-10-09': fullDerived['2026-10-09'] || { fields: [], sessions: [], hr: false } }), { mode: 0o600 });
   const beforeSteps = store.active().days['2026-10-06'].steps;
-  store.mergeReal({ days: { '2026-10-06': { date: '2026-10-06', steps: 111, sleep_score: 88 } }, sleep: [] }, { source: 'google-health-api' });
-  assert.strictEqual(store.active().days['2026-10-06'].steps, beforeSteps, 'HC-owned steps must survive mergeReal even when derived.json is absent');
-  assert.strictEqual(store.active().days['2026-10-06'].sleep_score, 88, 'non-HC fields must still merge when derived.json is absent');
+  const hcSleepBefore = store.active().sleep.filter((x) => String(x.logId || '').startsWith('hc:'));
+  assert.ok(hcSleepBefore.length >= 1, 'expected persisted hc: sleep session');
+  // Wipe intraday file for 2026-10-03 so we verify wrappedMerge restores it from raw HC day even with partial derived.json!
+  const hrFile03 = path.join(DATA, 'intraday', '2026-10-03.json');
+  if (fs.existsSync(hrFile03)) fs.unlinkSync(hrFile03);
+  store.mergeReal({
+    days: { '2026-10-06': { date: '2026-10-06', steps: 111, sleep_score: 88 } },
+    sleep: [{ logId: 'takeout-dup-1', date: hcSleepBefore[0].date, start: hcSleepBefore[0].start, end: hcSleepBefore[0].end, minutesAsleep: 400 }],
+  }, { source: 'google-health-api' });
+  assert.strictEqual(store.active().days['2026-10-06'].steps, beforeSteps, 'HC-owned steps must survive mergeReal with partial derived.json');
+  assert.strictEqual(store.active().days['2026-10-06'].sleep_score, 88, 'non-HC fields must still merge with partial derived.json');
+  assert.strictEqual(store.active().sleep.some((x) => x.logId === 'takeout-dup-1'), false, 'overlapping non-HC sleep must still be filtered when derived.json is partially rebuilt');
+  assert.ok(intraday.get(DATA, '2026-10-03') && intraday.get(DATA, '2026-10-03').samples > 10000, 'HC intraday HR must still be restored from raw days when derived.json is partial');
 
   assert.strictEqual((await fetch(base + '/download/AirHealthSync.apk')).status, fs.existsSync(path.join(__dirname, '..', 'dist', 'AirHealthSync.apk')) ? 200 : 404);
   await j('/api/hc/unpair', { method: 'POST' }); assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token2}` } })).status, 401, 'unpair revokes the active paired token2');

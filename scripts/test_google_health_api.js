@@ -1126,6 +1126,104 @@ async function run() {
       } finally { fs.rmSync(tmpDisc2, { recursive: true, force: true }); }
     }
 
+    // Regression: legacy migration assigning grantId during disconnect (with or without connectedAt) still clears credentials
+    for (const withConnectedAt of [false, true]) {
+      const tmpMig = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-disc-mig-'));
+      try {
+        const authPath = path.join(tmpMig, 'google-health-auth.json');
+        const initial = {
+          clientId: 'cid', clientSecret: 'csec', email: 'leg@example.com',
+          accessToken: 'at-leg', refreshToken: 'rt-leg', expiresAt: Math.floor(nowMs / 1000) + 3600,
+          ...(withConnectedAt ? { connectedAt: '2026-09-01T00:00:00.000Z' } : {}),
+        };
+        fs.writeFileSync(authPath, JSON.stringify(initial));
+        let releaseRevoke;
+        const revokeGate = new Promise((r) => { releaseRevoke = r; });
+        const connDiscMig = gh.createConnector({
+          dataDir: tmpMig,
+          fetch: async (url) => {
+            if (String(url).includes('oauth2.googleapis.com/revoke')) {
+              await revokeGate;
+              return { ok: true, status: 200, text: async () => '{}' };
+            }
+            return { ok: true, status: 200, text: async () => '{}' };
+          },
+          now: () => nowMs,
+          sleep: async () => {},
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+        });
+        const discP = connDiscMig.disconnect();
+        await new Promise((r) => setTimeout(r, 10));
+        // Simulate concurrent legacy backfill writing grantId + legacyMigratedFrom while revoke is in flight
+        fs.writeFileSync(authPath, JSON.stringify({
+          ...initial,
+          grantId: 'gid-migrated-1',
+          legacyMigratedFrom: withConnectedAt ? initial.connectedAt : initial.refreshToken,
+        }));
+        releaseRevoke();
+        const res = await discP;
+        assert.equal(res.connected, false, `disconnect must clear legacy grant migrated during revoke (connectedAt=${withConnectedAt})`);
+      } finally { fs.rmSync(tmpMig, { recursive: true, force: true }); }
+    }
+
+    // Regression: canceled BG request receiving HTTP 429 Retry-After must still enforce cooldown on replacement sync
+    {
+      const tmp429 = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-429-cancel-'));
+      try {
+        const authPath = path.join(tmp429, 'google-health-auth.json');
+        fs.writeFileSync(authPath, JSON.stringify({
+          clientId: 'cid', clientSecret: 'csec',
+          sub: 'sub-429', email: 'r429@example.com', grantId: 'gid-429-1',
+          accessToken: 'at-429', refreshToken: 'rt-429', expiresAt: Math.floor(nowMs / 1000) + 3600,
+        }));
+        let virtNow = nowMs;
+        const sleeps = [];
+        let releaseBgHr;
+        const bgHrGate = new Promise((r) => { releaseBgHr = r; });
+        let bgHitOnce = false;
+        let acct429 = { provider: 'google', sub: 'sub-429', email: 'r429@example.com' };
+        const conn429 = gh.createConnector({
+          dataDir: tmp429,
+          tz: 'Asia/Kolkata',
+          fetch: async (url, opts) => {
+            const u = String(url);
+            if (u.includes('/dataTypes/heart-rate/dataPoints?')) {
+              const filter = new URL(u).searchParams.get('filter') || '';
+              // Hold the first background HR day (day 15 = 2026-08-29) and return 429 Retry-After: 5 after replacement sync cancels BG
+              if (!bgHitOnce && filter.includes('2026-08-28T18:30:00.000Z')) {
+                bgHitOnce = true;
+                await bgHrGate;
+                return { ok: false, status: 429, headers: new Headers({ 'retry-after': '5' }), text: async () => '{}', body: { cancel: async () => {} } };
+              }
+              return jsonRes({ dataPoints: [] });
+            }
+            return mockFetch(url, opts);
+          },
+          now: () => virtNow,
+          sleep: async (ms) => { sleeps.push(ms); virtNow += ms; },
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+          mergeReal: () => {},
+          saveIntraday: () => 0,
+          listIntraday: () => [],
+          getAccount: () => acct429,
+          setAccount: (a) => { acct429 = a; },
+          hasRealData: () => true,
+          getClearGeneration: () => 0,
+        });
+        const firstSync = await conn429.sync({ days: 20, intradayDays: 20 });
+        assert.equal(firstSync.backgroundHrPending, 6);
+        for (let i = 0; i < 40 && !bgHitOnce; i++) await new Promise((r) => setTimeout(r, 10));
+        assert.equal(bgHitOnce, true, 'background HR worker started');
+        sleeps.length = 0;
+        // Start replacement sync (cancels BG worker), then release BG's 429 Retry-After: 5 response
+        const repP = conn429.sync({ days: 2, intradayDays: 0 });
+        releaseBgHr();
+        await new Promise((r) => setTimeout(r, 15));
+        await repP;
+        assert.ok(sleeps.some((ms) => ms >= 4900), `expected replacement sync to honor 5s Retry-After from canceled BG 429, sleeps=${JSON.stringify(sleeps)}`);
+      } finally { fs.rmSync(tmp429, { recursive: true, force: true }); }
+    }
+
     // Regression: partial today HR coverage (complete: false) is re-fetched once historical, and pendingHrDates resumes after restart
     {
       const tmpCov = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-hr-cov-'));

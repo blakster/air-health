@@ -153,18 +153,24 @@ function makeDay(date, overrides = {}) {
       } finally { fs.rmSync(tmpBad, { recursive: true, force: true }); }
     }
 
-    // Recovery after disk repair in same process: corruptErrorCache clears once store.json changes on disk.
+    // Recovery after disk repair in same process (even atomic replacement preserving exact byte size & mtime!).
     execFileSync(process.execPath, ['-e', `
       const assert = require('node:assert/strict');
       const fs = require('node:fs');
       const path = require('node:path');
       const store = require('./lib/store');
       const sf = path.join(process.env.DATA_DIR, 'store.json');
-      fs.writeFileSync(sf, '{BROKEN', { mode: 0o600 });
+      const goodJson = JSON.stringify({ version: 1, active: 'sample', real: { days: {}, sleep: [], exercises: [], imports: [] }, settings: {}, tags: {} });
+      const badSameLen = '{' + 'X'.repeat(goodJson.length - 1);
+      fs.writeFileSync(sf, badSameLen, { mode: 0o600 });
+      const origStat = fs.statSync(sf);
       assert.throws(() => store.load(), (e) => e.code === 'STORE_CORRUPT');
-      fs.writeFileSync(sf, JSON.stringify({ version: 1, active: 'sample', real: { days: {}, sleep: [], exercises: [], imports: [] }, settings: {}, tags: {} }), { mode: 0o600 });
+      const tmpRepair = sf + '.repair';
+      fs.writeFileSync(tmpRepair, goodJson, { mode: 0o600 });
+      fs.utimesSync(tmpRepair, origStat.atime, origStat.mtime);
+      fs.renameSync(tmpRepair, sf);
       const loaded = store.load();
-      assert.equal(loaded.active, 'sample', 'store.load() must recover once corrupt store.json is replaced on disk');
+      assert.equal(loaded.active, 'sample', 'store.load() must recover even when atomic repair preserves size and mtime');
     `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmp }, stdio: 'inherit' });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -257,6 +263,14 @@ function makeDay(date, overrides = {}) {
       const ctx = coach.buildContext(dash, { active: 'real', real: { days: 16, range: ['2026-05-01', '2026-05-16'] } });
       assert.match(ctx, /82\/100 \(Google Health Daily Readiness\)/);
       assert.match(ctx, /local EWMA supporting signals, separate from Google's score/i);
+
+      // Steps-only latest day after a full day must NOT contradict present readiness/HRV by claiming they are absent.
+      days['2026-05-17'] = { date: '2026-05-17', steps: 4100 };
+      const dashStepsOnly = analytics.build({ isSample: false, days, sleep: [], tags: {} }, { stepGoal: 10000, sleepGoalMinutes: 450 });
+      const ctxStepsOnly = coach.buildContext(dashStepsOnly, { active: 'real', real: { days: 17, range: ['2026-05-01', '2026-05-17'] } });
+      assert.match(ctxStepsOnly, /82\/100 \(Google Health Daily Readiness\)/);
+      assert.ok(!/HRV.*not in the data yet/i.test(ctxStepsOnly), 'Coach must not claim HRV is absent when HRV is present');
+      assert.ok(!/readiness.*not in the data yet/i.test(ctxStepsOnly), 'Coach must not claim readiness is absent when readiness is present');
     }
 
     // Malformed real.hcFields date entry must be rejected by store schema validation (not throw on apply).
