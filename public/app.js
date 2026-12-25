@@ -2467,8 +2467,9 @@ function initGoogleHealthCard() {
     const lastSync = s.lastSyncAt
       ? `${new Date(s.lastSyncAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false })} IST`
       : null;
+    const bgNote = s.hrBackfill ? ` Backfilling older heart rate (${s.hrBackfill.done}/${s.hrBackfill.total} days)…` : '';
     const summaryLine = s.connected
-      ? `<p style="margin:0 0 10px">Connected as <b>${esc(s.email || 'Google account')}</b>${lastSync ? ` · last sync ${esc(lastSync)}` : ''}.${s.syncing ? ' Syncing now…' : ''}</p>`
+      ? `<p style="margin:0 0 10px">Connected as <b>${esc(s.email || 'Google account')}</b>${lastSync ? ` · last sync ${esc(lastSync)}` : ''}.${s.syncing ? ' Syncing now…' : bgNote}</p>`
       : `<p style="margin:0 0 12px">Pull steps, sleep stages, resting HR, HRV, SpO₂, breathing rate and intraday heart rate directly from Google Health API v4 (same OAuth setup as Pulse).</p>`;
     const deviceWarn = s.connected && s.pairedDevices === 'none'
       ? `<p class="note" style="margin:0 0 10px;color:var(--neg)">Google Health reports no paired Fitbit device on this account yet.</p>`
@@ -2544,15 +2545,17 @@ function initGoogleHealthCard() {
       if (r.ok && j.status) renderCard(j.status, 'Disconnected from Google Health API.');
     };
 
-    if (s.syncing && !pollTimer) {
+    if ((s.syncing || s.hrBackfill) && !pollTimer) {
       pollTimer = setInterval(async () => {
         if (!card.isConnected) return stopPoll();
         try {
           const cur = await (await api('/api/google-health/status')).json();
-          if (!cur.syncing) {
+          if (!cur.syncing && !cur.hrBackfill) {
             stopPoll();
             await load();
             if (card.isConnected) render({ keepScroll: true });
+          } else {
+            renderCard(cur);
           }
         } catch { stopPoll(); }
       }, 2500);
