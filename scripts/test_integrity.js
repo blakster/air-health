@@ -129,13 +129,18 @@ function makeDay(date, overrides = {}) {
     const backups = fs.readdirSync(tmp).filter((f) => f.includes('.corrupt.'));
     assert.equal(backups.length, 1, 'must not create duplicate corrupt backups on repeated reads');
 
-    // Valid JSON with invalid nested schema (real.days: []) must also be rejected as STORE_CORRUPT.
-    fs.writeFileSync(storeFile, JSON.stringify({ version: 1, active: 'real', real: { days: [], sleep: [] }, settings: {}, tags: {} }), { mode: 0o600 });
-    execFileSync(process.execPath, ['-e', `
-      const assert = require('node:assert/strict');
-      const store = require('./lib/store');
-      assert.throws(() => store.load(), (e) => e.code === 'STORE_CORRUPT');
-    `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmp }, stdio: 'inherit' });
+    // Valid JSON with invalid nested schema (real.days: [] OR real.sleep: [null]) must be rejected as STORE_CORRUPT.
+    for (const badPayload of [
+      { version: 1, active: 'real', real: { days: [], sleep: [] }, settings: {}, tags: {} },
+      { version: 1, active: 'real', real: { days: {}, sleep: [null] }, settings: {}, tags: {} },
+    ]) {
+      fs.writeFileSync(storeFile, JSON.stringify(badPayload), { mode: 0o600 });
+      execFileSync(process.execPath, ['-e', `
+        const assert = require('node:assert/strict');
+        const store = require('./lib/store');
+        assert.throws(() => store.load(), (e) => e.code === 'STORE_CORRUPT');
+      `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmp }, stdio: 'inherit' });
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -159,13 +164,23 @@ function makeDay(date, overrides = {}) {
       assert.equal(store.active().isSample, true);
       assert.deepEqual(store.active().tags, {});
 
-      // Clear real wipes real data, real tags, and account binding, and increments clearGen.
+      // Clear real wipes real data, real tags, and account binding, and persists clearGen across restarts.
       const prevGen = store.getClearGeneration();
       store.clearReal();
       assert.equal(store.getAccount(), null);
       assert.equal(store.getClearGeneration(), prevGen + 1);
+      assert.equal(store.hasRealData(), false);
       assert.deepEqual(store.load().tags, {});
       assert.deepEqual(store.load().real.days, {});
+    `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmp }, stdio: 'inherit' });
+
+    // Restart check: persisted clearGen must survive fresh process load, and sleep-only storage must report hasRealData() === true.
+    execFileSync(process.execPath, ['-e', `
+      const assert = require('node:assert/strict');
+      const store = require('./lib/store');
+      assert.equal(store.getClearGeneration(), 1, 'clearGen must persist across restarts');
+      store.mergeReal({ days: {}, sleep: [{ logId: 's1', date: '2026-04-02', start: '2026-04-01T23:00' }] }, { source: 'test' });
+      assert.equal(store.hasRealData(), true, 'sleep-only storage must count as having real data for ownership checks');
     `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmp }, stdio: 'inherit' });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -226,11 +241,25 @@ async function testServerIsolation() {
     assert.equal(statusRes.settings.displayName, 'PrivateUser');
     assert.equal(statusRes.settings.age, 29);
 
+    // Missing guard fields on /api/day-tag and /api/coach must be rejected with HTTP 409.
+    const missingGuardTag = await fetch(`${base}/api/day-tag`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ date: '2026-04-01', sick: false, habits: { alcohol: true } }),
+    });
+    assert.equal(missingGuardTag.status, 409, 'missing dataset guard on /api/day-tag must return 409');
+    const staleCoach = await fetch(`${base}/api/coach`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }], expectedDataset: 'real', clearGen: sampleDash.status.clearGen }),
+    });
+    assert.equal(staleCoach.status, 409, 'cross-dataset /api/coach request must return 409');
+
     // Stale cross-dataset check-in rejected with HTTP 409.
     const staleDs = await fetch(`${base}/api/day-tag`, {
       method: 'POST',
       headers: hdr,
-      body: JSON.stringify({ date: '2026-04-01', expectedDataset: 'real', clearGen: sampleDash.status.clearGen, sick: false, habits: { alcohol: true } }),
+      body: JSON.stringify({ date: '2026-04-01', expectedDataset: 'real', clearGen: sampleDash.status.clearGen, accountKey: 'local', sick: false, habits: { alcohol: true } }),
     });
     assert.equal(staleDs.status, 409, 'mismatched expectedDataset must return 409');
 
@@ -240,7 +269,7 @@ async function testServerIsolation() {
     const staleGen = await fetch(`${base}/api/day-tag`, {
       method: 'POST',
       headers: hdr,
-      body: JSON.stringify({ date: '2026-04-01', expectedDataset: 'sample', clearGen: sampleDash.status.clearGen, sick: false, habits: { alcohol: true } }),
+      body: JSON.stringify({ date: '2026-04-01', expectedDataset: 'sample', clearGen: sampleDash.status.clearGen, accountKey: 'local', sick: false, habits: { alcohol: true } }),
     });
     assert.equal(staleGen.status, 409, 'stale clearGen must return 409');
   } finally {

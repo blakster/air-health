@@ -269,15 +269,102 @@ async function run() {
     clearGen++;
     conn.pauseAutoSync();
     assert.equal(conn.info().autoSyncPaused, true, 'pauseAutoSync must pause background sync');
-    // Account A resyncs into empty storage: must rebind boundAccount to sub-user-1 and resume auto-sync.
+    // Auto sync while paused returns paused: true AND must NOT leave syncPromise stuck!
+    const pausedAuto = await conn.sync({ days: 2, intradayDays: 0, auto: true });
+    assert.equal(pausedAuto.paused, true);
+    // Account A manual resync into empty storage immediately after paused auto-sync must run cleanly, rebind, and resume.
     const resyncA = await conn.sync({ days: 2, intradayDays: 0 });
-    assert.equal(resyncA.ok, true);
+    assert.equal(resyncA.ok, true, 'sync must not stay stuck after paused auto-sync');
     assert.equal(boundAccount && boundAccount.sub, 'sub-user-1', 'resync after clear must rebind account ownership');
     assert.equal(conn.info().autoSyncPaused, false, 'explicit sync resumes autoSyncPaused');
     hasReal = true;
     // Now Account B tries to authorize -> MUST be rejected with account_mismatch!
     const { state: stBAfterResync } = conn2.authUrl({ reqOrigin: 'https://example.ts.net', forceConsent: true });
     await assert.rejects(() => conn2.handleCallback({ code: 'other-code-2', state: stBAfterResync }), (e) => e.code === 'account_mismatch');
+
+    // Delayed token refresh must preserve autoSyncPaused written during refresh, AND must abort if account changed!
+    {
+      let releaseRefresh;
+      const refreshGate = new Promise((r) => { releaseRefresh = r; });
+      const connRefresh = gh.createConnector({
+        dataDir: tmp,
+        fetch: async (url) => {
+          if (String(url) === 'https://oauth2.googleapis.com/token') {
+            await refreshGate;
+            return jsonRes({ access_token: 'tok-delayed-a', expires_in: 3600 });
+          }
+          return jsonRes({ dataPoints: [] });
+        },
+        now: () => nowMs,
+        sleep: async () => {},
+        env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+      });
+      const pendingRefresh = connRefresh.getAccessToken({ force: true });
+      await new Promise((r) => setTimeout(r, 10));
+      connRefresh.pauseAutoSync();
+      releaseRefresh();
+      await pendingRefresh;
+      assert.equal(connRefresh.info().autoSyncPaused, true, 'delayed token refresh must preserve autoSyncPaused');
+      connRefresh.resumeAutoSync();
+
+      // Delayed refresh from account A after account B replaced grant must NOT overwrite account B.
+      let releaseSwap;
+      const swapGate = new Promise((r) => { releaseSwap = r; });
+      const connSwap = gh.createConnector({
+        dataDir: tmp,
+        fetch: async (url) => {
+          if (String(url) === 'https://oauth2.googleapis.com/token') {
+            await swapGate;
+            return jsonRes({ access_token: 'tok-stale-a', refresh_token: 'ref-stale-a', expires_in: 3600 });
+          }
+          return jsonRes({});
+        },
+        now: () => nowMs,
+        sleep: async () => {},
+        env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+      });
+      const staleRefreshP = connSwap.getAccessToken({ force: true });
+      await new Promise((r) => setTimeout(r, 10));
+      const authPath = path.join(tmp, 'google-health-auth.json');
+      const beforeSwap = JSON.parse(fs.readFileSync(authPath, 'utf8'));
+      fs.writeFileSync(authPath, JSON.stringify({ ...beforeSwap, sub: 'sub-user-2', email: 'other@example.com', refreshToken: 'ref-user-2' }), { mode: 0o600 });
+      releaseSwap();
+      await assert.rejects(() => staleRefreshP, (e) => e.code === 'auth_changed');
+      const afterSwap = JSON.parse(fs.readFileSync(authPath, 'utf8'));
+      assert.equal(afterSwap.sub, 'sub-user-2', 'delayed refresh must not overwrite newer account grant');
+      // Restore account A auth for subsequent tests
+      fs.writeFileSync(authPath, JSON.stringify(beforeSwap), { mode: 0o600 });
+    }
+
+    // Legacy failedSync without windows object must still expand retry back to the full 90-day range.
+    {
+      const authPath = path.join(tmp, 'google-health-auth.json');
+      const curAuth = JSON.parse(fs.readFileSync(authPath, 'utf8'));
+      curAuth.failedSync = { metrics: ['sleep'], days: 90, at: new Date(nowMs).toISOString() };
+      fs.writeFileSync(authPath, JSON.stringify(curAuth), { mode: 0o600 });
+      let legacySleepUrl = '';
+      const connLegacy = gh.createConnector({
+        dataDir: tmp,
+        fetch: async (url, opts) => {
+          if (String(url).includes('/sleep/dataPoints?')) legacySleepUrl = String(url);
+          return mockFetch(url, opts);
+        },
+        now: () => nowMs + 120000,
+        sleep: async () => {},
+        env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+        mergeReal: () => {},
+        saveIntraday: () => 0,
+        getAccount: () => boundAccount,
+        setAccount: (a) => { boundAccount = a; },
+        hasRealData: () => hasReal,
+        getClearGeneration: () => clearGen,
+      });
+      const legRes = await connLegacy.sync({ days: 14, intradayDays: 0 });
+      assert.equal(legRes.ok, true);
+      const legFilter = new URL(legacySleepUrl).searchParams.get('filter') || '';
+      const lm = legFilter.match(/>=\s*"([^"]+)"/);
+      assert.ok(lm && Date.parse(lm[1]) <= Date.parse('2026-06-20T00:00:00Z'), `expected legacy 90d sleep retry, got ${legFilter}`);
+    }
 
     // Account switch after data cleared must NOT retain previous user's refresh token
     hasReal = false;

@@ -33,6 +33,9 @@ async function test() {
     Object.assign(last, { recovery: null, sleep_minutes: null, steps: 6000, steps_hourly: Array(24).fill(250) });
     let recoveryRequest;
     let failDayTag = false;
+    let failStatus = false;
+    let coachDelayMs = 0;
+    let lastSettingsBody = null;
     let tagInFlight = 0;
     let maxConcurrentTags = 0;
     let lastCoachBody = null;
@@ -46,7 +49,14 @@ async function test() {
         return route.abort();
       }
       if (name === '/api/dashboard') return reply(activeDashboard);
-      if (name === '/api/status') return reply({ status: activeDashboard.status, coach: activeDashboard.coach, sources: [], settings: personalSettings });
+      if (name === '/api/status') {
+        if (failStatus) return route.fulfill({ status: 500, json: { error: 'status unavailable' } });
+        return reply({ status: activeDashboard.status, coach: activeDashboard.coach, sources: [], settings: personalSettings });
+      }
+      if (name === '/api/settings') {
+        lastSettingsBody = request.postDataJSON();
+        return reply({ ...personalSettings, ...lastSettingsBody });
+      }
       if (name === '/api/source') {
         const body = request.postDataJSON();
         activeDashboard = body.active === 'real' ? realDash : sampleDash;
@@ -56,6 +66,7 @@ async function test() {
       if (name.startsWith('/api/intraday/')) return reply(sampleDay(name.split('/').pop(), 60));
       if (name === '/api/coach') {
         lastCoachBody = request.postDataJSON();
+        if (coachDelayMs > 0) await new Promise((r) => setTimeout(r, coachDelayMs));
         return reply({ answer: '**Test response**' });
       }
       if (name === '/api/hc/info') return reply(phone);
@@ -128,14 +139,20 @@ async function test() {
           });
           assert.equal(failOverflow, false, 'Check-in save error overflowed 320px viewport or card');
 
-          // Recover and verify serialized saves under rapid taps.
+          // Recover and verify serialized saves under rapid taps AND across navigate-away/return.
           failDayTag = false;
           maxConcurrentTags = 0;
           await page.click(firstHabit); // Clear
-          await page.waitForTimeout(260);
-          await page.click(firstHabit); // Yes while first save in flight
+          await page.waitForTimeout(240); // first POST now in-flight
+          await page.click('[data-r=overview]');
+          await page.waitForSelector('[data-r=overview][aria-current=page]', { state: 'attached' });
+          await page.click('[data-r=today]');
+          await page.waitForSelector('.checkin-card > summary');
+          await page.click('.checkin-card > summary');
+          await page.waitForSelector('#habitTags');
+          await page.click(firstHabit); // Yes while first save is still in flight across navigation
           await page.waitForSelector('#tagStatus.ok');
-          assert.ok(maxConcurrentTags <= 1, `expected serialized /api/day-tag requests, got ${maxConcurrentTags} concurrent`);
+          assert.ok(maxConcurrentTags <= 1, `expected serialized /api/day-tag requests across navigation, got ${maxConcurrentTags} concurrent`);
         }
         if (section === 'sleep') await page.click('[data-v="14"]');
         if (section === 'heart') {
@@ -167,8 +184,33 @@ async function test() {
             await page.waitForSelector('#toggleSrc');
             await page.click('#toggleSrc');
             await page.waitForSelector('#srcpill:has-text("Sample data")');
+
+            // Failed /api/status in Sample mode must NOT wipe personal profile fields when saving step goal.
+            failStatus = true;
+            lastSettingsBody = null;
+            await page.click('[data-r=overview]');
+            await page.click('[data-r=data]');
+            await page.waitForSelector('#setForm');
+            await page.fill('#setForm [name="stepGoal"]', '11500');
+            await page.click('#setForm button[type=submit], #setForm .btn');
+            await page.waitForSelector('#goalStatus:has-text("Saved")');
+            assert.equal(lastSettingsBody.stepGoal, 11500);
+            assert.equal('displayName' in lastSettingsBody, false, 'unloaded displayName must not be wiped on goal save');
+            assert.equal('age' in lastSettingsBody, false, 'unloaded age must not be wiped on goal save');
+            assert.equal('sex' in lastSettingsBody, false, 'unloaded sex must not be wiped on goal save');
+            failStatus = false;
+
+            // Delayed Coach reply must NOT repopulate cleared Sample chat.
             await page.click('[data-r=coach]');
             await page.waitForSelector('#clearChat');
+            coachDelayMs = 150;
+            await page.fill('#q', 'Delayed message before clear');
+            await page.press('#q', 'Enter');
+            await page.click('#clearChat');
+            await page.waitForTimeout(220);
+            const afterClearMsgs = await page.innerText('#msgs');
+            assert.ok(!afterClearMsgs.includes('Test response'), 'delayed Coach reply must not repopulate cleared chat');
+            coachDelayMs = 0;
           }
           await page.click('#clearChat');
         }

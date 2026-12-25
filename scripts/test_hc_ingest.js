@@ -191,6 +191,16 @@ const rec = (t, id, s, e, v, o = FB, lm = 1000, extra = {}) => ({ t, id, lm, o, 
   assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.resync, true);
   assert.strictEqual((await j('/api/hc/status?ack=resync', { headers: { authorization: `Bearer ${token}` } })).body.resync, true);
   assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.resync, false, 'acknowledged once by the sync engine');
+  // Sleep recovery ack requires matching timestamp `at`; missing or mismatched `at` must NOT clear pending request.
+  await j('/api/hc/resync', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sleep: true, days: 3 }) });
+  const sr1 = (await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.sleepResync;
+  assert.ok(sr1 && sr1.days === 3 && sr1.at, 'sleepResync armed with timestamp');
+  await j('/api/hc/status?ack=sleepResync', { headers: { authorization: `Bearer ${token}` } });
+  assert.ok((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.sleepResync, 'missing at must not clear sleepResync');
+  await j('/api/hc/status?ack=sleepResync&at=1', { headers: { authorization: `Bearer ${token}` } });
+  assert.ok((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.sleepResync, 'mismatched at must not clear sleepResync');
+  await j(`/api/hc/status?ack=sleepResync&at=${sr1.at}`, { headers: { authorization: `Bearer ${token}` } });
+  assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.sleepResync, null, 'exact matching at clears sleepResync');
   assert.strictEqual((await fetch(base + '/download/AirHealthSync.apk')).status, fs.existsSync(path.join(__dirname, '..', 'dist', 'AirHealthSync.apk')) ? 200 : 404);
   await j('/api/hc/unpair', { method: 'POST' }); assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).status, 401, 'unpair revokes the token');
   srv.close();

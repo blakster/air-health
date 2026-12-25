@@ -8,16 +8,19 @@ let firstPaint = true;   // the one orchestrated entrance happens only on first 
 let animMode = 'page';   // 'page' | 'range' — how long chart draw-in runs
 let chat = [];
 let chatStorageKey = null;
+let chatEpoch = 0;
+const tagQueues = new Map(); // module-scoped check-in save queues keyed by dataset:clearGen:account:date
 function currentChatKey() {
   const mode = D && D.isSample ? 'sample' : 'real';
   const acct = D && D.status && D.status.accountKey ? D.status.accountKey : 'local';
   const gen = D && D.status && Number.isFinite(D.status.clearGen) ? D.status.clearGen : 0;
-  return `air_chat:${mode}:${mode === 'real' ? `${acct}:${gen}` : 'sample'}`;
+  return `air_chat:${mode}:${mode === 'real' ? acct : 'sample'}:${gen}`;
 }
 function syncChatStore() {
   const nextKey = currentChatKey();
   if (nextKey === chatStorageKey) return;
   chatStorageKey = nextKey;
+  chatEpoch++;
   try {
     const raw = sessionStorage.getItem(nextKey);
     const parsed = raw ? JSON.parse(raw) : [];
@@ -31,6 +34,12 @@ function saveChatStore() {
 function clearAllChats() {
   chat = [];
   chatStorageKey = null;
+  chatEpoch++;
+  for (const q of tagQueues.values()) {
+    if (q.timer) clearTimeout(q.timer);
+    q.cancelled = true;
+  }
+  tagQueues.clear();
   try {
     sessionStorage.removeItem('chat');
     for (let i = sessionStorage.length - 1; i >= 0; i--) {
@@ -1378,7 +1387,14 @@ function pageToday() {
     else if (raw && typeof raw === 'object') { for (const [k, v] of Object.entries(raw)) if (v === true || v === false) out[k] = v; }
     return out;
   };
-  const localTag = { sick: !!dayTag.sick, habits: normalizeHabits(dayTag.habits) };
+  const expectedDataset = D.isSample ? 'sample' : 'real';
+  const expectedClearGen = D.status && Number.isFinite(D.status.clearGen) ? D.status.clearGen : 0;
+  const expectedAccountKey = D.status && D.status.accountKey ? D.status.accountKey : 'local';
+  const tagQueueKey = `${expectedDataset}:${expectedClearGen}:${expectedAccountKey}:${date}`;
+  const existingQueue = tagQueues.get(tagQueueKey);
+  const localTag = existingQueue && existingQueue.latestTag
+    ? { sick: !!existingQueue.latestTag.sick, habits: { ...existingQueue.latestTag.habits } }
+    : { sick: !!dayTag.sick, habits: normalizeHabits(dayTag.habits) };
   const habitCount = Object.keys(localTag.habits).length;
   const tagCount = habitCount + (localTag.sick ? 1 : 0);
   const habitAria = (label, st) => (st === true ? `${label}: Yes (tap for No)` : st === false ? `${label}: No (tap to clear)` : `${label}: Unlogged (tap for Yes)`);
@@ -1466,11 +1482,24 @@ function pageToday() {
     panel.hidden = !open;
     hmBtn.setAttribute('aria-expanded', String(open));
   };
-  const expectedDataset = D.isSample ? 'sample' : 'real';
-  const expectedClearGen = D.status && Number.isFinite(D.status.clearGen) ? D.status.clearGen : 0;
-  let tagTimer = null;
-  let tagInFlight = false;
-  let tagDirty = false;
+  const getTagQueue = () => {
+    let q = tagQueues.get(tagQueueKey);
+    if (!q) {
+      q = { timer: null, inFlight: false, dirty: false, cancelled: false, latestTag: null, initialSick: !!dayTag.sick, lastStatus: null };
+      tagQueues.set(tagQueueKey, q);
+    }
+    return q;
+  };
+  const setTagStatus = (cls, text) => {
+    const st = $('#tagStatus');
+    if (st && st.closest('[data-checkin-key]')?.dataset.checkinKey === tagQueueKey) {
+      st.className = cls ? `tag-status ${cls}` : 'tag-status';
+      st.textContent = text;
+    }
+  };
+  const checkinCardEl = view.querySelector('.checkin-card');
+  if (checkinCardEl) checkinCardEl.dataset.checkinKey = tagQueueKey;
+  if (existingQueue && existingQueue.lastStatus) setTagStatus(existingQueue.lastStatus.cls, existingQueue.lastStatus.text);
   const syncCheckinMeta = () => {
     const cnt = Object.keys(localTag.habits).length + (localTag.sick ? 1 : 0);
     const sum = $('#checkinSummary');
@@ -1479,33 +1508,39 @@ function pageToday() {
     const pill = $('#tagCountPill');
     if (pill) { pill.hidden = !cnt; pill.innerHTML = `<i></i>${cnt} logged`; }
   };
-  const flushTag = async () => {
-    if (tagInFlight) { tagDirty = true; return; }
-    if (!tagDirty) return;
-    if (D && ((D.isSample ? 'sample' : 'real') !== expectedDataset || (D.status && Number.isFinite(D.status.clearGen) ? D.status.clearGen : 0) !== expectedClearGen)) {
-      tagDirty = false;
+  const flushTagQueue = async (q) => {
+    if (q.inFlight || q.cancelled) return;
+    if (!q.dirty) return;
+    if (D && ((D.isSample ? 'sample' : 'real') !== expectedDataset
+        || (D.status && Number.isFinite(D.status.clearGen) ? D.status.clearGen : 0) !== expectedClearGen
+        || (D.status && D.status.accountKey ? D.status.accountKey : 'local') !== expectedAccountKey)) {
+      q.dirty = false;
+      tagQueues.delete(tagQueueKey);
       return;
     }
-    tagInFlight = true;
+    q.inFlight = true;
     try {
-      while (tagDirty) {
+      while (q.dirty && !q.cancelled) {
         let lastSickChanged = false;
-        while (tagDirty) {
-          tagDirty = false;
-          const snapshot = {
+        while (q.dirty && !q.cancelled) {
+          q.dirty = false;
+          const snap = q.latestTag || { sick: false, habits: {} };
+          const payload = {
             date,
             expectedDataset,
             clearGen: expectedClearGen,
-            sick: localTag.sick,
-            habits: { ...localTag.habits },
+            accountKey: expectedAccountKey,
+            sick: !!snap.sick,
+            habits: { ...snap.habits },
           };
-          const statusEl = $('#tagStatus');
-          if (statusEl) { statusEl.className = 'tag-status'; statusEl.textContent = 'Saving…'; }
-          const r = await api('/api/day-tag', { method: 'POST', body: JSON.stringify(snapshot) });
+          q.lastStatus = { cls: '', text: 'Saving…' };
+          setTagStatus('', 'Saving…');
+          const r = await api('/api/day-tag', { method: 'POST', body: JSON.stringify(payload) });
           if (r.status === 409) {
             const j = await r.json().catch(() => ({}));
-            const st = $('#tagStatus');
-            if (st) { st.className = 'tag-status err'; st.textContent = j.error || 'Dataset changed — reloading…'; }
+            q.lastStatus = { cls: 'err', text: j.error || 'Dataset changed — reloading…' };
+            setTagStatus('err', q.lastStatus.text);
+            tagQueues.delete(tagQueueKey);
             await load();
             if (view.querySelector('#habitTags')) { _skipNextDitherAnim = true; render({ keepScroll: true }); }
             return;
@@ -1514,36 +1549,40 @@ function pageToday() {
             const j = await r.json().catch(() => ({}));
             throw new Error(j.error || `HTTP ${r.status}`);
           }
-          lastSickChanged = snapshot.sick !== !!dayTag.sick;
+          lastSickChanged = payload.sick !== q.initialSick;
+          q.initialSick = payload.sick;
         }
+        if (q.cancelled) return;
         await load();
-        if (!view.querySelector('#habitTags')) return;
-        if (!tagDirty) {
-          if (lastSickChanged) {
-            _skipNextDitherAnim = true;
-            render({ keepScroll: true });
-          } else {
-            const st = $('#tagStatus');
-            if (st) { st.className = 'tag-status ok'; st.textContent = 'Saved'; }
+        if (!q.dirty && !q.cancelled) {
+          tagQueues.delete(tagQueueKey);
+          if (view.querySelector(`.checkin-card[data-checkin-key="${CSS.escape(tagQueueKey)}"]`)) {
+            if (lastSickChanged) {
+              _skipNextDitherAnim = true;
+              render({ keepScroll: true });
+            } else {
+              setTagStatus('ok', 'Saved');
+            }
           }
         }
       }
     } catch (err) {
-      // Preserve queued edits so the next interaction retries the full state.
-      tagDirty = true;
-      const st = $('#tagStatus');
-      if (st) { st.className = 'tag-status err'; st.textContent = `Save failed (${err.message || 'network'})`; }
+      q.dirty = true;
+      q.lastStatus = { cls: 'err', text: `Save failed (${err.message || 'network'})` };
+      setTagStatus('err', q.lastStatus.text);
     } finally {
-      tagInFlight = false;
+      q.inFlight = false;
     }
   };
   const scheduleTagSave = () => {
-    tagDirty = true;
+    const q = getTagQueue();
+    q.latestTag = { sick: !!localTag.sick, habits: { ...localTag.habits } };
+    q.dirty = true;
+    q.lastStatus = { cls: '', text: 'Saving…' };
     syncCheckinMeta();
-    const st = $('#tagStatus');
-    if (st) { st.className = 'tag-status'; st.textContent = 'Saving…'; }
-    clearTimeout(tagTimer);
-    tagTimer = setTimeout(flushTag, 220);
+    setTagStatus('', 'Saving…');
+    if (q.timer) clearTimeout(q.timer);
+    q.timer = setTimeout(() => { q.timer = null; flushTagQueue(q); }, 220);
   };
   const sickBtn = $('#sickToggle');
   if (sickBtn) sickBtn.onclick = () => {
@@ -2237,15 +2276,34 @@ function pageCoach() {
       if (!text.trim() || !cs.configured) return;
       syncChatStore();
       const sendKey = chatStorageKey;
+      const sendEpoch = chatEpoch;
+      const expectedDataset = D.isSample ? 'sample' : 'real';
+      const clearGen = D.status && Number.isFinite(D.status.clearGen) ? D.status.clearGen : 0;
+      const accountKey = D.status && D.status.accountKey ? D.status.accountKey : 'local';
       chat.push({ role: 'user', content: text.trim() }); paintChat(); q.value = ''; grow();
       const thinking = document.createElement('div'); thinking.className = 'msg assistant thinking'; thinking.setAttribute('aria-label', 'Thinking'); thinking.innerHTML = 'Thinking<span>.</span><span>.</span><span>.</span>'; box.appendChild(thinking); requestAnimationFrame(() => { const c = document.getElementById('composer'); if (c) c.scrollIntoView({ block: 'end' }); else window.scrollTo(0, document.documentElement.scrollHeight); });
       try {
-        const r = await api('/api/coach', { method: 'POST', body: JSON.stringify({ messages: chat.filter((m) => m.role !== 'sys') }) });
-        const j = await r.json();
-        if (chatStorageKey !== sendKey) return;
+        const r = await api('/api/coach', {
+          method: 'POST',
+          body: JSON.stringify({
+            messages: chat.filter((m) => m.role !== 'sys'),
+            expectedDataset,
+            clearGen,
+            accountKey,
+          }),
+        });
+        const j = await r.json().catch(() => ({}));
+        if (chatStorageKey !== sendKey || chatEpoch !== sendEpoch) return;
+        if (r.status === 409) {
+          chat.pop();
+          saveChatStore();
+          await load();
+          render();
+          return;
+        }
         chat.push(r.ok ? { role: 'assistant', content: j.answer || '(empty reply)' } : { role: 'sys', content: j.error || 'The coach returned an error. Try again.' });
       } catch (e) {
-        if (chatStorageKey !== sendKey) return;
+        if (chatStorageKey !== sendKey || chatEpoch !== sendEpoch) return;
         chat.push({ role: 'sys', content: 'Unable to reach the server. Check your connection and try again.' });
       }
       paintChat();
@@ -2254,7 +2312,7 @@ function pageCoach() {
     q.onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(q.value); } };
     const chips = $('#chips'); if (chips) chips.onclick = (e) => { const b = e.target.closest('.chip'); if (b) send(b.textContent); };
   }
-  const cc = $('#clearChat'); if (cc) cc.onclick = () => { chat.length = 0; paintChat(); };
+  const cc = $('#clearChat'); if (cc) cc.onclick = () => { chat.length = 0; chatEpoch++; paintChat(); };
   $('#ctxBtn').onclick = async (e) => { const btn = e.currentTarget; const el = $('#ctx'); const open = el.hidden; if (open && !el.textContent) el.textContent = await (await api('/api/coach/context')).text(); el.hidden = !open; btn.setAttribute('aria-expanded', String(open)); };
 }
 
@@ -2306,16 +2364,20 @@ function pageData() {
   const t = $('#toggleSrc'); if (t) t.onclick = async () => { await api('/api/source', { method: 'POST', body: JSON.stringify({ active: D.isSample ? 'real' : 'sample' }) }); await load(); render(); };
   const cr = $('#clearReal'); if (cr) cr.onclick = async () => { if (!confirm('Delete all uploaded data from this app? Your Google data is not affected.')) return; await api('/api/clear-real', { method: 'POST' }); clearAllChats(); await load(); render(); };
   const setForm = $('#setForm');
-  setForm.addEventListener('input', () => { setForm.dataset.dirty = '1'; });
+  let profileLoaded = !D.isSample;
+  const touchedFields = new Set();
+  setForm.addEventListener('input', (e) => { if (e.target && e.target.name) touchedFields.add(e.target.name); });
+  setForm.addEventListener('change', (e) => { if (e.target && e.target.name) touchedFields.add(e.target.name); });
   if (D.isSample) {
     api('/api/status').then((r) => (r.ok ? r.json() : null)).then((j) => {
-      if (!j || !j.settings || !setForm.isConnected || setForm.dataset.dirty) return;
+      if (!j || !j.settings || !setForm.isConnected) return;
       const s = j.settings;
-      if (setForm.elements.displayName) setForm.elements.displayName.value = s.displayName && s.displayName !== 'there' ? s.displayName : '';
-      if (setForm.elements.stepGoal && Number.isFinite(s.stepGoal)) setForm.elements.stepGoal.value = s.stepGoal;
-      if (setForm.elements.sleepH && Number.isFinite(s.sleepGoalMinutes)) setForm.elements.sleepH.value = s.sleepGoalMinutes / 60;
-      if (setForm.elements.age) setForm.elements.age.value = s.age || '';
-      if (setForm.elements.sex) setForm.elements.sex.value = s.sex || '';
+      if (!touchedFields.has('displayName') && setForm.elements.displayName) setForm.elements.displayName.value = s.displayName && s.displayName !== 'there' ? s.displayName : '';
+      if (!touchedFields.has('stepGoal') && setForm.elements.stepGoal && Number.isFinite(s.stepGoal)) setForm.elements.stepGoal.value = s.stepGoal;
+      if (!touchedFields.has('sleepH') && setForm.elements.sleepH && Number.isFinite(s.sleepGoalMinutes)) setForm.elements.sleepH.value = s.sleepGoalMinutes / 60;
+      if (!touchedFields.has('age') && setForm.elements.age) setForm.elements.age.value = s.age || '';
+      if (!touchedFields.has('sex') && setForm.elements.sex) setForm.elements.sex.value = s.sex || '';
+      profileLoaded = true;
     }).catch(() => {});
   }
   setForm.onsubmit = async (e) => {
@@ -2324,12 +2386,12 @@ function pageData() {
     const f = new FormData(form);
     const status = $('#goalStatus');
     const body = {
-      displayName: String(f.get('displayName') || '').trim(),
       stepGoal: +f.get('stepGoal'),
       sleepGoalMinutes: Math.round(+f.get('sleepH') * 60),
-      age: f.get('age') ? +f.get('age') : null,
-      sex: String(f.get('sex') || ''),
     };
+    if (profileLoaded || touchedFields.has('displayName')) body.displayName = String(f.get('displayName') || '').trim();
+    if (profileLoaded || touchedFields.has('age')) body.age = f.get('age') ? +f.get('age') : null;
+    if (profileLoaded || touchedFields.has('sex')) body.sex = String(f.get('sex') || '');
     try {
       const response = await api('/api/settings', { method: 'POST', body: JSON.stringify(body) });
       if (!response.ok) throw new Error();
