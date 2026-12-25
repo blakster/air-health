@@ -804,11 +804,13 @@ function markbar(pct) {
 }
 function mixBar(parts) {
   const total = parts.reduce((s, p) => s + (p.value || 0), 0);
-  if (!total) return `<figure class="mix empty-mix"><div></div><figcaption>No activity minutes yet today.</figcaption></figure>`;
-  const active = parts.filter((p) => p.value > 0);
-  const segData = active.map((p) => ({ tone: p.tone, frac: p.value / total }));
-  const cap = active.map((p) => `<span><b class="${p.tone}"></b>${esc(p.label)} ${fmt(p.value)}m</span>`).join('');
-  return `<figure class="mix"><div><canvas class="dither-mix" data-segs='${JSON.stringify(segData)}' aria-label="Activity breakdown"></canvas></div><figcaption>${cap}</figcaption></figure>`;
+  if (!total) return '';
+  const tones = { very: 'var(--heart)', fair: 'var(--recov)', light: 'var(--steps)', still: 'var(--still)' };
+  const maxVal = Math.max(1, ...parts.map((p) => p.value || 0));
+  return `<ul class="act-rows" aria-label="Activity breakdown">${parts.filter((p) => p.value > 0).map((p) => {
+    const w = Math.max(4, (p.value / maxVal) * 100);
+    return `<li><span class="act-k">${esc(p.label)}</span><span class="act-track" aria-hidden="true"><i style="width:${w.toFixed(1)}%;--act-tone:${tones[p.tone] || 'var(--steps)'}"></i></span><span class="act-v">${fmt(p.value)}m</span></li>`;
+  }).join('')}</ul>`;
 }
 
 /** Pack / merge adjacent stage epochs [{t,s,d}]. */
@@ -1001,79 +1003,68 @@ function stepsDayStrip(row, goal) {
     ? row.steps_hourly.map((n) => Math.max(0, +n || 0))
     : null;
   const pct = steps != null && goal ? Math.min(100, (steps / goal) * 100) : 0;
+  const rawPct = steps != null && goal ? Math.round((steps / goal) * 100) : null;
   if (steps == null && !hourly) {
-    return `<section class="today-steps empty" aria-label="Daily steps">
-      <h2 class="section-label">Steps</h2>
+    return `<section class="today-steps empty" aria-label="Movement">
+      <h2 class="section-label">Movement</h2>
       <p class="calm">No steps recorded. Wear the band and sync to fill the day.</p>
     </section>`;
   }
   const nowParts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: 'numeric', hourCycle: 'h23' }).formatToParts(new Date());
   const nowH = +nowParts.find((x) => x.type === 'hour').value;
   const nowM = +nowParts.find((x) => x.type === 'minute').value;
-  const nowMin = row.date === todayIST() ? nowH * 60 + nowM : 1440;
+  const isToday = row.date === todayIST();
+  const nowMin = isToday ? nowH * 60 + nowM : 1440;
   const nowHour = Math.floor(nowMin / 60);
+  const diffGoal = steps != null && goal ? steps - goal : null;
+  const goalSub = diffGoal == null ? '' : (diffGoal >= 0 ? `+${fmt(diffGoal)} over goal` : `${fmt(-diffGoal)} to go`);
+  const activeMin = row && row.active_minutes != null ? row.active_minutes : ((row && (row.fairly_active_minutes || 0) + (row.very_active_minutes || 0)) || null);
+
   let chart = '';
   if (hourly) {
     const peak = Math.max(1, ...hourly);
-    const cum = []; let run = 0;
-    for (let i = 0; i < 24; i++) { run += hourly[i]; cum.push(run); }
+    const peakHr = hourly.indexOf(peak);
     const bars = hourly.map((n, i) => {
-      const h = Math.max(n > 0 ? 4 : 0, (n / peak) * 100);
+      const h = Math.max(n > 0 ? 5 : 0, (n / peak) * 100);
       const on = i <= nowHour;
-      return `<i class="hr${on ? ' on' : ''}${i === nowHour ? ' now' : ''}" data-i="${i}" style="height:${h.toFixed(1)}%" title="${String(i).padStart(2, '0')}:00 · ${fmt(n)} steps"></i>`;
+      const isPeak = n > 0 && i === peakHr;
+      return `<i class="hr${on ? ' on' : ''}${isPeak ? ' peak' : ''}${isToday && i === nowHour ? ' now' : ''}" data-i="${i}" style="height:${h.toFixed(1)}%" title="${String(i).padStart(2, '0')}:00 · ${fmt(n)} steps"></i>`;
     }).join('');
-    // Cumulative polyline in a sibling SVG overlay (0–100% height = 0–max(cum, goal))
-    const maxCum = Math.max(cum[23] || 1, goal || 1);
-    const pts = cum.map((v, i) => {
-      const x = ((i + 0.5) / 24) * 100;
-      const y = 100 - (v / maxCum) * 100;
-      return `${x.toFixed(2)},${y.toFixed(2)}`;
-    }).join(' ');
-    const goalLine = goal
-      ? `<line class="goal-line" x1="0" x2="100" y1="${(100 - (goal / maxCum) * 100).toFixed(2)}" y2="${(100 - (goal / maxCum) * 100).toFixed(2)}" />`
-      : '';
-    const paceX = (nowMin / 1440) * 100;
     chart = `<figure class="st-day">
       <div class="scrub-host st-plot" data-scrub="steps-day">
         <div class="st-bars" role="img" aria-label="Steps each hour — scrub to inspect">${bars}</div>
-        <svg class="st-cum" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${goalLine}<polyline class="cum" points="${pts}" /><line class="now-line" x1="${paceX.toFixed(2)}" x2="${paceX.toFixed(2)}" y1="0" y2="100" /></svg>
         <div class="st-guide" hidden aria-hidden="true"></div>
       </div>
-      <div class="st-axis"><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></div>
+      <div class="st-axis"><span>00</span><span>06</span><span>12</span><span>18</span>${peak > 0 ? `<span>Peak ${String(peakHr).padStart(2, '0')}:00 (${fmt(peak)})</span>` : '<span>24</span>'}</div>
       <p class="scrub-readout" id="stepsScrub" aria-live="polite"><strong class="idle">—</strong><span>scrub for hour · steps</span></p>
-      <figcaption>
-        <span><b class="bar"></b>Hourly</span>
-        <span><b class="cum"></b>Cumulative</span>
-        ${goal ? `<span><b class="goal"></b>Goal ${fmt(goal)}</span>` : ''}
-      </figcaption>
     </figure>`;
   } else {
-    // No hourly series: open progress track + expected pace marker for time of day.
-    const expected = goal ? Math.round(goal * (nowMin / 1440)) : null;
+    // Clean goal progress bar (only show labeled pace marker on calendar today — never an unexplained line on finished days)
+    const expected = isToday && goal ? Math.round(goal * (nowMin / 1440)) : null;
     const ahead = steps != null && expected != null ? steps - expected : null;
-    const paceNote = ahead == null ? ''
-      : row.date !== todayIST() ? (ahead >= 0 ? 'Goal reached' : fmt(-ahead) + ' short of goal')
-      : ahead >= 0 ? `${fmt(ahead)} ahead of even pace`
-      : `${fmt(-ahead)} behind even pace`;
+    const paceText = ahead == null
+      ? (diffGoal != null ? (diffGoal >= 0 ? `Goal reached (${rawPct}%)` : `${fmt(-diffGoal)} short of ${fmt(goal)}`) : '')
+      : ahead >= 0
+        ? `Even pace ${fmt(expected)} by now · <b>+${fmt(ahead)} ahead</b>`
+        : `Even pace ${fmt(expected)} by now · <b>${fmt(-ahead)} behind</b>`;
     chart = `<figure class="st-progress">
-      <div class="st-track" role="img" aria-label="${Math.round(pct)} percent of step goal">
+      <div class="st-track" role="img" aria-label="${rawPct ?? 0} percent of step goal">
         <canvas class="dither-bar" data-pct="${(pct / 100).toFixed(4)}" data-color="var(--steps)" aria-hidden="true"></canvas>
-        ${expected != null && goal ? `<i class="st-pace" style="left:${Math.min(100, (expected / goal) * 100).toFixed(1)}%" title="Even pace ${fmt(expected)}"></i>` : ''}
+        ${expected != null && goal ? `<i class="st-pace" style="left:${Math.min(100, (expected / goal) * 100).toFixed(1)}%" title="Even pace by now: ${fmt(expected)} steps"></i>` : ''}
       </div>
-      <figcaption>${paceNote ? `<span>${esc(paceNote)}</span>` : '<span>Through the day</span>'}</figcaption>
+      <div class="st-prog-meta"><span>${paceText}</span><span>${fmt(goal)} goal</span></div>
     </figure>`;
   }
-  const rawPct = steps != null && goal ? Math.round((steps / goal) * 100) : null;
-  return `<section class="today-steps" aria-label="Daily steps">
+  return `<section class="today-steps" aria-label="Movement">
     <div class="ts-head">
-      <h2 class="section-label">Steps</h2>
-      <p class="ts-sub">${rawPct != null ? `${rawPct}% of ${fmt(goal)}` : 'Today'}</p>
+      <h2 class="section-label">Movement</h2>
+      ${rawPct != null ? `<span class="pill ${rawPct >= 100 ? 'real' : 'sample'}"><i></i>${rawPct >= 100 ? `Goal met · ${rawPct}%` : `${rawPct}% of goal`}</span>` : ''}
     </div>
-    <ul class="ts-stats">
-      <li><span>Total</span><strong class="n" style="color:var(--steps-ink)">${steps != null ? fmt(steps) : '—'}</strong></li>
-      <li><span>Goal</span><strong class="n">${fmt(goal)}</strong></li>
-      ${row && row.distance_km != null ? `<li><span>Distance</span><strong class="n">${fmt(row.distance_km, 2)} km</strong></li>` : ''}
-    </ul>
+    <div class="mv-stats">
+      <div class="mv-stat"><span>Steps</span><strong style="color:var(--steps-ink)">${steps != null ? fmt(steps) : '—'}</strong><small>${esc(goalSub || `Goal ${fmt(goal)}`)}</small></div>
+      <div class="mv-stat"><span>Active</span><strong>${activeMin != null ? `${fmt(activeMin)} min` : '—'}</strong><small>${row && row.very_active_minutes != null ? `${fmt(row.very_active_minutes)}m very · ${fmt(row.fairly_active_minutes || 0)}m fair` : 'Moderate + vigorous'}</small></div>
+      <div class="mv-stat"><span>${row && row.distance_km != null ? 'Distance' : 'Calories'}</span><strong>${row && row.distance_km != null ? `${fmt(row.distance_km, 2)} km` : (row && row.calories != null ? `${fmt(row.calories)}` : '—')}</strong><small>${row && row.distance_km != null ? (row.calories != null ? `${fmt(row.calories)} kcal` : 'Walked') : 'kcal burned'}</small></div>
+    </div>
     ${chart}
   </section>`;
 }
@@ -1447,12 +1438,13 @@ function pageToday() {
   <div class="movement">${stepsDayStrip(row, goal)}
   <section class="today-activity" aria-label="Activity mix">
     ${mixBar([
-      { label: 'Light', value: row.light_minutes || 0, tone: 'light' },
-      { label: 'Fair', value: row.fairly_active_minutes || 0, tone: 'fair' },
       { label: 'Very', value: row.very_active_minutes || 0, tone: 'very' },
+      { label: 'Fair', value: row.fairly_active_minutes || 0, tone: 'fair' },
+      { label: 'Light', value: row.light_minutes || 0, tone: 'light' },
       { label: 'Still', value: row.sedentary_minutes || 0, tone: 'still' },
     ])}
   </section></div></div>
+  <div class="today-foot">
   ${checkinHtml}
   <details class="today-board" aria-label="Daily readings">
     <summary class="disc-sum">
@@ -1463,7 +1455,7 @@ function pageToday() {
       ${chips.length ? `<ul class="signal-chips">${chips.join('')}</ul>` : `<p class="calm">No readings for this day yet.</p>`}
       <p class="missing">${missing.length ? 'No data for ' + missing.join(', ') : ''}</p>
     </div>
-  </details>`;
+  </details></div>`;
   const whyBtn = $('#whyBtn');
   if (whyBtn) whyBtn.onclick = () => {
     const panel = $('#whyPanel'); if (!panel) return;
@@ -1654,12 +1646,20 @@ function pageOverview() {
     <div class="card"><h2>Resting HR &amp; HRV ${legend([['ln', c.heart, 'RHR bpm'], ['ln', c.hrv, 'HRV ms']])}</h2><div class="chart"><canvas id="c3"></canvas></div></div>
     <div class="card"><h2>What moves Recovery <small>90d next-day · 90% CI</small></h2>
       ${D.impacts && D.impacts.length ? (() => {
-        const maxImp = Math.max(4, ...D.impacts.slice(0, 6).map((x) => Math.abs(x.delta || 0)));
-        return `<ul class="impact-list">${D.impacts.slice(0, 6).map((x) => `<li>
+        const list = D.impacts.slice(0, 6);
+        const maxImp = Math.max(4, ...list.map((x) => Math.abs(x.delta || 0)));
+        const best = list.filter((x) => x.delta > 0).sort((a, b) => b.delta - a.delta)[0] || null;
+        const drag = list.filter((x) => x.delta < 0).sort((a, b) => a.delta - b.delta)[0] || null;
+        const tiles = (best || drag) ? `<div class="imp-summary">
+          ${best ? `<div class="imp-tile"><span>Top lift</span><strong class="good">+${fmt(best.delta, 1)} pts</strong><small title="${esc(best.label)}">${esc(best.label)}</small></div>` : ''}
+          ${drag ? `<div class="imp-tile"><span>Biggest drag</span><strong class="bad">${fmt(drag.delta, 1)} pts</strong><small title="${esc(drag.label)}">${esc(drag.label)}</small></div>` : ''}
+        </div>` : '';
+        return `${tiles}<ul class="impact-list">${list.map((x) => `<li>
           <span class="imp-k">${esc(x.label)} <small>${x.yesN}/${x.noN}</small></span>
           ${divBar(x.delta, maxImp, true)}
           <span class="imp-d ${x.tone}">${x.delta >= 0 ? '+' : ''}${fmt(x.delta, 1)}<small> pts</small></span>
-        </li>`).join('')}</ul>`;
+        </li>`).join('')}</ul>
+        <div class="imp-foot"><span>Associations from your history</span><a class="btn ghost ask-coach-link" href="#/today">Tag habits</a></div>`;
       })()
       : '<p class="calm">Log 4 yes &amp; 4 no days on Today to unlock impacts.</p>'}
     </div>
@@ -1669,7 +1669,7 @@ function pageOverview() {
         <span>${D.fitnessAge.estimatedAge != null ? `vs ${D.fitnessAge.chronologicalAge} (${D.fitnessAge.deltaYears > 0 ? '+' : ''}${fmt(D.fitnessAge.deltaYears, 1)}y)` : 'add Age in Settings'}</span>
       </div>
       ${ageRuler(D.fitnessAge)}
-      ${D.fitnessAge.biggestLever ? `<div class="fa-lever"><b>Top lever:</b> ${esc(D.fitnessAge.biggestLever.label)} (${D.fitnessAge.biggestLever.years > 0 ? '+' : ''}${fmt(D.fitnessAge.biggestLever.years, 1)}y) ${coachLink(`How can I improve my ${D.fitnessAge.biggestLever.label.toLowerCase()} to lower my Fitness Age?`, 'Ask Coach')}</div>` : ''}
+      ${D.fitnessAge.biggestLever ? `<div class="fa-lever"><span><b>Top lever:</b> ${esc(D.fitnessAge.biggestLever.label)} (${D.fitnessAge.biggestLever.years > 0 ? '+' : ''}${fmt(D.fitnessAge.biggestLever.years, 1)}y)</span>${coachLink(`How can I improve my ${D.fitnessAge.biggestLever.label.toLowerCase()} to lower my Fitness Age?`, 'Ask Coach')}</div>` : ''}
       <ul class="why-list">${D.fitnessAge.factors.map((f) => `<li><span class="why-k">${esc(f.label)}</span>${divBar(f.years, 2.5, false)}<span class="why-v">${esc(f.detail)}</span><span class="why-z ${f.years <= -0.3 ? 'good' : f.years >= 0.4 ? 'bad' : ''}">${f.years > 0 ? '+' : ''}${fmt(f.years, 1)}y</span></li>`).join('')}</ul>`
       : '<p class="calm">Needs a few more days of data.</p>'}
     </div>
@@ -1875,7 +1875,7 @@ function pageHeart() {
     <div class="card"><h2>Resting heart rate ${legend([['ln', c.heart, '7d avg'], ['', alpha(c.heart, 0.15), 'Usual band']])}</h2><div class="chart"><canvas id="h1"></canvas></div></div>
     <div class="card"><h2>HRV (RMSSD) ${legend([['ln', c.hrv, '7d avg'], ['', alpha(c.hrv, 0.15), 'Usual band']])}</h2><div class="chart"><canvas id="h2"></canvas></div></div>
     <div class="card"><h2>Notable deviations <small>${hrFlags.length ? `${hrFlags.length} vs 30d baseline` : 'Steady'}</small></h2>
-      ${flagList(hrFlags.slice(-8).reverse(), 'No notable deviations from your baseline.')}</div>
+      ${flagList(hrFlags.slice(-6).reverse(), 'No notable deviations from your baseline.')}</div>
     <div class="card"><h2>${D.available.spo2_avg ? 'SpO₂ &amp; breathing' : 'All-day heart rate'} ${D.available.spo2_avg ? legend([['ln', c.recov, 'SpO₂ %'], ['ln', c.ink3, 'Breaths/m']]) : legend([['ln', c.heart, 'Daily avg'], ['', alpha(c.heart, 0.25), 'Low–high']])}</h2><div class="chart"><canvas id="h3"></canvas></div></div>
   </div>`;
   initIntraday();
@@ -2440,14 +2440,44 @@ const DROP_ART = `<svg class="drop-art" viewBox="0 0 84 64" fill="none" aria-hid
 </svg>`;
 const MINI_CHEV = '<svg class="disc-chev" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
+const DATA_ICO = '<span class="svc-ico" style="--svc-tone:var(--recov-ink)" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6" rx="7" ry="2.8"/><path d="M5 6v6c0 1.55 3.13 2.8 7 2.8s7-1.25 7-2.8V6"/><path d="M5 12v6c0 1.55 3.13 2.8 7 2.8s7-1.25 7-2.8v-6"/></svg></span>';
+function groupImports(list) {
+  const out = [];
+  const srcName = (s) => (s === 'health-connect' ? 'Phone sync' : s === 'google-health-api' ? 'Google Health API' : 'Upload');
+  for (const item of (list || []).slice().reverse()) {
+    const t = Date.parse(item.at) || 0;
+    const src = item.source || 'upload';
+    const prev = out[out.length - 1];
+    // Coalesce rapid consecutive sync bursts from the same source within 10 minutes
+    if (prev && prev.src === src && src !== 'upload' && prev.t && t && Math.abs(prev.t - t) <= 10 * 60 * 1000) {
+      prev.count++;
+      prev.maxDays = Math.max(prev.maxDays, item.days || 0);
+      prev.sumDays += item.days || 0;
+      continue;
+    }
+    out.push({ at: item.at, t, src, label: srcName(src), days: item.days || 0, maxDays: item.days || 0, sumDays: item.days || 0, files: item.files || 0, count: 1 });
+  }
+  return out;
+}
+
 function pageData() {
   const st = D.status;
   const realDays = st.real && st.real.days ? st.real.days : 0;
   const realSleep = st.real && Number.isFinite(st.real.sleepSessions) ? st.real.sleepSessions : 0;
-  const realRange = st.real && Array.isArray(st.real.range) && st.real.range.length === 2 ? ` (${dShort(st.real.range[0])} – ${dShort(st.real.range[1])})` : '';
-  const importsHtml = st.real && st.real.imports && st.real.imports.length
-    ? `<div class="tablewrap"><table><tbody>${st.real.imports.slice().reverse().map((i) => `<tr><td>${esc(fmtIstShort(i.at))}</td><td class="num">${i.source === 'health-connect' ? `Phone sync · ${plural(i.days || 0, 'day')}` : i.source === 'google-health-api' ? `Google Health API · ${plural(i.days || 0, 'day')}` : `${plural(i.days || 0, 'day')}, ${plural(i.files || 0, 'file')}`}</td></tr>`).join('')}</tbody></table></div>`
-    : '<p class="calm">None yet.</p>';
+  const realRangeTxt = st.real && Array.isArray(st.real.range) && st.real.range.length === 2 ? `${dShort(st.real.range[0])} – ${dShort(st.real.range[1])}` : 'No real data';
+  const rawImports = (st.real && Array.isArray(st.real.imports)) ? st.real.imports : [];
+  const grouped = groupImports(rawImports);
+  const latestImp = grouped[0] || null;
+  const importsHtml = grouped.length
+    ? `<div class="imports-scroll"><div class="tablewrap"><table><tbody>${grouped.slice(0, 15).map((g) => {
+        const detail = g.src === 'upload'
+          ? `${plural(g.days, 'day')}, ${plural(g.files, 'file')}`
+          : g.count > 1
+            ? `${g.label} · ${plural(g.count, 'batch', 'batches')} (${plural(g.maxDays, 'day')})`
+            : `${g.label} · ${plural(g.days, 'day')}`;
+        return `<tr><td>${esc(fmtIstShort(g.at))}</td><td class="num">${esc(detail)}</td></tr>`;
+      }).join('')}</tbody></table></div></div>`
+    : '<p class="calm">No imports yet.</p>';
   view.innerHTML = `
   <header class="page"><div><h1>Settings</h1><p>Goals, sync connections &amp; local data</p></div></header>
   <div class="grid g2 settings">
@@ -2460,11 +2490,14 @@ function pageData() {
       <div class="row" style="flex-basis:100%"><button class="btn">Save goals</button><output id="goalStatus" role="status"></output></div></form>
     </div>
     <div class="card" id="ghCard"><h2><span class="card-title-ico">${GH_ICO}Google Health API</span></h2><p class="calm">Loading…</p></div>
-    <div class="card"><h2>Showing now ${D.isSample ? '<span class="pill sample"><i></i>Sample data</span>' : '<span class="pill real"><i></i>Your data</span>'}</h2>
-      <p style="margin:0 0 14px">${realDays ? `<b>${plural(realDays, 'day')}</b>${realRange} · ${plural(realSleep, 'sleep session')}.` : 'Showing generated <b>sample data</b>.'}</p>
+    <div class="card"><h2><span class="card-title-ico">${DATA_ICO}Showing now</span> ${D.isSample ? '<span class="pill sample"><i></i>Sample data</span>' : '<span class="pill real"><i></i>Your data</span>'}</h2>
+      <div class="data-stats">
+        <div class="data-stat"><span>Days</span><strong>${realDays ? fmt(realDays) : 'Sample'}</strong><small>${esc(realRangeTxt)}</small></div>
+        <div class="data-stat"><span>Sleep</span><strong>${realDays ? fmt(realSleep) : '—'}</strong><small>${realDays ? (realSleep === 1 ? 'session' : 'sessions') : 'Demo dataset'}</small></div>
+        <div class="data-stat"><span>Last sync</span><strong>${latestImp ? esc(new Date(latestImp.at).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false })) : '—'}</strong><small>${latestImp ? `${esc(new Date(latestImp.at).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short' }))} · ${esc(latestImp.label)}` : 'Not synced'}</small></div>
+      </div>
       ${realDays ? `<div class="row"><button type="button" class="btn${D.isSample ? '' : ' ghost'}" id="toggleSrc">${D.isSample ? 'Show my data' : 'Show sample data'}</button><a class="btn ghost" href="/api/export.csv" download>Export CSV</a><a class="btn ghost" href="/api/export.json" download>Export JSON</a><button type="button" class="btn danger" id="clearReal">Delete uploaded data</button></div>` : `<div class="row"><a class="btn ghost" href="/api/export.csv" download>Export CSV</a><a class="btn ghost" href="/api/export.json" download>Export JSON</a></div>`}
-      <h3>Recent imports</h3>${importsHtml}
-      <h3>Sources</h3><div class="sources">${D.sources.map((s) => `<div class="s"><span><b>${esc(s.label)}</b><small>${esc(s.note)}</small></span>${s.available ? '<span class="pill real"><i></i>Ready</span>' : '<span class="pill">Planned</span>'}</div>`).join('')}</div>
+      ${grouped.length ? `<details class="mini-disc"><summary>Sync history (${grouped.length})${MINI_CHEV}</summary>${importsHtml}</details>` : ''}
     </div>
     <div class="card"><h2>Upload export</h2>
       <div class="drop" id="drop">${DROP_ART}<p><b>Drop Takeout .zip or folder</b><br>JSON &amp; CSV exports also supported</p>
