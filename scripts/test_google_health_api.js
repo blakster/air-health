@@ -137,7 +137,7 @@ async function run() {
             refresh_token: 'ref-1',
             expires_in: 3600,
             scope: gh.ALL_SCOPES.join(' '),
-            id_token: makeJwt({ aud: 'cid-1234567890.apps.googleusercontent.com', email: 'TestUser@Example.com', email_verified: true, name: 'Test User' }),
+            id_token: makeJwt({ sub: 'sub-user-1', aud: 'cid-1234567890.apps.googleusercontent.com', email: 'TestUser@Example.com', email_verified: true, name: 'Test User' }),
           });
         }
         if (body.includes('grant_type=refresh_token')) {
@@ -182,14 +182,21 @@ async function run() {
       return jsonRes({ dataPoints: [] });
     };
 
+    let boundAccount = null;
+    let hasReal = false;
+    let clearGen = 0;
     const conn = gh.createConnector({
       dataDir: tmp,
       fetch: mockFetch,
       now: () => nowMs,
       sleep: async () => {},
       env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
-      mergeReal: (parsed, meta) => { merged = { parsed, meta }; },
+      mergeReal: (parsed, meta) => { merged = { parsed, meta }; hasReal = true; },
       saveIntraday: (_dir, map) => { savedIntraday = map; return Object.keys(map).length; },
+      getAccount: () => boundAccount,
+      setAccount: (a) => { boundAccount = a; },
+      hasRealData: () => hasReal,
+      getClearGeneration: () => clearGen,
     });
 
     conn.saveConfig({ clientId: 'cid-1234567890.apps.googleusercontent.com', clientSecret: 'sec-super-secret' });
@@ -225,6 +232,112 @@ async function run() {
     assert.equal(merged.parsed.days['2026-09-12'].sleep_minutes, 440);
     assert.equal(savedIntraday['2026-09-12'].avg[8 * 60 + 30], 68);
     assert.ok(!JSON.stringify(conn.info()).includes('tok-refreshed'), 'tokens must never leak in info()');
+    assert.equal(boundAccount.sub, 'sub-user-1');
+
+    // Account switch while another user's real data exists must be rejected (no silent merge)
+    const { state: st2 } = conn.authUrl({ reqOrigin: 'https://example.ts.net', forceConsent: true });
+    const conn2 = gh.createConnector({
+      dataDir: tmp,
+      fetch: async (url) => {
+        const u = String(url);
+        if (u === 'https://oauth2.googleapis.com/token') {
+          return jsonRes({
+            access_token: 'tok-user-2',
+            refresh_token: 'ref-2',
+            expires_in: 3600,
+            id_token: makeJwt({ sub: 'sub-user-2', aud: 'cid-1234567890.apps.googleusercontent.com', email: 'other@example.com', email_verified: true }),
+          });
+        }
+        if (u === 'https://health.googleapis.com/v4/users/me/identity') return jsonRes({ name: 'users/me/identity' });
+        return jsonRes({ dataPoints: [] });
+      },
+      now: () => nowMs,
+      sleep: async () => {},
+      env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+      getAccount: () => boundAccount,
+      setAccount: (a) => { boundAccount = a; },
+      hasRealData: () => hasReal,
+      getClearGeneration: () => clearGen,
+    });
+    const { state: stOther } = conn2.authUrl({ reqOrigin: 'https://example.ts.net', forceConsent: true });
+    await assert.rejects(() => conn2.handleCallback({ code: 'other-code', state: stOther }), (e) => e.code === 'account_mismatch');
+    assert.equal(conn.info().email, 'testuser@example.com', 'rejected account switch must not overwrite saved grant');
+
+    // Account switch after data cleared must NOT retain previous user's refresh token
+    hasReal = false;
+    boundAccount = null;
+    const connNoRefresh = gh.createConnector({
+      dataDir: tmp,
+      fetch: async (url) => {
+        const u = String(url);
+        if (u === 'https://oauth2.googleapis.com/token') {
+          return jsonRes({
+            access_token: 'tok-user-2-no-ref',
+            expires_in: 3600,
+            id_token: makeJwt({ sub: 'sub-user-2', aud: 'cid-1234567890.apps.googleusercontent.com', email: 'other@example.com', email_verified: true }),
+          });
+        }
+        if (u === 'https://health.googleapis.com/v4/users/me/identity') return jsonRes({ name: 'users/me/identity' });
+        return jsonRes({ dataPoints: [] });
+      },
+      now: () => nowMs,
+      sleep: async () => {},
+      env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+      getAccount: () => boundAccount,
+      setAccount: (a) => { boundAccount = a; },
+      hasRealData: () => hasReal,
+      getClearGeneration: () => clearGen,
+    });
+    const { state: stNoRef } = connNoRefresh.authUrl({ reqOrigin: 'https://example.ts.net', forceConsent: true });
+    await assert.rejects(() => connNoRefresh.handleCallback({ code: 'no-ref', state: stNoRef }), (e) => e.code === 'auth_revoked');
+    void st2;
+
+    // Partial metric failure must NOT advance lastSyncAt and must return ok: false, partial: true
+    const prevSyncAt = conn.info().lastSyncAt;
+    nowMs += 3600 * 1000;
+    const connPartial = gh.createConnector({
+      dataDir: tmp,
+      fetch: async (url, opts) => {
+        if (String(url).includes('/sleep/dataPoints?')) return jsonRes({ error: { message: 'backend error' } }, 500);
+        return mockFetch(url, opts);
+      },
+      now: () => nowMs,
+      sleep: async () => {},
+      env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+      mergeReal: () => {},
+      saveIntraday: () => 0,
+      getAccount: () => boundAccount,
+      setAccount: (a) => { boundAccount = a; },
+      hasRealData: () => hasReal,
+      getClearGeneration: () => clearGen,
+    });
+    const partialRes = await connPartial.sync({ days: 2, intradayDays: 0 });
+    assert.equal(partialRes.ok, false);
+    assert.equal(partialRes.partial, true);
+    assert.equal(connPartial.info().lastSyncAt, prevSyncAt, 'partial failure must not advance lastSyncAt');
+    assert.ok(connPartial.info().failedSync && connPartial.info().failedSync.metrics.includes('sleep'));
+
+    // Mid-sync clear-data aborts merge cleanly
+    let mergedAfterClear = false;
+    const connClear = gh.createConnector({
+      dataDir: tmp,
+      fetch: async (url, opts) => {
+        if (String(url).includes('/sleep/dataPoints?')) clearGen++;
+        return mockFetch(url, opts);
+      },
+      now: () => nowMs,
+      sleep: async () => {},
+      env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+      mergeReal: () => { mergedAfterClear = true; },
+      saveIntraday: () => 0,
+      getAccount: () => boundAccount,
+      setAccount: (a) => { boundAccount = a; },
+      hasRealData: () => hasReal,
+      getClearGeneration: () => clearGen,
+    });
+    const aborted = await connClear.sync({ days: 2, intradayDays: 0 });
+    assert.equal(aborted.aborted, true);
+    assert.equal(mergedAfterClear, false, 'mid-sync clear must prevent stale merge');
 
     // Disconnect revokes grant and preserves client config
     const after = await conn.disconnect();
