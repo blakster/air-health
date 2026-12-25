@@ -18,23 +18,28 @@
 
   async function post(path, body) { const r = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined }); if (r.status === 401) { location.href = '/login'; throw new Error('auth'); } return r.json(); }
 
+  const CHEV = '<svg class="disc-chev" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const PHONE_ICO = '<span class="svc-ico" style="--svc-tone:var(--sleep-ink)" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M10.5 18h3"/><path d="M9.5 10.5l1.6 1.6 3.4-3.6"/></svg></span>';
+
   function body(s) {
-    const apk = s.apk ? `<a class="btn ghost" href="${e(s.apk.url)}" download>Download Android app (${mb(s.apk.size)})</a>` : '<span class="calm">The Android app has not been built yet.</span>';
+    const apk = s.apk ? `<a class="btn ghost" href="${e(s.apk.url)}" download>Download APK (${mb(s.apk.size)})</a>` : '<span class="pill">APK not built</span>';
     if (!s.paired) return `
-      <p style="margin:0 0 4px">Sync your Fitbit Air about every 15 minutes through Health Connect on your Android phone, instead of exporting.</p>
-      <ol class="steps"><li>On the phone, open this dashboard (over Tailscale) and download the app. Allow your browser to install unknown apps when Android asks.</li>
-      <li>In the Google Health app, tap <b>Connections › Partner apps › Sync your favorite health apps › Set up</b> and allow all, so the Air's data is shared to Health Connect.</li><li>Open <b>Air Health Sync</b>, then select <b>Pair phone</b> below and enter the code, or scan the QR code with the phone camera.</li></ol>
-      <div class="row">${apk}<button type="button" class="btn${s.apk ? '' : ' ghost'}" id="hcPair">Pair phone</button></div><div id="hcCode"></div>`;
+      <p style="margin:0 0 12px;color:var(--text-2)">Auto-sync every 15 min from Health Connect on Android.</p>
+      <div class="row">${apk}<button type="button" class="btn${s.apk ? '' : ' ghost'}" id="hcPair">Pair phone</button></div><div id="hcCode"></div>
+      <details class="mini-disc"><summary>Setup steps (3)${CHEV}</summary>
+        <ol class="steps" style="margin:.2rem 0 .4rem"><li>Open this dashboard over Tailscale on Android and install the APK.</li>
+        <li>In Google Health: <b>Connections › Partner apps › Sync your favorite health apps</b> and allow all.</li>
+        <li>Open <b>Air Health Sync</b>, tap <b>Pair phone</b> above, and scan the QR or enter the code.</li></ol>
+      </details>`;
     const list = Array.isArray(s.origins) ? s.origins.filter((o) => o && typeof o === 'object') : [];
-    const origins = list.length ? `<h3>Where the data comes from</h3><div class="sources">${list.map((o) => `<div class="s"><span><b>${e(o.label || o.pkg || 'Source')}</b><small>${e(o.pkg || '')}${Array.isArray(o.devices) && o.devices.length ? ` · ${e(o.devices.join(', '))}` : ''}</small><small class="types">${Object.entries(o.types || {}).filter(([, n]) => n).map(([t, n]) => `${e(TYPE[t] || t)} ${Number(n).toLocaleString('en-IN')}`).join(' · ') || 'no new records'}</small></span>${o.preferred ? '<span class="pill real"><i></i>Preferred</span>' : '<span class="pill">Fallback</span>'}</div>`).join('')}</div>` : '';
+    const origins = list.length ? `<h3>Origins</h3><div class="sources">${list.map((o) => `<div class="s"><span><b>${e(o.label || o.pkg || 'Source')}</b><small>${e(o.pkg || '')}${Array.isArray(o.devices) && o.devices.length ? ` · ${e(o.devices.join(', '))}` : ''}</small><small class="types">${Object.entries(o.types || {}).filter(([, n]) => n).map(([t, n]) => `${e(TYPE[t] || t)} ${Number(n).toLocaleString('en-IN')}`).join(' · ') || 'no new records'}</small></span>${o.preferred ? '<span class="pill real"><i></i>Preferred</span>' : '<span class="pill">Fallback</span>'}</div>`).join('')}</div>` : '';
     const dev = s.device && typeof s.device === 'object' ? s.device : {};
     const rng = Array.isArray(s.range) && s.range.length === 2 ? ` (${day(s.range[0])} – ${day(s.range[1])})` : '';
     return `
-      <dl><dt>Phone</dt><dd>${e(dev.name || 'Paired phone')}</dd><dt>Paired</dt><dd>${ist(dev.pairedAt)}</dd><dt>Last sync</dt><dd>${s.lastIngestAt ? ist(s.lastIngestAt) : 'Waiting for the first sync'}</dd>
-      <dt>Synced days</dt><dd>${s.days ? `${s.days} ${s.days === 1 ? 'day' : 'days'}${rng}` : '—'}</dd><dt>Records</dt><dd>${(Number(s.records) || 0).toLocaleString('en-IN')}</dd></dl>
+      <dl><dt>Phone</dt><dd>${e(dev.name || 'Paired phone')}</dd><dt>Paired</dt><dd>${ist(dev.pairedAt)}</dd><dt>Last sync</dt><dd>${s.lastIngestAt ? ist(s.lastIngestAt) : 'Waiting for first sync'}</dd>
+      <dt>Synced</dt><dd>${s.days ? `${s.days} ${s.days === 1 ? 'day' : 'days'}${rng}` : '—'}</dd><dt>Records</dt><dd>${(Number(s.records) || 0).toLocaleString('en-IN')}</dd></dl>
       ${origins}
-      <p class="note">For days the phone has synced, its numbers replace the export's, metric by metric. Steps, distance and calories come from one source per day (the Google Health app first), so phone and band are never added together.</p>
-      <div class="row" style="margin-top:14px">${apk}<button type="button" class="btn" id="hcSleepResync" title="Phone re-reads SleepSession for the last 3 nights only (no full history). Needs Air Health Sync 1.1.1+.">${s.sleepResync ? `Sleep recovery requested (${s.sleepResync.days} nights)` : 'Recover last-night sleep'}</button><button type="button" class="btn ghost" id="hcHrResync" title="Rebuilds stored HR and asks the phone to re-read missing HeartRate records for the last 14 days without resetting history.">${s.hrResync ? `HR recovery requested (${s.hrResync.days}d)` : 'Recover missing HR'}</button><button type="button" class="btn ghost" id="hcResync" title="The phone sends its whole history again at its next sync">${s.resync ? 'Full resend requested' : 'Resend everything'}</button><button type="button" class="btn ghost" id="hcPair">Pair a different phone</button><button type="button" class="btn danger" id="hcUnpair">Unpair</button></div><div id="hcCode"></div>`;
+      <div class="row" style="margin-top:14px">${apk}<button type="button" class="btn" id="hcSleepResync" title="Re-read SleepSession for the last 3 nights (Sync 1.1.1+).">${s.sleepResync ? `Sleep recovery requested (${s.sleepResync.days}n)` : 'Recover last-night sleep'}</button><button type="button" class="btn ghost" id="hcHrResync" title="Re-read missing HeartRate records for the last 14 days.">${s.hrResync ? `HR recovery requested (${s.hrResync.days}d)` : 'Recover missing HR'}</button><button type="button" class="btn ghost" id="hcResync" title="Resend whole Health Connect history">${s.resync ? 'Full resend requested' : 'Resend all'}</button><button type="button" class="btn ghost" id="hcPair">Switch phone</button><button type="button" class="btn danger" id="hcUnpair">Unpair</button></div><div id="hcCode"></div>`;
   }
 
   function showCode(j) {
@@ -55,7 +60,7 @@
   let card = null;
   function render(s) {
     if (!card || !card.isConnected) return;
-    card.innerHTML = `<h2>Phone sync (Health Connect) ${s.paired ? '<span class="pill real"><i></i>Paired</span>' : '<span class="pill">Not paired</span>'}</h2>${body(s)}`;
+    card.innerHTML = `<h2><span class="card-title-ico">${PHONE_ICO}Phone sync</span> ${s.paired ? '<span class="pill real"><i></i>Paired</span>' : '<span class="pill">Not paired</span>'}</h2>${body(s)}`;
     const p = card.querySelector('#hcPair'); if (p) p.onclick = async () => { if (s.paired && !confirm('Pair a different phone? The current phone will stop syncing.')) return; p.disabled = true; try { showCode(await post('/api/hc/pair')); } finally { p.disabled = false; } };
     const sl = card.querySelector('#hcSleepResync'); if (sl) sl.onclick = async () => { sl.disabled = true; try { render(await post('/api/hc/resync', { sleep: true, days: 3 })); } finally { sl.disabled = false; } };
     const hr = card.querySelector('#hcHrResync'); if (hr) hr.onclick = async () => { hr.disabled = true; try { render(await post('/api/hc/resync', { hr: true, days: 14 })); } finally { hr.disabled = false; } };
@@ -65,12 +70,12 @@
 
   window.hcCard = async function (grid) {
     if (!grid) return;
-    card = document.createElement('div'); card.className = 'card hc'; card.innerHTML = '<h2>Phone sync (Health Connect)</h2><p class="calm">Loading…</p>';
+    card = document.createElement('div'); card.className = 'card hc'; card.innerHTML = `<h2><span class="card-title-ico">${PHONE_ICO}Phone sync</span></h2><p class="calm">Loading…</p>`;
     const gh = grid.querySelector('#ghCard');
     const first = grid.firstElementChild;
     const anchor = gh || first;
     grid.insertBefore(card, anchor ? anchor.nextSibling : null);
     try { const r = await fetch('/api/hc/info'); if (r.status === 401) return (location.href = '/login'); render(await r.json()); }
-    catch (err) { card.innerHTML = `<h2>Phone sync (Health Connect)</h2><p class="calm">Couldn't load phone sync status (${e(err.message)}).</p>`; }
+    catch (err) { card.innerHTML = `<h2><span class="card-title-ico">${PHONE_ICO}Phone sync</span></h2><p class="calm">Unavailable (${e(err.message)}).</p>`; }
   };
 })();
