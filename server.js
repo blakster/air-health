@@ -75,33 +75,58 @@ app.use((req, res, next) => {
   return res.redirect('/login');
 });
 app.use(express.static(path.join(__dirname, 'public'), { index: 'index.html' }));
+const googleHealthApi = require('./lib/sources/googleHealthApi');
 app.use(require('./lib/sources/healthConnect').privateRouter()); // phone sync: pairing, status, APK download
-app.use(require('./lib/sources/googleHealthApi').privateRouter()); // Google Health API v4 OAuth + live sync
+app.use(googleHealthApi.privateRouter()); // Google Health API v4 OAuth + live sync
+
+function effectiveSettings(ds) {
+  const st = store.settings();
+  if (!ds.isSample) return st;
+  return {
+    stepGoal: st.stepGoal,
+    sleepGoalMinutes: st.sleepGoalMinutes,
+    displayName: 'there',
+    age: null,
+    sex: '',
+  };
+}
+function effectiveSources(ds) {
+  const list = sources.list();
+  if (!ds.isSample) return list;
+  return list.map((s) => (s.id === 'google-health-api'
+    ? { ...s, note: s.configured ? 'Connected (hidden in sample mode).' : s.note }
+    : s));
+}
 
 app.get('/api/dashboard', (req, res) => {
-  const a = analytics.build(store.active(), store.settings());
-  res.json({ ...a, status: store.status(), coach: coach.status(), sources: sources.list() });
+  const ds = store.active();
+  const a = analytics.build(ds, effectiveSettings(ds));
+  res.json({ ...a, status: store.status(), coach: coach.status(), sources: effectiveSources(ds) });
 });
 app.get('/api/status', (req, res) => res.json({ status: store.status(), coach: coach.status(), sources: sources.list(), settings: store.settings() }));
 app.post('/api/settings', (req, res) => res.json(store.updateSettings(req.body || {})));
 app.post('/api/day-tag', (req, res) => {
   try {
-    const { date, sick, habits } = req.body || {};
-    const tag = store.setDayTag(date, { sick, habits });
-    res.json({ ok: true, date, tag });
+    const { date, sick, habits, expectedDataset, clearGen } = req.body || {};
+    const curDs = store.active().isSample ? 'sample' : 'real';
+    if (expectedDataset && expectedDataset !== curDs) {
+      return res.status(409).json({ error: 'Active dataset changed. Reload before saving check-in.', code: 'DATASET_CONFLICT' });
+    }
+    if (clearGen != null && Number(clearGen) !== store.getClearGeneration()) {
+      return res.status(409).json({ error: 'Data was cleared or reset. Reload before saving check-in.', code: 'DATASET_CONFLICT' });
+    }
+    const tag = store.setDayTag(date, { sick, habits }, { isSample: curDs === 'sample' });
+    res.json({ ok: true, date, tag, dataset: curDs, clearGen: store.getClearGeneration() });
   } catch (e) {
     res.status(400).json({ error: e.message || 'bad_tag' });
   }
 });
 app.get('/api/export.json', (req, res) => {
   const ds = store.active();
-  const st = store.settings();
   const payload = {
     exportedAt: new Date().toISOString(),
     isSample: ds.isSample,
-    settings: ds.isSample
-      ? { stepGoal: st.stepGoal, sleepGoalMinutes: st.sleepGoalMinutes }
-      : st,
+    settings: effectiveSettings(ds),
     days: ds.days,
     sleep: ds.sleep,
     exercises: ds.exercises || [],
@@ -112,8 +137,7 @@ app.get('/api/export.json', (req, res) => {
 });
 app.get('/api/export.csv', (req, res) => {
   const ds = store.active();
-  const st = store.settings();
-  const a = analytics.build(ds, ds.isSample ? { stepGoal: st.stepGoal, sleepGoalMinutes: st.sleepGoalMinutes } : st);
+  const a = analytics.build(ds, effectiveSettings(ds));
   const cols = ['date', 'recovery', 'recovery_src', 'strain', 'acwr', 'steps', 'distance_km', 'calories', 'active_minutes', 'azm', 'resting_hr', 'hrv', 'spo2_avg', 'breathing_rate', 'skin_temp_c', 'vo2_max', 'sleep_minutes', 'sleep_perf', 'sleep_debt', 'sleep_deep', 'sleep_light', 'sleep_rem', 'sleep_wake', 'sleep_score', 'bedtime', 'waketime'];
   const csvEsc = (v) => {
     if (v == null) return '';
@@ -142,6 +166,7 @@ app.post('/api/source', (req, res) => { store.setActive(req.body?.active); res.j
 app.post('/api/clear-real', (req, res) => {
   store.clearReal();
   intraday.clear(store.DATA_DIR);
+  if (googleHealthApi.pauseAutoSync) googleHealthApi.pauseAutoSync();
   fs.rmSync(RAW_DIR, { recursive: true, force: true });
   fs.rmSync(path.join(store.DATA_DIR, 'last-import-manifest.json'), { force: true });
   res.json(store.status());
@@ -189,13 +214,16 @@ function retainRaw(list) {
 const upDir = path.join(os.tmpdir(), 'fitbit-air-uploads');
 fs.mkdirSync(upDir, { recursive: true });
 const upload = multer({ dest: upDir, limits: { fileSize: 4 * 1024 ** 3, files: 20000 } });
-app.post('/api/upload', upload.array('files'), async (req, res) => {
+app.post('/api/upload', (req, _res, next) => { req._uploadClearGen = store.getClearGeneration(); next(); }, upload.array('files'), async (req, res) => {
   const files = req.files || [];
   let rel = req.body?.paths; if (typeof rel === 'string') rel = [rel];
   try {
     if (!files.length) return res.status(400).json({ error: 'No files received' });
     const list = files.map((f, i) => ({ path: f.path, relPath: (rel && rel[i]) || f.originalname }));
     const parsed = await sources.sources['takeout-upload'].importFiles(list, { intradayUtc: process.env.INTRADAY_UTC !== 'false' });
+    if (req._uploadClearGen !== store.getClearGeneration()) {
+      return res.status(409).json({ error: 'Data was cleared while this upload was processing. Upload again to import.', code: 'UPLOAD_STALE' });
+    }
     const n = Object.keys(parsed.days).length;
     if (parsed.manifest) { try { fs.writeFileSync(path.join(store.DATA_DIR, 'last-import-manifest.json'), JSON.stringify({ at: new Date().toISOString(), report: { ...parsed.report, skipped: undefined }, files: parsed.manifest }, null, 1), { mode: 0o600 }); } catch {} delete parsed.manifest; }
     if (n && parsed.intraday) { try { parsed.report.intradaySaved = intraday.save(store.DATA_DIR, parsed.intraday); } catch (e) { console.warn('intraday save failed:', e.message); } }
@@ -268,8 +296,7 @@ app.post('/api/coach/secrets/clear', (req, res) => {
 
 app.post('/api/coach', async (req, res) => {
   const ds = store.active();
-  const st = store.settings();
-  const a = analytics.build(ds, ds.isSample ? { stepGoal: st.stepGoal, sleepGoalMinutes: st.sleepGoalMinutes } : st);
+  const a = analytics.build(ds, effectiveSettings(ds));
   try { res.json(await coach.ask(a, req.body?.messages || [])); }
   catch (e) {
     const code = e.code === 'NOT_CONFIGURED' ? 503 : (e.code === 'TIER_GATE' ? 403 : 502);
@@ -278,8 +305,7 @@ app.post('/api/coach', async (req, res) => {
 });
 app.get('/api/coach/context', (req, res) => {
   const ds = store.active();
-  const st = store.settings();
-  const a = analytics.build(ds, ds.isSample ? { stepGoal: st.stepGoal, sleepGoalMinutes: st.sleepGoalMinutes } : st);
+  const a = analytics.build(ds, effectiveSettings(ds));
   res.type('text/plain').send(coach.buildContext(a, req.query.q || ''));
 });
 
