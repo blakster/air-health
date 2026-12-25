@@ -95,10 +95,13 @@ app.post('/api/day-tag', (req, res) => {
 });
 app.get('/api/export.json', (req, res) => {
   const ds = store.active();
+  const st = store.settings();
   const payload = {
     exportedAt: new Date().toISOString(),
     isSample: ds.isSample,
-    settings: store.settings(),
+    settings: ds.isSample
+      ? { stepGoal: st.stepGoal, sleepGoalMinutes: st.sleepGoalMinutes }
+      : st,
     days: ds.days,
     sleep: ds.sleep,
     exercises: ds.exercises || [],
@@ -108,17 +111,27 @@ app.get('/api/export.json', (req, res) => {
   res.json(payload);
 });
 app.get('/api/export.csv', (req, res) => {
-  const a = analytics.build(store.active(), store.settings());
+  const ds = store.active();
+  const st = store.settings();
+  const a = analytics.build(ds, ds.isSample ? { stepGoal: st.stepGoal, sleepGoalMinutes: st.sleepGoalMinutes } : st);
   const cols = ['date', 'recovery', 'recovery_src', 'strain', 'acwr', 'steps', 'distance_km', 'calories', 'active_minutes', 'azm', 'resting_hr', 'hrv', 'spo2_avg', 'breathing_rate', 'skin_temp_c', 'vo2_max', 'sleep_minutes', 'sleep_perf', 'sleep_debt', 'sleep_deep', 'sleep_light', 'sleep_rem', 'sleep_wake', 'sleep_score', 'bedtime', 'waketime'];
   const csvEsc = (v) => {
     if (v == null) return '';
     const s = String(v);
     return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
+  const fmtHabits = (tag) => {
+    if (!tag || !tag.habits) return '';
+    if (Array.isArray(tag.habits)) return tag.habits.join(';');
+    return Object.entries(tag.habits)
+      .filter(([, v]) => v === true || v === false)
+      .map(([k, v]) => `${k}=${v ? 'yes' : 'no'}`)
+      .join(';');
+  };
   const lines = [cols.concat(['sick', 'habits']).join(',')];
   for (const r of (a.rows || [])) {
     const vals = cols.map((c) => csvEsc(r[c]));
-    vals.push(r.tag && r.tag.sick ? 'true' : '', csvEsc(r.tag && r.tag.habits ? r.tag.habits.join(';') : ''));
+    vals.push(r.tag && r.tag.sick ? 'true' : '', csvEsc(fmtHabits(r.tag)));
     lines.push(vals.join(','));
   }
   res.set('Content-Type', 'text/csv; charset=utf-8');
@@ -126,7 +139,13 @@ app.get('/api/export.csv', (req, res) => {
   res.send(lines.join('\n') + '\n');
 });
 app.post('/api/source', (req, res) => { store.setActive(req.body?.active); res.json(store.status()); });
-app.post('/api/clear-real', (req, res) => { store.clearReal(); intraday.clear(store.DATA_DIR); res.json(store.status()); });
+app.post('/api/clear-real', (req, res) => {
+  store.clearReal();
+  intraday.clear(store.DATA_DIR);
+  fs.rmSync(RAW_DIR, { recursive: true, force: true });
+  fs.rmSync(path.join(store.DATA_DIR, 'last-import-manifest.json'), { force: true });
+  res.json(store.status());
+});
 
 // Intraday heart rate, one file per day, loaded on demand (behind the session check above).
 function intradayDays() {
@@ -248,14 +267,28 @@ app.post('/api/coach/secrets/clear', (req, res) => {
 });
 
 app.post('/api/coach', async (req, res) => {
-  const a = analytics.build(store.active(), store.settings());
+  const ds = store.active();
+  const st = store.settings();
+  const a = analytics.build(ds, ds.isSample ? { stepGoal: st.stepGoal, sleepGoalMinutes: st.sleepGoalMinutes } : st);
   try { res.json(await coach.ask(a, req.body?.messages || [])); }
   catch (e) {
     const code = e.code === 'NOT_CONFIGURED' ? 503 : (e.code === 'TIER_GATE' ? 403 : 502);
     res.status(code).json({ error: e.message, coach: coach.status() });
   }
 });
-app.get('/api/coach/context', (req, res) => { const a = analytics.build(store.active(), store.settings()); res.type('text/plain').send(coach.buildContext(a, req.query.q || '')); });
+app.get('/api/coach/context', (req, res) => {
+  const ds = store.active();
+  const st = store.settings();
+  const a = analytics.build(ds, ds.isSample ? { stepGoal: st.stepGoal, sleepGoalMinutes: st.sleepGoalMinutes } : st);
+  res.type('text/plain').send(coach.buildContext(a, req.query.q || ''));
+});
+
+app.use((err, req, res, next) => {
+  if (err && err.code === 'STORE_CORRUPT') {
+    return res.status(500).json({ error: err.message, code: 'STORE_CORRUPT', backup: err.backup ? path.basename(err.backup) : null });
+  }
+  return next(err);
+});
 
 app.get(/^\/(?!api\/).*/, (req, res) => res.sendFile('public/index.html', { root: __dirname }));
 
