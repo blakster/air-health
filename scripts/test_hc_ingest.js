@@ -201,6 +201,38 @@ const rec = (t, id, s, e, v, o = FB, lm = 1000, extra = {}) => ({ t, id, lm, o, 
   assert.ok((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.sleepResync, 'mismatched at must not clear sleepResync');
   await j(`/api/hc/status?ack=sleepResync&at=${sr1.at}`, { headers: { authorization: `Bearer ${token}` } });
   assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.sleepResync, null, 'exact matching at clears sleepResync');
+
+  // Crash-safe deferred apply: ingest(deferApply: true) persists pendingApply, and flushPendingApply() replays stranded HR into store + intraday.
+  const strandedDay = '2026-10-08';
+  const stranded = hc.ingest({
+    kind: 'changes',
+    records: [rec('HeartRate', 'hrStrand', `${strandedDay}T03:00:00Z`, `${strandedDay}T03:05:00Z`, { hr: [[T(`${strandedDay}T03:00:00Z`), 74], [T(`${strandedDay}T03:02:00Z`), 78]] })],
+    aggregates: [{ date: strandedDay, steps: 4200, distance_m: 3100, kcal_total: 1800, kcal_active: 320, origins: [FB] }],
+  }, { deferApply: true });
+  assert.strictEqual(stranded._changed, true);
+  assert.ok(hc.summary().pendingApplyCount >= 1, 'pendingApply persisted before ACK');
+  // Re-ingesting identical aggregate values must be a no-op (_changed === false).
+  const dupAgg = hc.ingest({
+    kind: 'changes',
+    records: [],
+    aggregates: [{ date: strandedDay, steps: 4200, distance_m: 3100, kcal_total: 1800, kcal_active: 320, origins: [FB] }],
+  }, { deferApply: true });
+  assert.strictEqual(dupAgg._changed, false, 'identical aggregate values must skip rewrite');
+  await hc.flushPendingApply();
+  assert.strictEqual(hc.summary().pendingApplyCount, 0, 'flushPendingApply clears persisted pending list');
+  assert.ok(intraday.get(DATA, strandedDay) && intraday.get(DATA, strandedDay).samples === 2, 'flushPendingApply restored stranded intraday HR');
+  assert.strictEqual(store.active().days[strandedDay].steps, 4200, 'flushPendingApply restored stranded day summary');
+
+  // Targeted HR recovery: POST /api/hc/resync { hr: true, days: 14 } arms hrResync with timestamp `at` and requires exact match to ack.
+  await j('/api/hc/resync', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hr: true, days: 14 }) });
+  const hr1 = (await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.hrResync;
+  assert.ok(hr1 && hr1.days === 14 && hr1.at, 'hrResync armed with timestamp');
+  await j('/api/hc/status?ack=hrResync', { headers: { authorization: `Bearer ${token}` } });
+  assert.ok((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.hrResync, 'missing at must not clear hrResync');
+  await j('/api/hc/status?ack=hrResync&at=1', { headers: { authorization: `Bearer ${token}` } });
+  assert.ok((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.hrResync, 'mismatched at must not clear hrResync');
+  await j(`/api/hc/status?ack=hrResync&at=${hr1.at}`, { headers: { authorization: `Bearer ${token}` } });
+  assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.hrResync, null, 'exact matching at clears hrResync');
   assert.strictEqual((await fetch(base + '/download/AirHealthSync.apk')).status, fs.existsSync(path.join(__dirname, '..', 'dist', 'AirHealthSync.apk')) ? 200 : 404);
   await j('/api/hc/unpair', { method: 'POST' }); assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).status, 401, 'unpair revokes the token');
   srv.close();

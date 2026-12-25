@@ -34,10 +34,18 @@ const files = [
   const next = out.intraday['2026-09-13']; assert.ok(next && next.avg[0] === 65, '18:30Z belongs to 00:00 IST next day');
   assert.strictEqual(out.days[D].hr_samples, 6);
 
-  // file store
+  // file store + unchanged-write skip + richer-coverage preservation
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'ihd-'));
   assert.strictEqual(intraday.save(data, { ...out.intraday, 'bad/../x': day, '2026-13-0': day }), 2, 'only valid dates saved');
-  assert.deepStrictEqual(intraday.list(data), ['2026-09-12', '2026-09-13']);
+  assert.strictEqual(intraday.save(data, { [D]: day }), 0, 'identical re-save skips disk write');
+  const richAvg = new Array(1440).fill(null);
+  for (let i = 0; i < 600; i++) richAvg[i] = 72;
+  const richDay = { ...day, source: 'google-health-api', samples: 6000, avg: richAvg };
+  assert.strictEqual(intraday.save(data, { '2026-09-14': richDay }), 1);
+  const partialOther = { ...day, source: 'Health Connect', samples: 12, avg: Object.assign(new Array(1440).fill(null), { 10: 75 }) };
+  assert.strictEqual(intraday.save(data, { '2026-09-14': partialOther }), 0, 'partial refresh from another source must not clobber richer day');
+  assert.strictEqual(intraday.get(data, '2026-09-14').samples, 6000);
+  assert.deepStrictEqual(intraday.list(data), ['2026-09-12', '2026-09-13', '2026-09-14']);
   assert.strictEqual((fs.statSync(path.join(data, 'intraday')).mode & 0o777), 0o700);
   assert.strictEqual((fs.statSync(path.join(data, 'intraday', `${D}.json`)).mode & 0o777), 0o600);
   assert.deepStrictEqual(intraday.get(data, D).avg[565], 90);
