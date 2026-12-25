@@ -160,7 +160,26 @@ async function test() {
       for (const section of ['today', 'overview', 'sleep', 'activity', 'heart', 'coach', 'data']) {
         await page.click(section === 'data' && width < 1000 ? '#srcpill' : '[data-r=' + section + ']');
         await page.waitForSelector('[data-r=' + section + '][aria-current=page]', { state: 'attached' });
+        if (section === 'today' && width === 1600) {
+          // Verify bespoke Calendar popover opens on desktop click, selects a recorded day, and closes cleanly
+          await page.click('#todayJumpBtn');
+          await page.waitForSelector('.cal-pop:not([hidden])');
+          await page.click('.cal-pop .cal-day:not(:disabled):not(.is-sel)');
+          await page.waitForSelector('.date-tools>a');
+          await page.click('.date-tools>a');
+          await page.waitForSelector('#todayJumpBtn[aria-expanded="false"]');
+        }
         if (section === 'today' && width === 320) {
+          // Verify bespoke Calendar popover opens cleanly on 320px without horizontal overflow
+          await page.click('#todayJumpBtn');
+          await page.waitForSelector('.cal-pop:not([hidden])');
+          const calOverflow = await page.evaluate(() => {
+            const r = document.querySelector('.cal-pop').getBoundingClientRect();
+            return document.documentElement.scrollWidth > innerWidth || r.left < -1 || r.right > innerWidth + 1;
+          });
+          assert.equal(calOverflow, false, 'Calendar popover overflowed 320px viewport');
+          await page.keyboard.press('Escape');
+          await page.waitForSelector('.cal-pop[hidden]', { state: 'attached' });
           // Expand Health Monitor and check internal row bounds at 320px (zero clipping/overflow).
           const hmBtn = await page.$('#hmBtn');
           if (hmBtn && (await hmBtn.getAttribute('aria-expanded')) === 'false') await hmBtn.click();
@@ -218,14 +237,37 @@ async function test() {
         }
         if (section === 'sleep') {
           await page.click('[data-v="14"]');
+          if (width === 320) {
+            await page.click('#plannerWakeBtn');
+            await page.waitForSelector('.time-pop:not([hidden])');
+            const timeOverflow = await page.evaluate(() => {
+              const r = document.querySelector('.time-pop').getBoundingClientRect();
+              return document.documentElement.scrollWidth > innerWidth || r.left < -1 || r.right > innerWidth + 1;
+            });
+            assert.equal(timeOverflow, false, 'Wake time popover overflowed 320px viewport');
+            await page.keyboard.press('Escape');
+            await page.waitForSelector('.time-pop[hidden]', { state: 'attached' });
+          }
           if (width === 1600) {
             const beforeBed = await page.innerText('#plannerBeds .bed-tier.is-peak strong');
+            // Test bespoke wake time popover preset selection
+            await page.click('#plannerWakeBtn');
+            await page.waitForSelector('.time-pop:not([hidden])');
+            await page.click('.time-preset[data-t="06:00"]');
+            await page.waitForSelector('.time-pop[hidden]', { state: 'attached' });
+            assert.equal(await page.inputValue('#plannerWake'), '06:00', 'Wake popover preset must update #plannerWake');
             await page.fill('#plannerWake', '05:30');
             await page.dispatchEvent('#plannerWake', 'input');
             const afterBed = await page.innerText('#plannerBeds .bed-tier.is-peak strong');
             assert.notEqual(afterBed, beforeBed, 'Sleep planner wake-time edit must recompute bedtime');
             await page.click('#plannerReset');
             assert.equal(await page.innerText('#plannerBeds .bed-tier.is-peak strong'), beforeBed, 'Sleep planner reset must restore expected bedtime');
+            // Test interactive chart legend click-to-toggle
+            const legBtn = '.legend button.leg-btn[data-ds="0"]';
+            await page.click(legBtn);
+            assert.equal(await page.getAttribute(legBtn, 'aria-pressed'), 'false', 'Legend button click must toggle dataset visibility');
+            await page.click(legBtn);
+            assert.equal(await page.getAttribute(legBtn, 'aria-pressed'), 'true');
           }
         }
         if (section === 'overview' && width === 1600) {

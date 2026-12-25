@@ -51,7 +51,7 @@ function clearAllChats() {
 const reduceMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
-const C = () => ({ sleep: css('--sleep'), sleepLight: css('--sleep-light'), rem: css('--rem'), wake: css('--wake'), heart: css('--heart'), hrv: css('--hrv'), steps: css('--steps'), recov: css('--recov'), goal: css('--goal'), ink: css('--text'), ground: css('--sheet'), surface: css('--surface'), ink2: css('--ink-2'), ink3: css('--ink-3'), rule: css('--rule'), sheet: css('--sheet'), tipBg: css('--tip-bg'), tipInk: css('--tip-ink'), pos: css('--pos'), neg: css('--neg') });
+const C = () => ({ sleep: css('--sleep'), sleepLight: css('--sleep-light'), rem: css('--rem'), wake: css('--wake'), heart: css('--heart'), hrv: css('--hrv'), steps: css('--steps'), recov: css('--recov'), cal: css('--cal'), barMuted: css('--bar-muted'), goal: css('--goal'), ink: css('--text'), ground: css('--sheet'), surface: css('--surface'), ink2: css('--ink-2'), ink3: css('--ink-3'), rule: css('--rule'), sheet: css('--sheet'), tipBg: css('--tip-bg'), tipInk: css('--tip-ink'), pos: css('--pos'), neg: css('--neg') });
 const alpha = (hex, a) => { const h = hex.replace('#', ''); const n = parseInt(h.length === 3 ? h.split('').map((x) => x + x).join('') : h, 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
 
 // ---------------- ordered dither engine (Bayer 4x4, modeled on dithercn.dev) ----------------
@@ -83,7 +83,8 @@ function colorRgb(val) {
 }
 function ditherPattern(color, tone = 0.16, { cell = 3, variant = 'bayer', bgAlpha = 0 } = {}) {
   const resolved = resolveCssColor(color);
-  const key = `${resolved}|${tone}|${cell}|${variant}|${bgAlpha}`;
+  const qTone = Math.round(tone * 16) / 16;
+  const key = `${resolved}|${qTone}|${cell}|${variant}|${bgAlpha}`;
   if (_ditherCache.has(key)) return _ditherCache.get(key);
   const tile = document.createElement('canvas');
   const size = cell * 4;
@@ -93,7 +94,10 @@ function ditherPattern(color, tone = 0.16, { cell = 3, variant = 'bayer', bgAlph
   g.fillStyle = resolved;
   for (let y = 0; y < 4; y++) {
     for (let x = 0; x < 4; x++) {
-      const hit = variant === 'dots' ? (y % 2 === 0 && (x + y / 2) % 2 === 0) : (tone > bayerAt(x, y));
+      let hit = false;
+      if (variant === 'dots' || variant === 'dotted') hit = (y & 1) === 0 && ((x + (y >> 1)) & 1) === 0;
+      else if (variant === 'hatched') hit = (x + y) % 4 === 3;
+      else hit = qTone > bayerAt(x, y);
       if (hit) g.fillRect(x * cell, y * cell, cell, cell);
     }
   }
@@ -101,21 +105,26 @@ function ditherPattern(color, tone = 0.16, { cell = 3, variant = 'bayer', bgAlph
   _ditherCache.set(key, pat);
   return pat;
 }
-// Global Chart.js bar renderer: exact dithercn BarChart (top-anchored Bayer ramp + 2px solid cap + 2px stack gap).
+// Global Chart.js bar renderer: pattern-cached 120fps dithercn BarChart
+// (4-band ordered Bayer ramp + soft base tint + crisp 2px solid cap + hover spotlight & dim).
 const ditherBarsPlugin = {
   id: 'ditherBars',
   afterDatasetsDraw(ch) {
     const a = ch.chartArea; if (!a) return;
     const g = ch.ctx;
+    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
     const plotH = Math.max(1, a.bottom - a.top);
-    const cell = 3;
+    const activeEls = (ch.tooltip && ch.tooltip.getActiveElements && ch.tooltip.getActiveElements()) || [];
+    const activeIdx = activeEls.length ? activeEls[0].index : -1;
+    const hoverDs = ch._hoverDs != null ? ch._hoverDs : -1;
     g.save();
-    g.beginPath(); g.rect(a.left, a.top, a.right - a.left, a.bottom - a.top); g.clip();
+    g.beginPath(); g.rect(a.left, a.top - 2, a.right - a.left, a.bottom - a.top + 4); g.clip();
     ch.data.datasets.forEach((ds, dsIdx) => {
       if (!ds._dither || !ch.isDatasetVisible(dsIdx)) return;
       const meta = ch.getDatasetMeta(dsIdx);
       if (!meta || meta.type !== 'bar') return;
       const stacked = !!ds.stack;
+      const dsDimmed = hoverDs >= 0 && hoverDs !== dsIdx;
       meta.data.forEach((bar, i) => {
         if (!bar || bar.skip) return;
         const spec = typeof ds._dither === 'function' ? ds._dither(i) : ds._dither;
@@ -129,63 +138,80 @@ const ditherBarsPlugin = {
         const bh = bot - top;
         if (bh < 1) return;
         const left = p.x - p.width / 2;
-        const right = p.x + p.width / 2;
-        const gx0 = Math.floor(left / cell), gx1 = Math.ceil(right / cell);
-        const gy0 = Math.floor(top / cell), gy1 = Math.ceil(bot / cell);
-        const level = spec.level ?? 0.75;
-        const floor = spec.floor ?? 0.125;
-        const fadeH = Math.max(cell * 4, spec.localFade ? bh * 0.9 : plotH * 0.7);
+        const barW = p.width;
+        const cell = barW < 10 ? 2 : 3;
+        const isHovered = activeIdx >= 0 && i === activeIdx && !dsDimmed;
+        const isDimmed = dsDimmed || (activeIdx >= 0 && i !== activeIdx);
+        const level = isHovered ? Math.min(1, (spec.level ?? 0.8) + 0.2) : (spec.level ?? 0.8);
+        const floor = isHovered ? Math.min(0.85, (spec.floor ?? 0.24) + 0.18) : Math.max(0.2, spec.floor ?? 0.24);
         const variant = spec.variant || 'gradient';
 
         g.save();
-        g.beginPath(); g.rect(left, top, right - left, bh); g.clip();
-        g.fillStyle = col;
-        for (let gy = gy0; gy < gy1; gy++) {
-          const dy = Math.max(0, gy * cell - top);
-          const frac = Math.min(1, dy / fadeH);
-          const rowTone = level + (floor - level) * frac;
-          for (let gx = gx0; gx < gx1; gx++) {
-            let on = false;
-            if (variant === 'hatched') on = (gx + gy) % 4 === 3;
-            else if (variant === 'dotted') on = (gy & 1) === 0 && ((gx + (gy >> 1)) & 1) === 0;
-            else on = rowTone > bayerAt(gx, gy);
-            if (on) g.fillRect(gx * cell, gy * cell, cell, cell);
+        g.globalAlpha = isDimmed ? 0.28 : 1;
+        // Subtle solid tint behind Bayer dots so short/narrow bars always keep an unmistakable silhouette
+        g.fillStyle = alpha(col, isHovered ? (isDark ? 0.34 : 0.26) : (variant === 'hatched' ? (isDark ? 0.24 : 0.2) : (isDark ? 0.17 : 0.14)));
+        g.fillRect(left, top, barW, bh);
+
+        if (variant === 'hatched' || variant === 'dotted') {
+          g.fillStyle = ditherPattern(col, level, { cell, variant });
+          g.fillRect(left, top, barW, bh);
+        } else {
+          // 4 quantized dithercn Bayer tone bands using cached CanvasPatterns (phase-locked & 120fps)
+          const bands = 4;
+          const fadeH = Math.max(cell * 4, spec.localFade ? bh : Math.min(bh, plotH * 0.78));
+          const stepH = fadeH / bands;
+          for (let b = 0; b < bands; b++) {
+            const by0 = top + b * stepH;
+            const by1 = b === bands - 1 ? bot : Math.min(bot, top + (b + 1) * stepH);
+            if (by1 <= by0) continue;
+            const tone = level + (floor - level) * (b / (bands - 1));
+            g.fillStyle = ditherPattern(col, tone, { cell });
+            g.fillRect(left, by0, barW, by1 - by0);
           }
         }
-        // Crisp 2px solid top cap (dithercn BarChart signature)
-        g.fillRect(left, top, right - left, Math.min(2, bh));
+        // Crisp solid top cap (dithercn BarChart signature — brighter & 3px on hover)
+        if (isHovered) {
+          g.shadowColor = alpha(col, isDark ? 0.65 : 0.38);
+          g.shadowBlur = isDark ? 10 : 6;
+        }
+        g.fillStyle = col;
+        g.fillRect(left, top, barW, Math.min(isHovered ? 3 : 2, bh));
         g.restore();
       });
     });
     g.restore();
   },
 };
-// dithercn AreaChart: stepped Bayer contour bands hugging under the line + subtle colored bloom.
+// dithercn AreaChart: stepped Bayer contour bands hugging under the line + subtle colored bloom + left-to-right sweep.
 function ditherAreaPlugin({ color, level = 0.625, cell = 3, datasetIndex = 0, intraday = false }) {
   const BANDS = [
-    { depth: 0.05, share: 1.0 },
-    { depth: 0.14, share: 0.78 },
-    { depth: 0.28, share: 0.52 },
-    { depth: 0.50, share: 0.28 },
-    { depth: 1.00, share: 0.12 },
+    { depth: 0.06, share: 1.0 },
+    { depth: 0.16, share: 0.78 },
+    { depth: 0.32, share: 0.52 },
+    { depth: 0.55, share: 0.30 },
+    { depth: 1.00, share: 0.14 },
   ];
   const bandTone = (depthFrac) => {
     for (const b of BANDS) if (depthFrac <= b.depth) return level * b.share;
-    return level * 0.1;
+    return level * 0.12;
   };
   return {
     id: 'ditherArea',
     beforeDatasetsDraw(ch) {
       const { ctx: g, chartArea: a, scales } = ch;
       const meta = ch.getDatasetMeta(datasetIndex);
-      if (!a || !meta || !meta.data || !meta.data.length) return;
+      if (!a || !meta || !meta.data || !meta.data.length || !ch.isDatasetVisible(datasetIndex)) return;
       const col = typeof color === 'function' ? color() : resolveCssColor(color);
       const baseY = a.bottom;
+      const plotW = Math.max(1, a.right - a.left);
       const plotH = Math.max(1, a.bottom - a.top);
+      const prog = ch._areaProg != null ? ch._areaProg : 1;
+      const clipW = plotW * prog;
+      if (clipW < 1) return;
       const gxStart = Math.floor(a.left / cell);
-      const gxEnd = Math.ceil(a.right / cell);
+      const gxEnd = Math.ceil((a.left + clipW) / cell);
       g.save();
-      g.beginPath(); g.rect(a.left, a.top, a.right - a.left, a.bottom - a.top); g.clip();
+      g.beginPath(); g.rect(a.left, a.top, clipW, a.bottom - a.top); g.clip();
       g.fillStyle = col;
       if (intraday) {
         const xScale = scales.x, yScale = scales.y;
@@ -209,7 +235,7 @@ function ditherAreaPlugin({ color, level = 0.625, cell = 3, datasetIndex = 0, in
         for (let i = 0; i < pts.length - 1; i++) {
           const p0 = pts[i], p1 = pts[i + 1];
           if (p0.skip || p1.skip || !Number.isFinite(p0.x) || !Number.isFinite(p1.x)) continue;
-          const x0 = Math.max(a.left, p0.x), x1 = Math.min(a.right, p1.x);
+          const x0 = Math.max(a.left, p0.x), x1 = Math.min(a.left + clipW, p1.x);
           if (x1 <= x0) continue;
           const s0 = Math.floor(x0 / cell), s1 = Math.ceil(x1 / cell);
           const dx = Math.max(1e-4, p1.x - p0.x);
@@ -233,14 +259,16 @@ function ditherAreaPlugin({ color, level = 0.625, cell = 3, datasetIndex = 0, in
       // Subtle colored bloom along the top line (dithercn bloom="low")
       const meta = ch.getDatasetMeta(datasetIndex);
       const a = ch.chartArea;
-      if (!a || !meta || !meta.data || !meta.data.length) return;
+      if (!a || !meta || !meta.data || !meta.data.length || !ch.isDatasetVisible(datasetIndex)) return;
       const col = typeof color === 'function' ? color() : resolveCssColor(color);
       const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+      const prog = ch._areaProg != null ? ch._areaProg : 1;
+      const clipW = Math.max(0, (a.right - a.left) * prog);
       const g = ch.ctx;
       g.save();
-      g.beginPath(); g.rect(a.left, a.top - 4, a.right - a.left, a.bottom - a.top + 8); g.clip();
+      g.beginPath(); g.rect(a.left, a.top - 4, clipW, a.bottom - a.top + 8); g.clip();
       g.strokeStyle = col;
-      g.lineWidth = intraday ? 1.85 : 1.75;
+      g.lineWidth = intraday ? 1.9 : 2;
       g.lineJoin = 'round'; g.lineCap = 'round';
       g.shadowColor = alpha(col, isDark ? 0.55 : 0.3);
       g.shadowBlur = isDark ? 10 : 6;
@@ -595,31 +623,59 @@ async function load() {
 }
 
 // ---------------- charts ----------------
-// Vertical hover guide: a hairline at the active x position.
+// dithercn crosshair guide: crisp dashed vertical line + glowing halo dots on active line datasets.
 const guide = { id: 'guide', afterDatasetsDraw(ch) {
   const a = ch.tooltip && ch.tooltip.getActiveElements && ch.tooltip.getActiveElements();
   if (!a || !a.length || ch.config.type === 'doughnut') return;
   const x = a[0].element.x; const { top, bottom } = ch.chartArea; const g = ch.ctx;
-  g.save(); g.strokeStyle = alpha(C().ink, 0.22); g.lineWidth = 1; g.beginPath(); g.moveTo(Math.round(x) + 0.5, top); g.lineTo(Math.round(x) + 0.5, bottom); g.stroke(); g.restore();
+  const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+  g.save();
+  g.strokeStyle = alpha(C().ink, isDark ? 0.28 : 0.24);
+  g.lineWidth = 1;
+  g.setLineDash([3, 3]);
+  g.beginPath(); g.moveTo(Math.round(x) + 0.5, top); g.lineTo(Math.round(x) + 0.5, bottom); g.stroke();
+  g.setLineDash([]);
+  // Halo dot on each active line point so values pop cleanly under the crosshair
+  for (const act of a) {
+    const ds = ch.data.datasets[act.datasetIndex];
+    if (!ds || ds._aux || AUX.has(ds.label)) continue;
+    const meta = ch.getDatasetMeta(act.datasetIndex);
+    if (!meta || meta.type !== 'line' || !act.element || act.element.skip) continue;
+    const col = resolveCssColor(ds._tip || ds.borderColor);
+    g.fillStyle = alpha(col, isDark ? 0.26 : 0.18);
+    g.beginPath(); g.arc(act.element.x, act.element.y, 8, 0, Math.PI * 2); g.fill();
+    g.fillStyle = col;
+    g.strokeStyle = C().surface;
+    g.lineWidth = 2;
+    g.beginPath(); g.arc(act.element.x, act.element.y, 4, 0, Math.PI * 2); g.fill(); g.stroke();
+  }
+  g.restore();
 } };
 let chartDefaultsSet = false;
 function setChartDefaults() {
   const c = C(); const d = Chart.defaults;
-  d.font.family = '"Instrument Sans","Avenir Next",system-ui,sans-serif'; d.font.size = 11.5; d.color = c.ink3; d.borderColor = alpha(c.ink, 0.07);
-  d.elements.line.borderWidth = 2; d.elements.line.borderCapStyle = 'round'; d.elements.line.borderJoinStyle = 'round';
-  d.elements.point.radius = 0; d.elements.point.hoverRadius = 4; d.elements.point.hoverBorderWidth = 2; d.elements.point.hoverBorderColor = c.sheet;
+  d.font.family = '"Instrument Sans","Avenir Next",system-ui,sans-serif'; d.font.size = 11.5; d.color = c.ink3; d.borderColor = alpha(c.ink, 0.08);
+  d.elements.line.borderWidth = 2.2; d.elements.line.borderCapStyle = 'round'; d.elements.line.borderJoinStyle = 'round';
+  d.elements.point.radius = 0; d.elements.point.hoverRadius = 4; d.elements.point.hoverBorderWidth = 2; d.elements.point.hoverBorderColor = c.surface;
   d.elements.bar.borderRadius = 3; d.elements.bar.borderSkipped = 'start';
-  d.datasets.bar.categoryPercentage = 0.78; d.datasets.bar.barPercentage = 0.92;
+  d.datasets.bar.categoryPercentage = 0.8; d.datasets.bar.barPercentage = 0.9;
   const t = d.plugins.tooltip;
-  Object.assign(t, { backgroundColor: c.tipBg, titleColor: c.tipInk, bodyColor: c.tipInk, padding: { x: 11, y: 9 }, cornerRadius: 8, caretSize: 0, caretPadding: 10,
-    titleFont: { weight: '600', size: 12 }, bodyFont: { size: 12 }, titleMarginBottom: 6, bodySpacing: 4, boxWidth: 8, boxHeight: 8, boxPadding: 5, usePointStyle: true, multiKeyBackground: 'transparent' });
-  t.animation = { duration: 120 };
+  Object.assign(t, { backgroundColor: c.tipBg, titleColor: c.tipInk, bodyColor: c.tipInk, padding: { x: 12, y: 9 }, cornerRadius: 9, caretSize: 0, caretPadding: 12,
+    titleFont: { weight: '600', size: 12 }, bodyFont: { size: 12 }, titleMarginBottom: 6, bodySpacing: 5, boxWidth: 9, boxHeight: 9, boxPadding: 6, usePointStyle: true, multiKeyBackground: 'transparent' });
+  t.animation = { duration: 110, easing: 'easeOutQuart' };
   d.plugins.legend.display = false;
   chartDefaultsSet = true;
 }
 const xScale = (extra = {}) => ({ grid: { display: false }, border: { display: false }, ticks: { maxTicksLimit: 7, maxRotation: 0, autoSkipPadding: 14, padding: 6 }, ...extra });
-const yScale = (extra = {}) => { const { ticks, grid, ...rest } = extra; return { border: { display: false }, grid: { color: alpha(C().ink, 0.07), drawTicks: false, ...(grid || {}) }, ticks: { padding: 8, maxTicksLimit: 5, ...(ticks || {}) }, ...rest }; };
-function destroyCharts() { charts.forEach((c) => c.destroy()); charts = []; IH.chart = null; }
+const yScale = (extra = {}) => { const { ticks, grid, ...rest } = extra; return { border: { display: false }, grid: { color: alpha(C().ink, 0.08), drawTicks: false, ...(grid || {}) }, ticks: { padding: 8, maxTicksLimit: 5, ...(ticks || {}) }, ...rest }; };
+function destroyCharts() {
+  charts.forEach((c) => {
+    if (c._areaRaf) { cancelAnimationFrame(c._areaRaf); c._areaRaf = 0; }
+    c.destroy();
+  });
+  charts = [];
+  IH.chart = null;
+}
 // Reference lines (goal, usual range) don't count as data: a panel with only those shows a quiet empty state.
 const AUX = new Set(['Goal', 'Usual high', 'Usual low']);
 const hasValue = (v) => (Array.isArray(v) ? v.some(hasValue) : v && typeof v === 'object' ? hasValue(v.y) : v != null && Number.isFinite(+v) && v !== '');
@@ -635,25 +691,88 @@ function emptyChart(el, text) {
   if (card) card.querySelectorAll('.legend').forEach((l) => { l.hidden = true; if (l.parentElement !== card && !l.parentElement.matches('h2, h3')) l.parentElement.hidden = true; });
   box.innerHTML = `<p class="nodata">${esc(text || 'No data yet')}</p>`;
 }
+function bindChartLegend(ch, canvasEl) {
+  const card = canvasEl && canvasEl.closest('.card');
+  if (!card) return;
+  const btns = [...card.querySelectorAll('.legend button.leg-btn[data-ds]')];
+  if (!btns.length) return;
+  const canHover = matchMedia('(hover: hover) and (pointer: fine)').matches;
+  btns.forEach((btn) => {
+    const idx = +btn.dataset.ds;
+    if (!Number.isInteger(idx) || idx < 0 || idx >= ch.data.datasets.length) return;
+    if (canHover) {
+      btn.addEventListener('pointerenter', () => {
+        if (!ch.isDatasetVisible(idx)) return;
+        ch._hoverDs = idx;
+        ch.draw();
+      });
+      btn.addEventListener('pointerleave', () => {
+        if (ch._hoverDs === idx) { ch._hoverDs = -1; ch.draw(); }
+      });
+    }
+    btn.addEventListener('click', () => {
+      const nextVis = !ch.isDatasetVisible(idx);
+      ch.setDatasetVisibility(idx, nextVis);
+      btn.classList.toggle('is-off', !nextVis);
+      btn.setAttribute('aria-pressed', String(nextVis));
+      ch._hoverDs = -1;
+      ch.update('none');
+    });
+  });
+}
 function chart(id, cfg) {
   const el = document.getElementById(id); if (!el) return;
   if (!hasChartData(cfg)) { emptyChart(el, cfg._empty); return; }
   if (cfg.type === 'line' && pointCount(cfg) < 2) { emptyChart(el, 'One reading so far. The trend appears after a few more days.'); return; }
   if (!chartDefaultsSet) setChartDefaults();
   const o = cfg.options || {};
-  const duration = reduceMotion() ? 0 : animMode === 'range' ? 180 : 0;
-  cfg.options = Object.assign({ responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false }, animation: { duration, easing: 'easeOutQuart' }, layout: { padding: { top: 4 } } }, o,
+  const isReduced = reduceMotion();
+  const hasBar = cfg.type === 'bar' || (cfg.data && cfg.data.datasets || []).some((d) => d.type === 'bar');
+  const hasArea = (cfg.plugins || []).some((p) => p && p.id === 'ditherArea');
+  const barCount = Math.max(1, (cfg.data && cfg.data.labels && cfg.data.labels.length) || 1);
+  const animCfg = isReduced
+    ? false
+    : (o.animation !== undefined
+      ? o.animation
+      : hasBar
+        ? {
+            duration: animMode === 'range' ? 240 : 320,
+            easing: 'easeOutQuart',
+            delay: (ctx) => (ctx.type === 'data' && ctx.mode === 'default' ? Math.min(180, Math.round(ctx.dataIndex * (180 / barCount))) : 0),
+          }
+        : { duration: animMode === 'range' ? 220 : 300, easing: 'easeOutQuart' });
+  cfg.options = Object.assign({ responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false }, animation: animCfg, layout: { padding: { top: 6 } } }, o,
     { plugins: Object.assign({ legend: { display: false } }, o.plugins || {}) });
   cfg.options.plugins.tooltip = Object.assign({ callbacks: {} }, cfg.options.plugins.tooltip || {});
-  const solid = (it) => { const ds = it.dataset; if (ds._tip) return ds._tip; if (ds.type === 'line' || cfg.type === 'line') return ds.borderColor; return Array.isArray(ds.backgroundColor) ? ds.backgroundColor[it.dataIndex] : ds.backgroundColor; };
+  const solid = (it) => { const ds = it.dataset; if (ds._tip) return typeof ds._tip === 'function' ? ds._tip(it.dataIndex) : ds._tip; if (ds.type === 'line' || cfg.type === 'line') return ds.borderColor; return Array.isArray(ds.backgroundColor) ? ds.backgroundColor[it.dataIndex] : ds.backgroundColor; };
   cfg.options.plugins.tooltip.callbacks = Object.assign({ labelColor: (it) => ({ borderColor: 'transparent', backgroundColor: solid(it), borderWidth: 0, borderRadius: 4 }), title: (items) => (items[0] && items[0].dataIndex != null && cfg._dates ? dLong(cfg._dates[items[0].dataIndex]) : items[0]?.label) }, cfg.options.plugins.tooltip.callbacks);
   cfg.plugins = [ditherBarsPlugin, ...(cfg._noGuide ? [] : [guide]), ...(cfg.plugins || [])];
-  charts.push(new Chart(el, cfg));
+  const ch = new Chart(el, cfg);
+  ch._hoverDs = -1;
+  // Smooth left-to-right Bayer contour sweep for ditherArea charts (dithercn AreaChart signature)
+  if (hasArea && !isReduced) {
+    ch._areaProg = 0;
+    const t0 = performance.now();
+    const sweepDur = 360;
+    const step = (now) => {
+      if (!ch.canvas || !ch.canvas.isConnected) { ch._areaRaf = 0; return; }
+      const raw = Math.min(1, (now - t0) / sweepDur);
+      ch._areaProg = 1 - Math.pow(1 - raw, 3);
+      ch.draw();
+      if (raw < 1) ch._areaRaf = requestAnimationFrame(step);
+      else { ch._areaProg = 1; ch._areaRaf = 0; }
+    };
+    ch._areaRaf = requestAnimationFrame(step);
+  }
+  bindChartLegend(ch, el);
+  charts.push(ch);
 }
 const rows = () => (range ? D.rows.slice(-range) : D.rows);
 const labels = (rs) => rs.map((r) => dShort(r.date));
 const dates = (rs) => rs.map((r) => r.date);
-const legend = (items) => `<span class="legend">${items.map(([kind, color, text]) => `<span><i class="${kind}" style="${kind === 'dash' ? `color:${color}` : `background:${color}`}"></i>${text}</span>`).join('')}</span>`;
+const legend = (items) => `<span class="legend">${items.map(([kind, color, text, dsIdx]) => (dsIdx != null
+  ? `<button type="button" class="leg-btn" data-ds="${dsIdx}" aria-pressed="true" title="Click to toggle · hover to highlight"><i class="${kind}" style="${kind === 'dash' ? `color:${color}` : `background:${color}`}"></i>${text}</button>`
+  : `<span><i class="${kind}" style="${kind === 'dash' ? `color:${color}` : `background:${color}`}"></i>${text}</span>`)).join('')}</span>`;
 
 // ---------------- shared bits ----------------
 function srcPill() {
@@ -1028,7 +1147,7 @@ function stepsDayStrip(row, goal) {
       const h = Math.max(n > 0 ? 5 : 0, (n / peak) * 100);
       const on = i <= nowHour;
       const isPeak = n > 0 && i === peakHr;
-      return `<i class="hr${on ? ' on' : ''}${isPeak ? ' peak' : ''}${isToday && i === nowHour ? ' now' : ''}" data-i="${i}" style="height:${h.toFixed(1)}%" title="${String(i).padStart(2, '0')}:00 · ${fmt(n)} steps"></i>`;
+      return `<i class="hr${on ? ' on' : ''}${isPeak ? ' peak' : ''}${isToday && i === nowHour ? ' now' : ''}" data-i="${i}" style="--i:${i};height:${h.toFixed(1)}%" title="${String(i).padStart(2, '0')}:00 · ${fmt(n)} steps"></i>`;
     }).join('');
     chart = `<figure class="st-day">
       <div class="scrub-host st-plot" data-scrub="steps-day">
@@ -1419,7 +1538,7 @@ function pageToday() {
   view.innerHTML = `<header class="page dayhead">
     <div><h1>${current ? (latest.isCalendar ? 'Today' : 'Latest day') : 'Day summary'}</h1></div>
     <div class="date-tools">${current ? '' : '<a href="#/today">Latest</a>'}
-      <div class="daypick">${dayLink(-1)}<label class="dp-jump" title="Jump to any recorded day"><span class="dp-date">${dLong(date)}, ${dd(date).getUTCFullYear()}</span><input type="date" id="todayJump" value="${esc(date)}" min="${esc(D.range[0])}" max="${esc(D.range[1])}" aria-label="Jump to recorded day"></label>${dayLink(1)}</div>
+      <div class="daypick" id="todayDaypick">${dayLink(-1)}<button type="button" class="dp-jump" id="todayJumpBtn" aria-expanded="false" aria-haspopup="dialog" title="Jump to any recorded day">${CAL_ICO}<span class="dp-date">${dLong(date)}, ${dd(date).getUTCFullYear()}</span>${CHEV_DN}</button>${dayLink(1)}</div>
     </div>
   </header>
   <div class="daily">
@@ -1474,17 +1593,18 @@ function pageToday() {
     panel.hidden = !open;
     hmBtn.setAttribute('aria-expanded', String(open));
   };
-  const jumpIn = $('#todayJump');
-  if (jumpIn) jumpIn.onchange = () => {
-    const wanted = jumpIn.value;
-    if (!wanted || !D.rows.length) return;
-    let target = rowOn(wanted);
-    if (!target) {
-      const wt = Date.parse(wanted);
-      target = D.rows.reduce((best, r) => (Math.abs(Date.parse(r.date) - wt) < Math.abs(Date.parse(best.date) - wt) ? r : best), D.rows[0]);
-    }
-    if (target) location.hash = target.date === latest.date ? '#/today' : `#/today?day=${target.date}`;
-  };
+  const todayPick = $('#todayDaypick');
+  const todayJumpBtn = $('#todayJumpBtn');
+  if (todayPick && todayJumpBtn && D.rows.length) {
+    mountCalendarPopover(todayPick, todayJumpBtn, {
+      selectedDate: date,
+      availableDates: D.rows.map((r) => r.date),
+      latestDate: latest.date,
+      onSelect: (picked) => {
+        location.hash = picked === latest.date ? '#/today' : `#/today?day=${picked}`;
+      },
+    });
+  }
   const getTagQueue = () => {
     let q = tagQueues.get(tagQueueKey);
     if (!q) {
@@ -1646,8 +1766,8 @@ function pageOverview() {
     </div>
   </section>
   <div class="grid split">
-    <div class="card"><h2>Recovery &amp; sleep ${legend([['ln', c.recov, recLabel], ['', alpha(c.sleep, 0.35), 'Asleep']])}</h2><div class="chart"><canvas id="c1"></canvas></div></div>
-    <div class="card"><h2>Resting HR &amp; HRV ${legend([['ln', c.heart, 'RHR bpm'], ['ln', c.hrv, 'HRV ms']])}</h2><div class="chart"><canvas id="c3"></canvas></div></div>
+    <div class="card"><h2>Recovery &amp; sleep ${legend([['ln', c.recov, recLabel, 0], ['', c.sleep, 'Asleep', 1]])}</h2><div class="chart"><canvas id="c1"></canvas></div></div>
+    <div class="card"><h2>Resting HR &amp; HRV ${legend([['ln', c.heart, 'RHR bpm', 0], ['ln', c.hrv, 'HRV ms', 1]])}</h2><div class="chart"><canvas id="c3"></canvas></div></div>
     <div class="card"><h2>What moves Recovery <small>90d next-day · 90% CI</small></h2>
       ${D.impacts && D.impacts.length ? (() => {
         const list = D.impacts.slice(0, 6);
@@ -1682,22 +1802,22 @@ function pageOverview() {
   </div>`;
   const rs = rows();
   chart('c1', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [
-    { type: 'line', label: recLabel, data: rs.map((r) => r.recovery), borderColor: c.recov, backgroundColor: c.recov, tension: 0.35, yAxisID: 'y', borderWidth: 2.25, order: 0 },
-    { label: 'Asleep', data: rs.map((r) => (r.sleep_minutes != null ? +(r.sleep_minutes / 60).toFixed(2) : null)), _tip: c.sleep, backgroundColor: 'transparent', _dither: { color: c.sleep, level: 0.62, floor: 0.1 }, yAxisID: 'y1', order: 1 }] },
+    { type: 'line', label: recLabel, data: rs.map((r) => r.recovery), borderColor: c.recov, backgroundColor: c.recov, tension: 0.35, yAxisID: 'y', borderWidth: 2.4, order: 0 },
+    { label: 'Asleep', data: rs.map((r) => (r.sleep_minutes != null ? +(r.sleep_minutes / 60).toFixed(2) : null)), _tip: c.sleep, backgroundColor: 'transparent', _dither: { color: c.sleep, level: 0.76, floor: 0.24 }, yAxisID: 'y1', order: 1 }] },
     options: { plugins: { tooltip: { callbacks: { label: (x) => (x.dataset.yAxisID === 'y1' ? ` Asleep ${hm(x.raw * 60)}` : ` ${x.dataset.label} ${x.raw ?? '—'}`) } } },
       scales: { y: yScale({ min: 0, max: 100, ticks: { stepSize: 25 } }), y1: yScale({ position: 'right', min: 0, max: 12, grid: { display: false }, ticks: { stepSize: 3, callback: (v) => `${v}h` } }), x: xScale() } } });
   chart('c3', { _empty: s.resting_hr.count ? 'Needs a few more days of band data' : 'No data yet', _dates: dates(rs), type: 'line', data: { labels: labels(rs), datasets: [
-    { label: 'Resting HR', data: rs.map((r) => r.resting_hr_avg7), borderColor: c.heart, backgroundColor: c.heart, tension: 0.35, yAxisID: 'y', borderWidth: 2.25 },
-    { label: 'HRV', data: rs.map((r) => r.hrv_avg7), borderColor: c.hrv, backgroundColor: c.hrv, tension: 0.35, yAxisID: 'y1', borderWidth: 2.25 }] },
+    { label: 'Resting HR', data: rs.map((r) => r.resting_hr_avg7), borderColor: c.heart, backgroundColor: c.heart, tension: 0.35, yAxisID: 'y', borderWidth: 2.4 },
+    { label: 'HRV', data: rs.map((r) => r.hrv_avg7), borderColor: c.hrv, backgroundColor: c.hrv, tension: 0.35, yAxisID: 'y1', borderWidth: 2.4 }] },
     options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${x.dataset.label} ${fmt(x.raw, 1)} ${x.datasetIndex ? 'ms' : 'bpm'}` } } },
       scales: { y: yScale({ grace: '8%', ticks: { callback: (v) => fmt(v, 0) } }), y1: yScale({ position: 'right', grace: '8%', grid: { display: false }, ticks: { callback: (v) => fmt(v, 0) } }), x: xScale() } } });
 }
 function stepsChart(id, rs) {
   const c = C(); const goal = D.settings.stepGoal;
   chart(id, { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [
-    { type: 'line', label: '7-day avg', data: rs.map((r) => r.steps_avg7), borderColor: c.ink, backgroundColor: c.ink, borderWidth: 1.75, tension: 0.35, order: 0 },
+    { type: 'line', label: '7-day avg', data: rs.map((r) => r.steps_avg7), borderColor: c.ink, backgroundColor: c.ink, borderWidth: 1.85, tension: 0.35, order: 0 },
     { type: 'line', label: 'Goal', data: rs.map(() => goal), borderColor: alpha(c.goal, 0.45), borderDash: [3, 4], borderWidth: 1.25, pointHoverRadius: 0, order: 1 },
-    { label: 'Steps', _tip: c.steps, data: rs.map((r) => r.steps), backgroundColor: 'transparent', _dither: (i) => (rs[i].steps >= goal ? { color: c.steps, level: 1, floor: 0.42 } : { color: c.steps, level: 0.52, floor: 0.125 }), order: 2 }] },
+    { label: 'Steps', _tip: (i) => (rs[i] && rs[i].steps >= goal ? c.steps : c.barMuted), data: rs.map((r) => r.steps), backgroundColor: 'transparent', _dither: (i) => (rs[i].steps >= goal ? { color: c.steps, level: 1, floor: 0.44 } : { color: c.barMuted, level: 0.68, floor: 0.24 }), order: 2 }] },
     options: { plugins: { tooltip: { filter: (x) => x.dataset.label !== 'Goal', callbacks: { label: (x) => ` ${x.dataset.label} ${fmt(x.raw)}` } } },
       scales: { x: xScale(), y: yScale({ beginAtZero: true, ticks: { callback: (v) => compact(v) } }) } } });
 }
@@ -1757,7 +1877,7 @@ function pageSleep() {
     ${readout(rec && rec.recovery_src === 'readiness' ? 'Readiness today' : 'Recovery (estimate)', c.recov, rec ? rec.recovery : '—', 'of 100', rec ? (rec.readiness_state ? `State <b>${esc(rec.readiness_state)}</b>` : 'HRV, resting HR and sleep against baseline') : '', spark(tail('recovery', 30), c.recov))}
   </div></section>
   <div class="grid g2">
-    ${sp ? `<div class="card full"><h2>Tonight’s sleep planner <span class="planner-ctl"><label for="plannerWake">Wake</label><input type="time" id="plannerWake" value="${esc(activeWake)}" aria-label="Target wake time"><button type="button" class="planner-reset" id="plannerReset"${customWake ? '' : ' hidden'}>Reset (${esc(sp.expectedWake)})</button><small>${sp.efficiencyPct}% avg efficiency</small></span></h2>
+    ${sp ? `<div class="card full"><h2>Tonight’s sleep planner <span class="planner-ctl" id="plannerCtl"><label for="plannerWake">Wake</label><span class="time-pill"><input type="time" id="plannerWake" value="${esc(activeWake)}" aria-label="Target wake time"><button type="button" class="time-pop-btn" id="plannerWakeBtn" aria-expanded="false" aria-haspopup="dialog" aria-label="Choose target wake time">${CHEV_DN}</button></span><button type="button" class="planner-reset" id="plannerReset"${customWake ? '' : ' hidden'}>Reset (${esc(sp.expectedWake)})</button><small>${sp.efficiencyPct}% avg efficiency</small></span></h2>
       <div class="planner-grid">
         <div class="planner-meta">
           <div><span>Tonight’s need</span><strong>${hm(sp.tonightNeedMin)}</strong><small>Base ${hm(sp.baseNeedMin)}${sp.debtMin ? ` + debt` : ''}${sp.strainExtraMin ? ` + ${sp.strainExtraMin}m strain` : ''}</small></div>
@@ -1766,15 +1886,15 @@ function pageSleep() {
         <div class="planner-beds" id="plannerBeds">${bedTiersHtml(plannerTargets)}</div>
       </div>
     </div>` : ''}
-    <div class="card full"><h2>${hasStages ? 'Sleep stages per night' : 'Sleep duration'} ${hasStages ? legend([['', c.sleep, 'Deep'], ['', c.sleepLight, 'Light'], ['', c.rem, 'REM'], ['', c.wake, 'Awake'], ['dash', c.goal, 'Goal']]) : ''}</h2><div class="chart lg"><canvas id="s1"></canvas></div></div>
+    <div class="card full"><h2>${hasStages ? 'Sleep stages per night' : 'Sleep duration'} ${hasStages ? legend([['', c.sleep, 'Deep', 0], ['', c.sleepLight, 'Light', 1], ['', c.rem, 'REM', 2], ['', c.wake, 'Awake', 3], ['dash', c.goal, 'Goal']]) : ''}</h2><div class="chart lg"><canvas id="s1"></canvas></div></div>
     <div class="card"><h2>Bed &amp; wake <small>Target ±30m</small></h2><div class="chart"><canvas id="s2"></canvas></div></div>
     <div class="card"><h2>Stage mix <small>14-night avg</small></h2>${hasStages ? `<div class="ring"><canvas class="dither-donut" id="s4" width="42" height="42" role="img" aria-label="Sleep stage mix" data-slices='${JSON.stringify([{ v: st.sleep_deep || 0, color: c.sleep, fill: 'gradient' }, { v: st.sleep_light || 0, color: c.sleepLight, fill: 'dotted' }, { v: st.sleep_rem || 0, color: c.rem, fill: 'hatched' }, { v: st.sleep_wake || 0, color: c.wake, fill: 'gradient' }])}'></canvas><dl>
       <dt><i style="background:${c.sleep}"></i>Deep</dt><dd>${hm(st.sleep_deep)}</dd><dd class="p">${Math.round(st.sleep_deep / tot * 100)}%</dd>
       <dt><i style="background:${c.sleepLight}"></i>Light</dt><dd>${hm(st.sleep_light)}</dd><dd class="p">${Math.round(st.sleep_light / tot * 100)}%</dd>
       <dt><i style="background:${c.rem}"></i>REM</dt><dd>${hm(st.sleep_rem)}</dd><dd class="p">${Math.round(st.sleep_rem / tot * 100)}%</dd>
       <dt><i style="background:${c.wake}"></i>Awake</dt><dd>${hm(st.sleep_wake)}</dd><dd class="p"></dd></dl></div>` : '<p class="calm">No stage data.</p>'}</div>
-    <div class="card"><h2>${recName} ${legend([['', c.recov, '70+'], ['', alpha(c.recov, 0.55), '45–69'], ['', alpha(c.recov, 0.25), '<45']])}</h2><div class="chart"><canvas id="s3"></canvas></div></div>
-    <div class="card"><h2>${ssTitle} ${hasSleepScore ? legend([['ln', c.sleep, 'Nightly'], ['ln', c.ink, '7-day average']]) : ''}</h2>${hasSleepScore ? '<div class="chart"><canvas id="s5"></canvas></div>' : '<p class="calm">No sleep nights logged yet.</p>'}</div>
+    <div class="card"><h2>${recName} ${legend([['', c.pos, '70+'], ['', c.recov, '45–69'], ['', c.heart, '<45']])}</h2><div class="chart"><canvas id="s3"></canvas></div></div>
+    <div class="card"><h2>${ssTitle} ${hasSleepScore ? legend([['ln', c.sleep, 'Nightly', 0], ['ln', c.ink, '7-day average', 1]]) : ''}</h2>${hasSleepScore ? '<div class="chart"><canvas id="s5"></canvas></div>' : '<p class="calm">No sleep nights logged yet.</p>'}</div>
     <div class="card full"><h2>Recent nights ${nights.length > 7 ? `<button type="button" class="btn ghost why-btn" id="nightsMore" aria-expanded="false">Show all ${nights.length}</button>` : ''}</h2>${nights.length ? `<div class="tablewrap"><table><thead><tr><th>Night ending</th><th class="num">Bed</th><th class="num">Wake</th><th class="num">Asleep</th><th class="num">Deep</th><th class="num">REM</th><th class="num">Awake</th><th class="num">${ss.isEstimate ? 'Score (est.)' : 'Score'}</th><th class="num">Readiness</th></tr></thead><tbody>
       ${nights.map((r, i) => `<tr class="is-link${i >= 7 ? ' night-extra' : ''}" data-href="#/today?day=${esc(r.date)}"${i >= 7 ? ' hidden' : ''}><td><a class="row-date" href="#/today?day=${esc(r.date)}">${dLong(r.date)}</a></td><td class="num">${clock(r.bed_clock)}</td><td class="num">${clock(r.wake_clock)}</td><td class="num">${hm(r.sleep_minutes)}</td><td class="num">${r.sleep_deep != null ? r.sleep_deep + ' min' : '—'}</td><td class="num">${r.sleep_rem != null ? r.sleep_rem + ' min' : '—'}</td><td class="num">${r.sleep_wake != null ? r.sleep_wake + ' min' : '—'}</td><td class="num"${r.sleep_score_src === 'estimate' ? ' title="Estimated from duration, efficiency, stages &amp; timing"' : ''}>${r.sleep_score_val ?? '—'}</td><td class="num">${r.readiness ?? '—'}</td></tr>`).join('')}</tbody></table></div>` : `<p class="calm">No nights tracked in the last two weeks.${lastNight ? ` The last sleep on record ends ${dLong(lastNight.date)}.` : ''} Wear the band to bed to fill this in.</p>`}</div>
   </div>`;
@@ -1796,6 +1916,9 @@ function pageSleep() {
     wakeIn.addEventListener('input', () => { if (parseHHMM(wakeIn.value) != null) applyWake(wakeIn.value); });
     wakeIn.addEventListener('change', () => { if (parseHHMM(wakeIn.value) != null) applyWake(wakeIn.value); });
     if (wakeReset) wakeReset.onclick = () => { wakeIn.value = sp.expectedWake; applyWake(sp.expectedWake, true); };
+    mountTimePopover($('#plannerCtl'), $('#plannerWakeBtn'), wakeIn, {
+      onPick: (t) => { wakeIn.value = t; applyWake(t); },
+    });
   }
   const nightsMore = $('#nightsMore');
   if (nightsMore) nightsMore.onclick = () => {
@@ -1807,18 +1930,19 @@ function pageSleep() {
   };
   const h = (k) => rs.map((r) => (r[k] != null ? +(r[k] / 60).toFixed(2) : null));
   chart('s1', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: hasStages ? [
-    { label: 'Deep', _tip: c.sleep, data: h('sleep_deep'), backgroundColor: 'transparent', _dither: { color: c.sleep, level: 0.9, floor: 0.45, localFade: true }, stack: 's' },
-    { label: 'Light', _tip: c.sleepLight, data: h('sleep_light'), backgroundColor: 'transparent', _dither: { color: c.sleepLight, variant: 'dotted' }, stack: 's' },
-    { label: 'REM', _tip: c.rem, data: h('sleep_rem'), backgroundColor: 'transparent', _dither: { color: c.rem, variant: 'hatched' }, stack: 's' },
-    { label: 'Awake', _tip: c.wake, data: h('sleep_wake'), backgroundColor: 'transparent', _dither: { color: c.wake, level: 0.55, floor: 0.25, localFade: true }, stack: 's' },
+    { label: 'Deep', _tip: c.sleep, data: h('sleep_deep'), backgroundColor: 'transparent', _dither: { color: c.sleep, level: 0.94, floor: 0.5, localFade: true }, stack: 's' },
+    { label: 'Light', _tip: c.sleepLight, data: h('sleep_light'), backgroundColor: 'transparent', _dither: { color: c.sleepLight, level: 0.78, floor: 0.36, localFade: true }, stack: 's' },
+    { label: 'REM', _tip: c.rem, data: h('sleep_rem'), backgroundColor: 'transparent', _dither: { color: c.rem, variant: 'hatched', level: 0.9 }, stack: 's' },
+    { label: 'Awake', _tip: c.wake, data: h('sleep_wake'), backgroundColor: 'transparent', _dither: { color: c.wake, level: 0.92, floor: 0.48, localFade: true }, stack: 's' },
     { type: 'line', label: 'Goal', data: rs.map(() => D.settings.sleepGoalMinutes / 60), borderColor: alpha(c.goal, 0.5), borderDash: [3, 4], borderWidth: 1.25, pointHoverRadius: 0 }]
-    : [{ label: 'Asleep', _tip: c.sleep, data: h('sleep_minutes'), backgroundColor: 'transparent', _dither: { color: c.sleep, level: 0.85, floor: 0.15 } }] },
+    : [{ label: 'Asleep', _tip: c.sleep, data: h('sleep_minutes'), backgroundColor: 'transparent', _dither: { color: c.sleep, level: 0.85, floor: 0.24 } }] },
     options: { plugins: { tooltip: { filter: (x) => x.dataset.label !== 'Goal', callbacks: { label: (x) => ` ${x.dataset.label} ${hm(x.raw * 60)}` } } }, scales: { x: xScale({ stacked: true, ticks: { maxTicksLimit: 10, maxRotation: 0, autoSkipPadding: 14, padding: 6 } }), y: yScale({ stacked: true, ticks: { stepSize: 2, callback: (v) => `${v}h` } }) } } });
   const bc = rs.map((r) => r.bed_clock).filter((v) => v != null), wc = rs.map((r) => r.wake_clock).filter((v) => v != null);
   const yMin = bc.length ? Math.floor((Math.min(...bc) - 30) / 60) * 60 : 600, yMax = wc.length ? Math.ceil((Math.max(...wc) + 30) / 60) * 60 : 1200;
-  chart('s2', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [{ label: 'In bed', _tip: c.sleep, data: rs.map((r) => (r.bed_clock != null && r.wake_clock != null ? [r.bed_clock, r.wake_clock] : null)), backgroundColor: 'transparent', _dither: { color: c.sleep, level: 0.85, floor: 0.22, localFade: true }, borderSkipped: false }] },
+  chart('s2', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [{ label: 'In bed', _tip: c.sleep, data: rs.map((r) => (r.bed_clock != null && r.wake_clock != null ? [r.bed_clock, r.wake_clock] : null)), backgroundColor: 'transparent', _dither: { color: c.sleep, level: 0.85, floor: 0.28, localFade: true }, borderSkipped: false }] },
     options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${clock(x.raw[0])} to ${clock(x.raw[1])}` } } }, scales: { x: xScale(), y: yScale({ reverse: true, min: yMin, max: yMax, ticks: { stepSize: 120, callback: (v) => clock(v) } }) } } });
-  chart('s3', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [{ label: recName, _tip: c.recov, data: rs.map((r) => r.recovery), backgroundColor: 'transparent', _dither: (i) => { const v = rs[i].recovery; return v >= 70 ? { color: c.recov, level: 0.96, floor: 0.35 } : v >= 45 ? { color: c.recov, level: 0.62, floor: 0.16 } : { color: c.recov, level: 0.32, floor: 0.1 }; } }] },
+  const recTierColor = (v) => (v >= 70 ? c.pos : v >= 45 ? c.recov : c.heart);
+  chart('s3', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [{ label: recName, _tip: (i) => recTierColor(rs[i] && rs[i].recovery), data: rs.map((r) => r.recovery), backgroundColor: 'transparent', _dither: (i) => { const v = rs[i].recovery; return v >= 70 ? { color: c.pos, level: 0.94, floor: 0.34 } : v >= 45 ? { color: c.recov, level: 0.86, floor: 0.3 } : { color: c.heart, level: 0.88, floor: 0.32 }; } }] },
     options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${x.dataset.label} ${x.raw ?? '—'}` } } }, scales: { y: yScale({ min: 0, max: 100, ticks: { stepSize: 25 } }), x: xScale() } } });
   if (hasSleepScore) chart('s5', { _dates: dates(rs), type: 'line', data: { labels: labels(rs), datasets: [{ label: ss.isEstimate ? 'Score (est.)' : 'Score', data: rs.map((r) => r.sleep_score_val), borderColor: c.sleep, backgroundColor: 'transparent', fill: false, tension: 0.35, borderWidth: 1.75 }, { label: '7-day avg', data: rs.map((r) => r.sleep_score_val_avg7), borderColor: c.ink, backgroundColor: c.ink, borderWidth: 1.5, tension: 0.35 }] },
     options: { plugins: { tooltip: { callbacks: { label: (x) => { const row = rs[x.dataIndex]; const est = x.datasetIndex === 0 && row && row.sleep_score_src === 'estimate' && !ss.isEstimate ? ' (est.)' : ''; return ` ${x.dataset.label} ${fmt(x.raw, 0)}${est}`; } } } }, scales: { y: yScale({ suggestedMin: 50, max: 100 }), x: xScale() } },
@@ -1837,9 +1961,9 @@ function pageActivity() {
     ${readout('Calories, 7-day average', c.ink3, fmt(s.calories.avg7), D.available.calories ? 'kcal' : '', D.available.calories ? delta(s.calories.avg7, s.calories.prev7, '', true) : 'Not in this data', D.available.calories ? spark(tail('calories', 30), c.ink3) : '')}
   </div></section>
   <div class="grid g2">
-    <div class="card full"><h2>Daily steps ${legend([['', c.steps, `Goal met (${fmt(D.settings.stepGoal)})`], ['', alpha(c.steps, 0.35), 'Under goal'], ['ln', c.ink, '7-day average'], ['dash', c.goal, 'Goal']])}</h2><div class="chart lg"><canvas id="a1"></canvas></div></div>
-    <div class="card"><h2>Day strain ${(() => { const lr = D.rows[D.rows.length - 1]; return lr && lr.acwr != null ? `<span class="pill ${lr.acwr <= 1.3 && lr.acwr >= 0.8 ? 'real' : 'sample'}"><i></i>ACWR ${fmt(lr.acwr, 2)} · ${esc(lr.acwr_band)}</span>` : '<small>0–21 scale</small>'; })()}</h2><div class="chart"><canvas id="a5"></canvas></div></div>
-    <div class="card"><h2>Active minutes ${legend([['', c.steps, 'Very'], ['', alpha(c.steps, 0.4), 'Fairly']])}</h2><div class="chart"><canvas id="a2"></canvas></div></div>
+    <div class="card full"><h2>Daily steps ${legend([['', c.steps, `Goal met (${fmt(D.settings.stepGoal)})`], ['', c.barMuted, 'Under goal'], ['ln', c.ink, '7-day average', 0], ['dash', c.goal, 'Goal']])}</h2><div class="chart lg"><canvas id="a1"></canvas></div></div>
+    <div class="card"><h2>Day strain <span class="row" style="gap:8px">${legend([['', c.sleepLight, '<9'], ['', c.recov, '9–14'], ['', c.heart, '14+']])}${(() => { const lr = D.rows[D.rows.length - 1]; return lr && lr.acwr != null ? `<span class="pill ${lr.acwr <= 1.3 && lr.acwr >= 0.8 ? 'real' : 'sample'}"><i></i>ACWR ${fmt(lr.acwr, 2)} · ${esc(lr.acwr_band)}</span>` : ''; })()}</span></h2><div class="chart"><canvas id="a5"></canvas></div></div>
+    <div class="card"><h2>Active minutes ${legend([['', c.recov, 'Very', 0], ['', c.steps, 'Fairly', 1]])}</h2><div class="chart"><canvas id="a2"></canvas></div></div>
     <div class="card"><h2>Weekly averages <small>Steps per day</small></h2><div class="chart sm"><canvas id="a3"></canvas></div></div>
     <div class="card"><h2>Calories burned</h2>${D.available.calories ? '<div class="chart sm"><canvas id="a4"></canvas></div>' : '<p class="calm">Calories are not in this data.</p>'}</div>
     ${workouts.length ? `<div class="card"><h2>Recent workouts <span class="row" style="gap:8px"><small>${plural(workouts.length, 'session')} logged</small>${workouts.length > 8 ? `<button type="button" class="btn ghost why-btn" id="workoutsMore" aria-expanded="false">Show all ${workouts.length}</button>` : ''}</span></h2><div class="tablewrap"><table><thead><tr><th>Date</th><th>Activity</th><th class="num">Duration</th><th class="num">Distance</th><th class="num">Calories</th></tr></thead><tbody>
@@ -1857,16 +1981,17 @@ function pageActivity() {
   };
   stepsChart('a1', rs);
   chart('a2', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [
-    { label: 'Very active', _tip: c.steps, data: rs.map((r) => r.very_active_minutes ?? r.active_minutes), backgroundColor: 'transparent', _dither: { color: c.steps, level: 0.92, floor: 0.36, localFade: true }, stack: 'a' },
-    { label: 'Fairly active', data: rs.map((r) => r.fairly_active_minutes), _tip: alpha(c.steps, 0.6), backgroundColor: 'transparent', _dither: { color: c.steps, variant: 'dotted' }, stack: 'a' }] },
+    { label: 'Very active', _tip: c.recov, data: rs.map((r) => r.very_active_minutes ?? r.active_minutes), backgroundColor: 'transparent', _dither: { color: c.recov, level: 0.94, floor: 0.4, localFade: true }, stack: 'a' },
+    { label: 'Fairly active', data: rs.map((r) => r.fairly_active_minutes), _tip: c.steps, backgroundColor: 'transparent', _dither: { color: c.steps, level: 0.78, floor: 0.3, localFade: true }, stack: 'a' }] },
     options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${x.dataset.label} ${fmt(x.raw)} min` } } }, scales: { x: xScale({ stacked: true }), y: yScale({ stacked: true, beginAtZero: true }) } } });
   const wk = D.weekly.slice(range ? -Math.ceil(range / 7) - 1 : 0);
-  chart('a3', { type: 'bar', data: { labels: wk.map((w) => dShort(w.week)), datasets: [{ label: 'Average steps', _tip: c.steps, data: wk.map((w) => w.steps), backgroundColor: 'transparent', _dither: (i) => (i === wk.length - 1 ? { color: c.steps, level: 1, floor: 0.52 } : { color: c.steps, level: 0.75, floor: 0.125 }) }] },
+  chart('a3', { type: 'bar', data: { labels: wk.map((w) => dShort(w.week)), datasets: [{ label: 'Average steps', _tip: (i) => (i === wk.length - 1 ? c.steps : c.barMuted), data: wk.map((w) => w.steps), backgroundColor: 'transparent', _dither: (i) => (i === wk.length - 1 ? { color: c.steps, level: 1, floor: 0.48 } : { color: c.barMuted, level: 0.72, floor: 0.26 }) }] },
     options: { plugins: { tooltip: { callbacks: { title: (i) => `Week of ${i[0].label}`, label: (x) => ` ${fmt(x.raw)} steps a day` } } }, scales: { x: xScale(), y: yScale({ beginAtZero: true, ticks: { callback: (v) => compact(v) } }) } } });
-  if (D.available.calories) chart('a4', { _dates: dates(rs), type: 'line', data: { labels: labels(rs), datasets: [{ label: 'Calories', data: rs.map((r) => r.calories), borderColor: c.ink2, backgroundColor: 'transparent', fill: false, tension: 0.35, borderWidth: 1.75 }] },
+  if (D.available.calories) chart('a4', { _dates: dates(rs), type: 'line', data: { labels: labels(rs), datasets: [{ label: 'Calories', data: rs.map((r) => r.calories), borderColor: c.cal, backgroundColor: 'transparent', fill: false, tension: 0.35, borderWidth: 2 }] },
     options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${fmt(x.raw)} kcal` } } }, scales: { x: xScale(), y: yScale({ ticks: { callback: (v) => compact(v) } }) } },
-    plugins: [ditherAreaPlugin({ color: () => C().ink3, level: 0.45, cell: 3 })] });
-  chart('a5', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [{ label: 'Day strain', _tip: c.recov, data: rs.map((r) => r.strain), backgroundColor: 'transparent', _dither: (i) => { const v = rs[i].strain || 0; return v >= 14 ? { color: c.heart, level: 0.96, floor: 0.36 } : v >= 9 ? { color: c.recov, level: 0.78, floor: 0.2 } : { color: c.steps, level: 0.52, floor: 0.14 }; } }] },
+    plugins: [ditherAreaPlugin({ color: () => C().cal, level: 0.56, cell: 3 })] });
+  const strainTierColor = (v) => (v >= 14 ? c.heart : v >= 9 ? c.recov : c.sleepLight);
+  chart('a5', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [{ label: 'Day strain', _tip: (i) => strainTierColor((rs[i] && rs[i].strain) || 0), data: rs.map((r) => r.strain), backgroundColor: 'transparent', _dither: (i) => { const v = rs[i].strain || 0; return v >= 14 ? { color: c.heart, level: 0.96, floor: 0.36 } : v >= 9 ? { color: c.recov, level: 0.86, floor: 0.3 } : { color: c.sleepLight, level: 0.76, floor: 0.26 }; } }] },
     options: { plugins: { tooltip: { callbacks: { label: (x) => ` Strain ${fmt(x.raw, 1)} / 21` } } }, scales: { x: xScale(), y: yScale({ min: 0, max: 21, ticks: { stepSize: 7 } }) } } });
 }
 
@@ -1887,7 +2012,7 @@ function pageHeart() {
     <div class="card"><h2>HRV (RMSSD) ${legend([['ln', c.hrv, '7d avg'], ['', alpha(c.hrv, 0.15), 'Usual band']])}</h2><div class="chart"><canvas id="h2"></canvas></div></div>
     <div class="card"><h2>Notable deviations <small>${hrFlags.length ? `${hrFlags.length} vs 30d baseline` : 'Steady'}</small></h2>
       ${flagList(hrFlags.slice(-6).reverse(), 'No notable deviations from your baseline.')}</div>
-    <div class="card"><h2>${D.available.spo2_avg ? 'SpO₂ &amp; breathing' : 'All-day heart rate'} ${D.available.spo2_avg ? legend([['ln', c.recov, 'SpO₂ %'], ['ln', c.ink3, 'Breaths/m']]) : legend([['ln', c.heart, 'Daily avg'], ['', alpha(c.heart, 0.25), 'Low–high']])}</h2><div class="chart"><canvas id="h3"></canvas></div></div>
+    <div class="card"><h2>${D.available.spo2_avg ? 'SpO₂ &amp; breathing' : 'All-day heart rate'} ${D.available.spo2_avg ? legend([['ln', c.sleepLight, 'SpO₂ %', 0], ['ln', c.rem, 'Breaths/m', 1]]) : legend([['ln', c.heart, 'Daily avg', 0], ['', alpha(c.heart, 0.32), 'Low–high', 1]])}</h2><div class="chart"><canvas id="h3"></canvas></div></div>
   </div>`;
   initIntraday();
   const band = (k, color) => [
@@ -1902,7 +2027,7 @@ function pageHeart() {
     options: { plugins: { tooltip: { filter: (x) => x.datasetIndex >= 2, callbacks: { label: (x) => ` ${x.dataset.label} ${fmt(x.raw, 1)} ${unit}`, afterBody: (items) => (items[0] && fl.has(rs[items[0].dataIndex].date) ? 'Flagged: outside your usual range' : '') } } },
       scales: { x: xScale(), y: yScale({ grace: '6%', ticks: { callback: (v) => fmt(v, 0) } }) } } }); };
   line('h1', 'resting_hr', c.heart, 'bpm'); line('h2', 'hrv', c.hrv, 'ms');
-  if (D.available.spo2_avg) chart('h3', { _dates: dates(rs), type: 'line', data: { labels: labels(rs), datasets: [{ label: 'SpO₂', data: rs.map((r) => r.spo2_avg), borderColor: c.recov, backgroundColor: c.recov, tension: 0.3, yAxisID: 'y' }, { label: 'Breathing', data: rs.map((r) => r.breathing_rate), borderColor: c.ink3, backgroundColor: c.ink3, tension: 0.3, yAxisID: 'y1', borderWidth: 1.5 }] },
+  if (D.available.spo2_avg) chart('h3', { _dates: dates(rs), type: 'line', data: { labels: labels(rs), datasets: [{ label: 'SpO₂', data: rs.map((r) => r.spo2_avg), borderColor: c.sleepLight, backgroundColor: c.sleepLight, tension: 0.3, yAxisID: 'y', borderWidth: 2.2 }, { label: 'Breathing', data: rs.map((r) => r.breathing_rate), borderColor: c.rem, backgroundColor: c.rem, tension: 0.3, yAxisID: 'y1', borderWidth: 2 }] },
     options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${x.dataset.label} ${fmt(x.raw, 1)}${x.datasetIndex ? ' per min' : '%'}` } } }, scales: { y: yScale({ suggestedMin: 92, suggestedMax: 100 }), y1: yScale({ position: 'right', grid: { display: false } }), x: xScale() } } });
   else chart('h3', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [
     { type: 'line', label: 'Average', data: rs.map((r) => r.hr_avg), borderColor: c.heart, backgroundColor: c.heart, tension: 0.3, borderWidth: 2, pointRadius: 3, order: 0 },
@@ -1917,7 +2042,7 @@ const ZONE_NAME = { LIGHT: 'Light', MODERATE: 'Moderate', VIGOROUS: 'Vigorous', 
 function intradayCard() {
   return `<section class="card ih" id="ih" aria-labelledby="ihTitle" aria-busy="true">
     <div class="ih-head"><h2 id="ihTitle">Heart rate through the day <small id="ihSub">Loading…</small></h2>
-      <div class="daypick" id="ihPick" hidden><button type="button" class="dp-btn" id="ihPrev" aria-label="Previous day with heart-rate data">${chev(-1)}</button><span class="dp-date" id="ihDate" aria-live="polite"></span><button type="button" class="dp-btn" id="ihNext" aria-label="Next day with heart-rate data">${chev(1)}</button></div></div>
+      <div class="daypick" id="ihPick" hidden><button type="button" class="dp-btn" id="ihPrev" aria-label="Previous day with heart-rate data">${chev(-1)}</button><button type="button" class="dp-jump" id="ihDateBtn" aria-expanded="false" aria-haspopup="dialog" title="Jump to any day with heart-rate data">${CAL_ICO}<span class="dp-date" id="ihDate" aria-live="polite"></span>${CHEV_DN}</button><button type="button" class="dp-btn" id="ihNext" aria-label="Next day with heart-rate data">${chev(1)}</button></div></div>
     <div class="ih-body"><div class="ih-trace"><div class="chart ih-chart"><canvas id="ihc" role="img" aria-label="Heart rate across the selected day"></canvas></div>
       <p class="ih-readout" id="ihReadout" aria-live="polite"><strong>—</strong><span>bpm</span></p>
       <p class="ih-legend" id="ihLegend"></p></div>
@@ -2022,6 +2147,15 @@ async function ihShow(date) {
   const card = document.getElementById('ih'); if (!card) return;
   const i = IH.dates.indexOf(date); $('#ihPrev').disabled = i <= 0; $('#ihNext').disabled = i >= IH.dates.length - 1;
   $('#ihDate').textContent = dFull(date);
+  const ihPick = $('#ihPick'), ihDateBtn = $('#ihDateBtn');
+  if (ihPick && ihDateBtn && !ihPick.hidden) {
+    mountCalendarPopover(ihPick, ihDateBtn, {
+      selectedDate: date,
+      availableDates: IH.dates,
+      latestDate: IH.dates[IH.dates.length - 1],
+      onSelect: (picked) => { IH.date = picked; ihShow(picked); },
+    });
+  }
   const day = await ihDay(date); if (!card.isConnected || IH.date !== date) return;
   if (!day) return ihEmpty('No heart rate for this day.');
   const c = C(); const A = ihAnalyse(day); const row = D.rows.find((r) => r.date === date); const rhr = row && row.resting_hr != null ? row.resting_hr : null;
@@ -2816,7 +2950,171 @@ if (themeCtl) {
 // ---------------- router ----------------
 const PAGES = { today: pageToday, overview: pageOverview, sleep: pageSleep, activity: pageActivity, heart: pageHeart, coach: pageCoach, data: pageData };
 let _seenDitherKeys = new Set();
+// ---------------- bespoke popovers (Calendar + Wake Time picker) ----------------
+let _activePopClose = null;
+function closeActivePopover() {
+  if (_activePopClose) { const fn = _activePopClose; _activePopClose = null; fn(); }
+}
+const CAL_ICO = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="12" height="11" rx="2"/><path d="M5 1.8V4M11 1.8V4M2 6.5h12"/></svg>';
+const CHEV_DN = '<svg class="dp-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.2 8 9.8l3.5-3.6"/></svg>';
+
+function clampPopover(pop) {
+  pop.style.left = '';
+  pop.style.right = '';
+  const r = pop.getBoundingClientRect();
+  const pad = 12;
+  if (r.left < pad) {
+    const curRight = parseFloat(getComputedStyle(pop).right) || 0;
+    pop.style.right = `${Math.round(curRight - (pad - r.left))}px`;
+  } else if (r.right > window.innerWidth - pad) {
+    const curRight = parseFloat(getComputedStyle(pop).right) || 0;
+    pop.style.right = `${Math.round(curRight + (r.right - (window.innerWidth - pad)))}px`;
+  }
+}
+
+function mountCalendarPopover(hostEl, triggerBtn, { selectedDate, availableDates, latestDate, onSelect }) {
+  if (!hostEl || !triggerBtn || !availableDates || !availableDates.length) return;
+  const availSet = new Set(availableDates);
+  const sorted = [...availSet].sort();
+  const minYM = sorted[0].slice(0, 7);
+  const maxYM = sorted[sorted.length - 1].slice(0, 7);
+  let pop = hostEl.querySelector('.cal-pop');
+  if (!pop) {
+    pop = document.createElement('div');
+    pop.className = 'ui-pop cal-pop';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', 'Choose a recorded date');
+    pop.hidden = true;
+    hostEl.appendChild(pop);
+  }
+  const init = dd(selectedDate || sorted[sorted.length - 1]);
+  let viewY = init.getUTCFullYear();
+  let viewM = init.getUTCMonth();
+
+  const drawMonth = () => {
+    const ym = `${viewY}-${String(viewM + 1).padStart(2, '0')}`;
+    const firstDow = (new Date(Date.UTC(viewY, viewM, 1)).getUTCDay() + 6) % 7; // Mon=0..Sun=6
+    const daysInMonth = new Date(Date.UTC(viewY, viewM + 1, 0)).getUTCDate();
+    const cells = [];
+    for (let i = 0; i < firstDow; i++) cells.push('<span aria-hidden="true"></span>');
+    for (let day = 1; day <= daysInMonth; day++) {
+      const iso = `${viewY}-${String(viewM + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      const has = availSet.has(iso);
+      const sel = iso === selectedDate;
+      cells.push(`<button type="button" class="cal-day${has ? ' is-has' : ''}${sel ? ' is-sel' : ''}" data-day="${iso}"${has ? '' : ' disabled'} aria-label="${dFull(iso)}${has ? '' : ' (no data)'}"${sel ? ' aria-current="date"' : ''}>${day}</button>`);
+    }
+    const atLatest = !latestDate || selectedDate === latestDate;
+    pop.innerHTML = `
+      <div class="cal-head">
+        <button type="button" class="dp-btn cal-prev" aria-label="Previous month"${ym <= minYM ? ' disabled' : ''}>${chev(-1)}</button>
+        <strong>${MONL[viewM]} ${viewY}</strong>
+        <button type="button" class="dp-btn cal-next" aria-label="Next month"${ym >= maxYM ? ' disabled' : ''}>${chev(1)}</button>
+      </div>
+      <div class="cal-wd" aria-hidden="true"><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span><span>S</span></div>
+      <div class="cal-grid">${cells.join('')}</div>
+      <div class="cal-foot"><span>${dShort(sorted[0])} – ${dShort(sorted[sorted.length - 1])}</span><button type="button" class="cal-latest"${atLatest ? ' disabled' : ''}>Latest</button></div>`;
+    const prev = pop.querySelector('.cal-prev');
+    const next = pop.querySelector('.cal-next');
+    if (prev) prev.onclick = (e) => { e.stopPropagation(); viewM--; if (viewM < 0) { viewM = 11; viewY--; } drawMonth(); };
+    if (next) next.onclick = (e) => { e.stopPropagation(); viewM++; if (viewM > 11) { viewM = 0; viewY++; } drawMonth(); };
+    const lat = pop.querySelector('.cal-latest');
+    if (lat) lat.onclick = (e) => { e.stopPropagation(); closeActivePopover(); if (latestDate) onSelect(latestDate); };
+    pop.querySelectorAll('.cal-day:not(:disabled)').forEach((b) => {
+      b.onclick = (e) => { e.stopPropagation(); closeActivePopover(); onSelect(b.dataset.day); };
+    });
+  };
+
+  const close = () => {
+    pop.hidden = true;
+    triggerBtn.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('pointerdown', onOutside, true);
+    document.removeEventListener('keydown', onKey);
+  };
+  const onOutside = (e) => { if (!hostEl.contains(e.target)) closeActivePopover(); };
+  const onKey = (e) => { if (e.key === 'Escape') { closeActivePopover(); triggerBtn.focus(); } };
+
+  triggerBtn.onclick = (e) => {
+    e.stopPropagation();
+    const opening = pop.hidden;
+    closeActivePopover();
+    if (!opening) return;
+    const cur = dd(selectedDate || sorted[sorted.length - 1]);
+    viewY = cur.getUTCFullYear();
+    viewM = cur.getUTCMonth();
+    drawMonth();
+    pop.hidden = false;
+    clampPopover(pop);
+    triggerBtn.setAttribute('aria-expanded', 'true');
+    _activePopClose = close;
+    document.addEventListener('pointerdown', onOutside, true);
+    document.addEventListener('keydown', onKey);
+  };
+}
+
+function mountTimePopover(hostEl, btnEl, inputEl, { onPick }) {
+  if (!hostEl || !btnEl || !inputEl) return;
+  let pop = hostEl.querySelector('.time-pop');
+  if (!pop) {
+    pop = document.createElement('div');
+    pop.className = 'ui-pop time-pop';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', 'Choose target wake time');
+    pop.hidden = true;
+    hostEl.appendChild(pop);
+  }
+  const PRESETS = ['05:30', '06:00', '06:30', '07:00', '07:30', '08:00', '08:30', '09:00'];
+  const draw = () => {
+    const cur = inputEl.value || '07:00';
+    pop.innerHTML = `
+      <div class="time-pop-head"><strong>Target wake time</strong><span>24-hour</span></div>
+      <div class="time-presets">${PRESETS.map((t) => `<button type="button" class="time-preset${t === cur ? ' is-sel' : ''}" data-t="${t}">${t}</button>`).join('')}</div>
+      <div class="time-nudge">
+        <button type="button" data-d="-15">−15m</button>
+        <button type="button" data-d="-5">−5m</button>
+        <output>${esc(cur)}</output>
+        <button type="button" data-d="5">+5m</button>
+        <button type="button" data-d="15">+15m</button>
+      </div>`;
+    pop.querySelectorAll('.time-preset').forEach((b) => {
+      b.onclick = (e) => { e.stopPropagation(); onPick(b.dataset.t); draw(); closeActivePopover(); };
+    });
+    pop.querySelectorAll('.time-nudge button').forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        const m = parseHHMM(inputEl.value);
+        if (m == null) return;
+        const next = fmtClock24(m + (+b.dataset.d));
+        onPick(next);
+        draw();
+      };
+    });
+  };
+  const close = () => {
+    pop.hidden = true;
+    btnEl.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('pointerdown', onOutside, true);
+    document.removeEventListener('keydown', onKey);
+  };
+  const onOutside = (e) => { if (!hostEl.contains(e.target)) closeActivePopover(); };
+  const onKey = (e) => { if (e.key === 'Escape') { closeActivePopover(); btnEl.focus(); } };
+  const open = () => {
+    if (!pop.hidden) return;
+    closeActivePopover();
+    draw();
+    pop.hidden = false;
+    clampPopover(pop);
+    btnEl.setAttribute('aria-expanded', 'true');
+    _activePopClose = close;
+    document.addEventListener('pointerdown', onOutside, true);
+    document.addEventListener('keydown', onKey);
+  };
+  btnEl.onclick = (e) => { e.stopPropagation(); if (pop.hidden) open(); else closeActivePopover(); };
+  inputEl.addEventListener('click', (e) => { e.stopPropagation(); open(); });
+  inputEl.addEventListener('input', () => { if (!pop.hidden) draw(); });
+}
+
 function render(opts = {}) {
+  closeActivePopover();
   if (!D) return;
   destroyCharts();
   const r = (location.hash.replace(/^#\//, '') || 'today').split('?')[0];
