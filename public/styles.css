@@ -753,6 +753,11 @@ details[open] > .disc-sum .disc-chev{transform:rotate(180deg);color:var(--text)}
 .today-board{padding:16px 20px}
 .checkin-head{display:flex;align-items:center;justify-content:space-between;gap:10px 16px;flex-wrap:wrap}
 .chip.is-on{background:var(--text);color:var(--surface)}
+.chip.is-no{background:color-mix(in oklab,var(--neg) 14%,var(--raise));color:var(--text-2);text-decoration:line-through;text-decoration-color:color-mix(in oklab,var(--neg) 65%,transparent)}
+.chip .ch-m{font-style:normal;font-weight:700;margin-inline-end:5px;font-size:.8em}
+.tag-status{font-size:12px;color:var(--text-3)}
+.tag-status.ok{color:color-mix(in oklab,var(--pos) 80%,var(--text))}
+.tag-status.err{color:var(--neg)}
 .chips{overscroll-behavior-x:contain}
 .worth-card .flags{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 28px}
 .worth-card .flags li:nth-child(2){border-top:0;padding-top:2px}

@@ -1338,21 +1338,33 @@ function pageToday() {
     ${hmData.multiShift ? '<p class="note" style="margin:10px 0 0">Two or more vitals shifted beyond your personal range at once. Consider extra rest or hydration — general wellness signal, not a medical diagnosis.</p>' : ''}
   </div>` : '';
 
-  const tagCount = (dayTag.habits || []).length + (dayTag.sick ? 1 : 0);
+  const normalizeHabits = (raw) => {
+    const out = {};
+    if (Array.isArray(raw)) { for (const h of raw) out[h] = true; }
+    else if (raw && typeof raw === 'object') { for (const [k, v] of Object.entries(raw)) if (v === true || v === false) out[k] = v; }
+    return out;
+  };
+  const localTag = { sick: !!dayTag.sick, habits: normalizeHabits(dayTag.habits) };
+  const habitCount = Object.keys(localTag.habits).length;
+  const tagCount = habitCount + (localTag.sick ? 1 : 0);
+  const chipMarkup = (h) => {
+    const st = localTag.habits[h.id];
+    const cls = st === true ? ' is-on' : st === false ? ' is-no' : '';
+    const mark = st === true ? '<i class="ch-m" aria-hidden="true">✓</i>' : st === false ? '<i class="ch-m" aria-hidden="true">✕</i>' : '';
+    const lbl = st === true ? `${h.label}: Yes` : st === false ? `${h.label}: No` : `${h.label}: Unlogged`;
+    return `<button type="button" class="chip${cls}" data-habit="${esc(h.id)}" data-state="${st === true ? 'yes' : st === false ? 'no' : ''}" aria-label="${esc(lbl)}" aria-pressed="${st === true ? 'true' : st === false ? 'mixed' : 'false'}">${mark}${esc(h.label)}</button>`;
+  };
   const checkinHtml = `<details class="card checkin-card"${tagCount ? ' open' : ''}>
     <summary class="disc-sum">
-      <span class="disc-title"><b>Day check-in</b><span>${dayTag.sick ? 'Marked unwell (excluded from baselines)' : (dayTag.habits && dayTag.habits.length ? `${dayTag.habits.length} habit${dayTag.habits.length === 1 ? '' : 's'} tagged` : 'Log habits or exclude an unwell day')}</span></span>
-      <span class="disc-right">${tagCount ? `<span class="pill real"><i></i>${tagCount} active</span>` : ''}<svg class="disc-chev" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      <span class="disc-title"><b>Day check-in</b><span id="checkinSummary">${localTag.sick ? 'Marked unwell (excluded from baselines)' : (habitCount ? `${habitCount} habit${habitCount === 1 ? '' : 's'} logged` : 'Log habits or exclude an unwell day')}</span></span>
+      <span class="disc-right"><output class="tag-status" id="tagStatus" role="status" aria-live="polite"></output>${tagCount ? `<span class="pill real" id="tagCountPill"><i></i>${tagCount} logged</span>` : '<span class="pill real" id="tagCountPill" hidden><i></i>0 logged</span>'}<svg class="disc-chev" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
     </summary>
     <div class="disc-body">
       <div class="checkin-head">
-        <p class="note" style="margin:0">Tagging habits tracks next-day Recovery shifts in Overview. Marking unwell protects your rolling baselines.</p>
-        <button type="button" class="btn ${dayTag.sick ? '' : 'ghost'} why-btn" id="sickToggle" aria-pressed="${dayTag.sick ? 'true' : 'false'}">${dayTag.sick ? 'Marked unwell (excluded)' : 'Mark unwell / exclude'}</button>
+        <p class="note" style="margin:0">Tap once for Yes (✓), twice for No (✕), third tap clears. Only explicit Yes vs. No days enter Recovery impacts.</p>
+        <button type="button" class="btn ${localTag.sick ? '' : 'ghost'} why-btn" id="sickToggle" aria-pressed="${localTag.sick ? 'true' : 'false'}">${localTag.sick ? 'Marked unwell (excluded)' : 'Mark unwell / exclude'}</button>
       </div>
-      <div class="chips" id="habitTags" style="padding:12px 0 0">${(D.habits || []).map((h) => {
-        const on = (dayTag.habits || []).includes(h.id);
-        return `<button type="button" class="chip${on ? ' is-on' : ''}" data-habit="${esc(h.id)}" aria-pressed="${on ? 'true' : 'false'}">${esc(h.label)}</button>`;
-      }).join('')}</div>
+      <div class="chips" id="habitTags" style="padding:12px 0 0">${(D.habits || []).map(chipMarkup).join('')}</div>
     </div>
   </details>`;
 
@@ -1419,32 +1431,88 @@ function pageToday() {
     panel.hidden = !open;
     hmBtn.setAttribute('aria-expanded', String(open));
   };
-  const saveTag = async (patch) => {
+  let tagTimer = null;
+  let tagSaveSeq = 0;
+  let tagInFlight = false;
+  let tagDirty = false;
+  const syncCheckinMeta = () => {
+    const cnt = Object.keys(localTag.habits).length + (localTag.sick ? 1 : 0);
+    const sum = $('#checkinSummary');
+    if (sum) sum.textContent = localTag.sick ? 'Marked unwell (excluded from baselines)'
+      : (Object.keys(localTag.habits).length ? `${Object.keys(localTag.habits).length} habit${Object.keys(localTag.habits).length === 1 ? '' : 's'} logged` : 'Log habits or exclude an unwell day');
+    const pill = $('#tagCountPill');
+    if (pill) { pill.hidden = !cnt; pill.innerHTML = `<i></i>${cnt} logged`; }
+  };
+  const flushTag = async () => {
+    if (tagInFlight) { tagDirty = true; return; }
+    tagInFlight = true;
+    tagDirty = false;
+    const seq = ++tagSaveSeq;
+    const statusEl = $('#tagStatus');
+    if (statusEl) { statusEl.className = 'tag-status'; statusEl.textContent = 'Saving…'; }
+    const snapshot = { date, sick: localTag.sick, habits: { ...localTag.habits } };
     try {
-      const r = await api('/api/day-tag', { method: 'POST', body: JSON.stringify({ date, ...patch }) });
-      if (!r.ok) return;
+      const r = await api('/api/day-tag', { method: 'POST', body: JSON.stringify(snapshot) });
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        throw new Error(j.error || `HTTP ${r.status}`);
+      }
+      if (tagDirty) {
+        tagInFlight = false;
+        return flushTag();
+      }
       await load();
-      _skipNextDitherAnim = true;
-      render({ keepScroll: true });
-    } catch {}
+      if (seq !== tagSaveSeq || tagDirty || !view.querySelector('#habitTags')) {
+        tagInFlight = false;
+        if (tagDirty) flushTag();
+        return;
+      }
+      // Refresh dashboard silently when sick baseline flag changed; otherwise confirm inline so rapid clicks stay uninterrupted.
+      if (snapshot.sick !== !!dayTag.sick) {
+        _skipNextDitherAnim = true;
+        render({ keepScroll: true });
+      } else {
+        const st = $('#tagStatus');
+        if (st) { st.className = 'tag-status ok'; st.textContent = 'Saved'; }
+      }
+    } catch (err) {
+      const st = $('#tagStatus');
+      if (st) { st.className = 'tag-status err'; st.textContent = `Save failed (${err.message || 'network'})`; }
+    } finally {
+      tagInFlight = false;
+    }
+  };
+  const scheduleTagSave = () => {
+    syncCheckinMeta();
+    const st = $('#tagStatus');
+    if (st) { st.className = 'tag-status'; st.textContent = 'Saving…'; }
+    clearTimeout(tagTimer);
+    tagTimer = setTimeout(flushTag, 220);
   };
   const sickBtn = $('#sickToggle');
   if (sickBtn) sickBtn.onclick = () => {
-    const next = !dayTag.sick;
-    sickBtn.setAttribute('aria-pressed', String(next));
-    sickBtn.classList.toggle('ghost', !next);
-    saveTag({ sick: next });
+    localTag.sick = !localTag.sick;
+    sickBtn.setAttribute('aria-pressed', String(localTag.sick));
+    sickBtn.classList.toggle('ghost', !localTag.sick);
+    sickBtn.textContent = localTag.sick ? 'Marked unwell (excluded)' : 'Mark unwell / exclude';
+    scheduleTagSave();
   };
   const habWrap = $('#habitTags');
   if (habWrap) habWrap.onclick = (e) => {
     const b = e.target.closest('[data-habit]'); if (!b) return;
     const id = b.dataset.habit;
-    const set = new Set(dayTag.habits || []);
-    const willOn = !set.has(id);
-    if (willOn) set.add(id); else set.delete(id);
-    b.classList.toggle('is-on', willOn);
-    b.setAttribute('aria-pressed', String(willOn));
-    saveTag({ habits: [...set] });
+    const cur = localTag.habits[id];
+    const next = cur === undefined ? true : cur === true ? false : undefined;
+    if (next === undefined) delete localTag.habits[id];
+    else localTag.habits[id] = next;
+    const hDef = (D.habits || []).find((x) => x.id === id) || { id, label: id };
+    b.classList.toggle('is-on', next === true);
+    b.classList.toggle('is-no', next === false);
+    b.dataset.state = next === true ? 'yes' : next === false ? 'no' : '';
+    b.setAttribute('aria-pressed', next === true ? 'true' : next === false ? 'mixed' : 'false');
+    b.setAttribute('aria-label', next === true ? `${hDef.label}: Yes` : next === false ? `${hDef.label}: No` : `${hDef.label}: Unlogged`);
+    b.innerHTML = `${next === true ? '<i class="ch-m" aria-hidden="true">✓</i>' : next === false ? '<i class="ch-m" aria-hidden="true">✕</i>' : ''}${esc(hDef.label)}`;
+    scheduleTagSave();
   };
   initIntraday({ locked: true, date });
   bindTodayScrubs(sleep, row, goal);
