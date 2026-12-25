@@ -174,7 +174,7 @@ function makeDay(date, overrides = {}) {
       assert.deepEqual(store.load().real.days, {});
     `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmp }, stdio: 'inherit' });
 
-    // Restart check: persisted clearGen must survive fresh process load, and sleep-only storage must report hasRealData() === true.
+      // Restart check: persisted clearGen must survive fresh process load, and sleep-only storage must report hasRealData() === true.
     execFileSync(process.execPath, ['-e', `
       const assert = require('node:assert/strict');
       const store = require('./lib/store');
@@ -182,6 +182,20 @@ function makeDay(date, overrides = {}) {
       store.mergeReal({ days: {}, sleep: [{ logId: 's1', date: '2026-04-02', start: '2026-04-01T23:00' }] }, { source: 'test' });
       assert.equal(store.hasRealData(), true, 'sleep-only storage must count as having real data for ownership checks');
     `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmp }, stdio: 'inherit' });
+
+    // Malformed real.hcFields date entry must be rejected by store schema validation (not throw on apply).
+    const tmpHcVal = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-hcfields-'));
+    try {
+      fs.writeFileSync(path.join(tmpHcVal, 'store.json'), JSON.stringify({
+        version: 1, active: 'real',
+        real: { days: {}, sleep: [], exercises: [], imports: [], hcFields: { '2026-04-01': 'steps' } },
+      }));
+      execFileSync(process.execPath, ['-e', `
+        const assert = require('node:assert/strict');
+        const store = require('./lib/store');
+        assert.throws(() => store.load(), /hcFields\\[2026-04-01\\] must be an array of strings/);
+      `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmpHcVal }, stdio: 'inherit' });
+    } finally { fs.rmSync(tmpHcVal, { recursive: true, force: true }); }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

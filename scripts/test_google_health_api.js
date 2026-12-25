@@ -1005,6 +1005,104 @@ async function run() {
       assert.equal(sixHourStepsFrom, '2026-09-06', '6-hour full 7-day audit must fire after 6h despite intervening 15m ticks');
     }
 
+    // Regression: disconnect during same-grant refresh-token rotation must still clear grant (connected: false)
+    {
+      const tmpDisc = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-disc-rot-'));
+      try {
+        const authPath = path.join(tmpDisc, 'google-health-auth.json');
+        fs.writeFileSync(authPath, JSON.stringify({
+          clientId: 'cid', clientSecret: 'csec',
+          sub: 'sub-rot', email: 'rot@example.com', grantId: 'gid-rot-1',
+          accessToken: 'at-old', refreshToken: 'rt-1', expiresAt: Math.floor(nowMs / 1000) + 3600,
+        }));
+        let releaseRevoke;
+        const revokeGate = new Promise((r) => { releaseRevoke = r; });
+        const connDisc = gh.createConnector({
+          dataDir: tmpDisc,
+          fetch: async (url) => {
+            if (String(url).includes('oauth2.googleapis.com/revoke')) {
+              await revokeGate;
+              return { ok: true, status: 200, text: async () => '{}' };
+            }
+            return { ok: true, status: 200, text: async () => '{}' };
+          },
+          now: () => nowMs,
+          sleep: async () => {},
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+        });
+        const discP = connDisc.disconnect();
+        await new Promise((r) => setTimeout(r, 10));
+        // Simulate same-grant refresh token rotation while revoke is in flight
+        const cur = JSON.parse(fs.readFileSync(authPath, 'utf8'));
+        fs.writeFileSync(authPath, JSON.stringify({ ...cur, refreshToken: 'rt-2-rotated' }));
+        releaseRevoke();
+        const res = await discP;
+        assert.equal(res.connected, false, 'disconnect must still clear grant after same-grant refreshToken rotation');
+      } finally { fs.rmSync(tmpDisc, { recursive: true, force: true }); }
+    }
+
+    // Regression: replacement sync joining a canceled background refresh must NOT inherit "aborted"
+    {
+      const tmpRef = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-shared-ref-'));
+      try {
+        const authPath = path.join(tmpRef, 'google-health-auth.json');
+        fs.writeFileSync(authPath, JSON.stringify({
+          clientId: 'cid', clientSecret: 'csec',
+          sub: 'sub-ref', email: 'ref@example.com', grantId: 'gid-ref-1',
+          accessToken: 'at-exp', refreshToken: 'rt-ref', expiresAt: Math.floor(nowMs / 1000) - 60,
+        }));
+        let releaseTok;
+        const tokGate = new Promise((r) => { releaseTok = r; });
+        const connRef = gh.createConnector({
+          dataDir: tmpRef,
+          fetch: async (url) => {
+            if (String(url).includes('oauth2.googleapis.com/token')) {
+              await tokGate;
+              return { ok: true, status: 200, text: async () => JSON.stringify({ access_token: 'at-fresh', expires_in: 3600 }) };
+            }
+            return { ok: true, status: 200, text: async () => '{}' };
+          },
+          now: () => nowMs,
+          sleep: async () => {},
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+        });
+        let bgCanceled = false;
+        const bgP = connRef.getAccessToken({ isCanceled: () => bgCanceled });
+        await new Promise((r) => setTimeout(r, 10));
+        bgCanceled = true; // BG worker gets canceled while refresh is in flight
+        const fgP = connRef.getAccessToken({ isCanceled: () => false }); // Replacement foreground sync joins shared refresh
+        releaseTok();
+        const fgTok = await fgP;
+        assert.equal(fgTok, 'at-fresh', 'replacement sync joining shared refresh must succeed cleanly');
+        await assert.rejects(bgP, (e) => e && e.code === 'aborted', 'canceled BG caller must still throw aborted');
+      } finally { fs.rmSync(tmpRef, { recursive: true, force: true }); }
+    }
+
+    // Regression: background double-401 revocation must also mark lastReport.partial = true
+    {
+      const tmpRev = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-bg-rev-'));
+      try {
+        const authPath = path.join(tmpRev, 'google-health-auth.json');
+        fs.writeFileSync(authPath, JSON.stringify({
+          clientId: 'cid', clientSecret: 'csec',
+          sub: 'sub-rev', email: 'rev@example.com', grantId: 'gid-rev-1',
+          accessToken: 'at-1', refreshToken: 'rt-rev', expiresAt: Math.floor(nowMs / 1000) - 10,
+          lastReport: { at: new Date(nowMs).toISOString(), partial: false, errors: {} },
+        }));
+        const connRev = gh.createConnector({
+          dataDir: tmpRev,
+          fetch: async () => ({ ok: false, status: 400, text: async () => JSON.stringify({ error: 'invalid_grant' }) }),
+          now: () => nowMs,
+          sleep: async () => {},
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+        });
+        await assert.rejects(connRev.getAccessToken(), (e) => e && e.code === 'auth_revoked');
+        const infoRev = connRev.info();
+        assert.equal(infoRev.revoked, true);
+        assert.equal(infoRev.lastReport.partial, true, 'revocation must set lastReport.partial = true');
+      } finally { fs.rmSync(tmpRev, { recursive: true, force: true }); }
+    }
+
     // Disconnect revokes grant and preserves client config
     const after = await conn.disconnect();
     assert.equal(revokeCalled, true);
