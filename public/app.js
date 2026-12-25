@@ -2212,6 +2212,7 @@ function initGoogleHealthCard() {
     auth_revoked: 'Google access expired or was revoked. Connect again to resume syncing.',
     no_id_token: 'Google did not return an account identity. Please try again.',
     email_unverified: 'Your Google account email is not verified.',
+    account_mismatch: 'Stored data belongs to a different Google account. Remove your data below before switching accounts.',
     not_configured: 'Save your Google OAuth Client ID and Secret first.',
   };
   let pollTimer = null;

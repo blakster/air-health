@@ -92,11 +92,12 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
         val st = api.status(token, ackResync = true)
         if (st.optBoolean("resync", false)) state.resetSync()
         // Sleep-only recovery: re-read recent SleepSession (+ overnight companions) without wiping the changes token / full history.
+        // Acknowledge only after sleepRecover completes durably so a failed upload stays armed for the next sync.
         val sleepObj = st.optJSONObject("sleepResync")
         val sleepDays = sleepObj?.optInt("days", 0) ?: 0
         if (sleepDays > 0) {
-            api.status(token, ackSleepResync = true) // consume so we do not loop
             sleepRecover(client, api, token, types, sleepDays.coerceIn(1, 14))
+            api.status(token, ackSleepResync = true)
         }
         val keySet = types.joinToString(",") { it.key }
         val history = HcTypes.HISTORY in granted && featureOn(client, HealthConnectFeatures.FEATURE_READ_HEALTH_DATA_HISTORY)
