@@ -114,13 +114,13 @@ function assertDatasetGuard(body) {
   if (expectedDataset !== 'sample' && expectedDataset !== 'real') {
     return 'Missing dataset context. Reload before retrying.';
   }
-  if (!Number.isInteger(Number(clearGen)) || Number(clearGen) !== curGen) {
+  if (typeof clearGen !== 'number' || !Number.isInteger(clearGen) || clearGen !== curGen) {
     return 'Data was cleared or reset. Reload before retrying.';
   }
   if (expectedDataset !== curDs) {
     return 'Active dataset changed. Reload before retrying.';
   }
-  if (curDs === 'real' && String(accountKey || '') !== curAcct) {
+  if (curDs === 'real' && (typeof accountKey !== 'string' || accountKey !== curAcct)) {
     return 'Active account changed. Reload before retrying.';
   }
   return null;
@@ -323,6 +323,14 @@ app.post('/api/coach', async (req, res) => {
   }
 });
 app.get('/api/coach/context', (req, res) => {
+  const rawGen = req.query.clearGen;
+  const parsedGen = typeof rawGen === 'string' && /^\d+$/.test(rawGen) ? Number(rawGen) : null;
+  const conflict = assertDatasetGuard({
+    expectedDataset: req.query.expectedDataset,
+    clearGen: parsedGen,
+    accountKey: req.query.accountKey,
+  });
+  if (conflict) return res.status(409).json({ error: conflict, code: 'DATASET_CONFLICT' });
   const ds = store.active();
   const a = analytics.build(ds, effectiveSettings(ds));
   res.type('text/plain').send(coach.buildContext(a, req.query.q || ''));

@@ -334,6 +334,155 @@ async function run() {
       assert.equal(afterSwap.sub, 'sub-user-2', 'delayed refresh must not overwrite newer account grant');
       // Restore account A auth for subsequent tests
       fs.writeFileSync(authPath, JSON.stringify(beforeSwap), { mode: 0o600 });
+
+      // 1) Delayed Account A refresh returning 503 after Account B connects must abort immediately (0 requests with B's grant).
+      let release503;
+      const gate503 = new Promise((r) => { release503 = r; });
+      let bGrantCalls = 0;
+      const conn503 = gh.createConnector({
+        dataDir: tmp,
+        fetch: async (url, opts) => {
+          const u = String(url);
+          if (u === 'https://oauth2.googleapis.com/token') {
+            await gate503;
+            return jsonRes({ error: 'temporarily_unavailable' }, 503);
+          }
+          if (opts?.headers?.authorization === 'Bearer tok-user-2-b') bGrantCalls++;
+          return jsonRes({ dataPoints: [] });
+        },
+        now: () => nowMs + 7200 * 1000, // force expired access token
+        sleep: async () => {},
+        env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+        mergeReal: () => {},
+        saveIntraday: () => 0,
+        getAccount: () => boundAccount,
+        setAccount: (a) => { boundAccount = a; },
+        hasRealData: () => hasReal,
+        getClearGeneration: () => clearGen,
+      });
+      const p503 = conn503.sync({ days: 2, intradayDays: 0 });
+      await new Promise((r) => setTimeout(r, 15));
+      fs.writeFileSync(authPath, JSON.stringify({ ...beforeSwap, sub: 'sub-user-2', grantId: 'grant-b-503', accessToken: 'tok-user-2-b', refreshToken: 'ref-b-503', expiresAt: Math.floor((nowMs + 7200 * 1000) / 1000) + 3600 }), { mode: 0o600 });
+      release503();
+      await assert.rejects(() => p503, (e) => e.code === 'auth_changed');
+      assert.equal(bGrantCalls, 0, 'old sync after 503 refresh must make zero requests with newer account grant');
+      fs.writeFileSync(authPath, JSON.stringify(beforeSwap), { mode: 0o600 });
+
+      // 2) Delayed Account A API 401 after Account B connects must abort immediately without refreshing B.
+      let release401;
+      const gate401 = new Promise((r) => { release401 = r; });
+      let bRefreshes = 0;
+      const conn401 = gh.createConnector({
+        dataDir: tmp,
+        fetch: async (url) => {
+          const u = String(url);
+          if (u === 'https://oauth2.googleapis.com/token') { bRefreshes++; return jsonRes({ access_token: 'tok-b-ref', expires_in: 3600 }); }
+          if (u.includes('/pairedDevices')) { await gate401; return jsonRes({ error: { message: 'unauth' } }, 401); }
+          bRefreshes++;
+          return jsonRes({ dataPoints: [] });
+        },
+        now: () => nowMs,
+        sleep: async () => {},
+        env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+        mergeReal: () => {},
+        saveIntraday: () => 0,
+        getAccount: () => boundAccount,
+        setAccount: (a) => { boundAccount = a; },
+        hasRealData: () => hasReal,
+        getClearGeneration: () => clearGen,
+      });
+      const p401 = conn401.sync({ days: 2, intradayDays: 0 });
+      await new Promise((r) => setTimeout(r, 15));
+      fs.writeFileSync(authPath, JSON.stringify({ ...beforeSwap, sub: 'sub-user-2', grantId: 'grant-b-401', accessToken: 'tok-user-2-b', refreshToken: 'ref-b-401' }), { mode: 0o600 });
+      release401();
+      await assert.rejects(() => p401, (e) => e.code === 'auth_changed');
+      assert.equal(bRefreshes, 0, 'delayed 401 from old account must not refresh or call API with newer account grant');
+      fs.writeFileSync(authPath, JSON.stringify(beforeSwap), { mode: 0o600 });
+
+      // 3) Same-account refresh token rotation must PRESERVE failedSync (90d retry metadata) and lastReport/lastSyncAt,
+      //    and double-401 after rotation must still mark the account revoked.
+      let rotCount = 0;
+      const connRot = gh.createConnector({
+        dataDir: tmp,
+        fetch: async (url, opts) => {
+          const u = String(url);
+          if (u === 'https://oauth2.googleapis.com/token') {
+            rotCount++;
+            return jsonRes({ access_token: `tok-rot-${rotCount}`, refresh_token: `ref-rot-${rotCount}`, expires_in: 3600 });
+          }
+          if (u.includes('/sleep/dataPoints?')) return jsonRes({ error: { message: 'sleep err' } }, 500);
+          return mockFetch(url, opts);
+        },
+        now: () => nowMs + 7200 * 1000, // forces refresh with rotation during sync
+        sleep: async () => {},
+        env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+        mergeReal: () => {},
+        saveIntraday: () => 0,
+        getAccount: () => boundAccount,
+        setAccount: (a) => { boundAccount = a; },
+        hasRealData: () => hasReal,
+        getClearGeneration: () => clearGen,
+      });
+      const rotRes = await connRot.sync({ days: 90, intradayDays: 0 });
+      assert.equal(rotRes.partial, true);
+      assert.ok(connRot.info().failedSync && connRot.info().failedSync.windows && connRot.info().failedSync.windows.sleep,
+        'same-account refresh token rotation must NOT drop failedSync retry metadata');
+
+      // Double 401 after refresh token rotation must still revoke Account A!
+      const connDbl401 = gh.createConnector({
+        dataDir: tmp,
+        fetch: async (url) => {
+          if (String(url) === 'https://oauth2.googleapis.com/token') {
+            return jsonRes({ access_token: 'tok-rot-dbl', refresh_token: 'ref-rot-dbl', expires_in: 3600 });
+          }
+          return jsonRes({ error: { message: 'still unauth' } }, 401);
+        },
+        now: () => nowMs,
+        sleep: async () => {},
+        env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+        mergeReal: () => {},
+        saveIntraday: () => 0,
+        getAccount: () => boundAccount,
+        setAccount: (a) => { boundAccount = a; },
+        hasRealData: () => hasReal,
+        getClearGeneration: () => clearGen,
+      });
+      await assert.rejects(() => connDbl401.sync({ days: 2, intradayDays: 0 }), (e) => e.code === 'auth_revoked');
+      assert.equal(connDbl401.info().revoked, true, 'double 401 after refresh rotation must revoke account');
+      // 4) Legacy pre-OIDC auth file (missing `sub`, already had `lastSyncAt`, unowned store) seamlessly backfills `sub` via userinfo.
+      {
+        const legacySaved = { ...beforeSwap };
+        delete legacySaved.sub;
+        delete legacySaved.grantId;
+        legacySaved.lastSyncAt = new Date(nowMs - 3600 * 1000).toISOString();
+        fs.writeFileSync(authPath, JSON.stringify(legacySaved), { mode: 0o600 });
+        let legacyBound = null;
+        const connLegacySub = gh.createConnector({
+          dataDir: tmp,
+          fetch: async (url, opts) => {
+            if (String(url) === 'https://openidconnect.googleapis.com/v1/userinfo') {
+              return jsonRes({ sub: 'sub-user-1', email: 'testuser@example.com', email_verified: true, name: 'Test User' });
+            }
+            return mockFetch(url, opts);
+          },
+          now: () => nowMs,
+          sleep: async () => {},
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+          mergeReal: () => {},
+          saveIntraday: () => 0,
+          getAccount: () => legacyBound,
+          setAccount: (a) => { legacyBound = a; },
+          hasRealData: () => true,
+          getClearGeneration: () => clearGen,
+        });
+        const migRes = await connLegacySub.sync({ days: 2, intradayDays: 0 });
+        assert.equal(migRes.ok, true, 'legacy pre-OIDC grant must backfill sub via userinfo instead of failing with no_id_token');
+        assert.equal(legacyBound && legacyBound.sub, 'sub-user-1');
+        const migratedAuth = JSON.parse(fs.readFileSync(authPath, 'utf8'));
+        assert.equal(migratedAuth.sub, 'sub-user-1');
+        assert.ok(migratedAuth.grantId, 'legacy migration must assign grantId');
+      }
+      fs.writeFileSync(authPath, JSON.stringify(beforeSwap), { mode: 0o600 });
     }
 
     // Legacy failedSync without windows object must still expand retry back to the full 90-day range.

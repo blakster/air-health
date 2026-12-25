@@ -37,8 +37,12 @@ async function test() {
     let coachDelayMs = 0;
     let lastSettingsBody = null;
     let tagInFlight = 0;
+    let tagPostCount = 0;
     let maxConcurrentTags = 0;
+    let holdFirstTagGate = null;
+    let releaseFirstTagGate = null;
     let lastCoachBody = null;
+    let lastCtxQuery = null;
     await page.route('**/*', async route => {
       const request = route.request();
       const url = new URL(request.url());
@@ -64,6 +68,10 @@ async function test() {
       }
       if (name === '/api/intraday') return reply({ dates, sample: true });
       if (name.startsWith('/api/intraday/')) return reply(sampleDay(name.split('/').pop(), 60));
+      if (name === '/api/coach/context') {
+        lastCtxQuery = Object.fromEntries(url.searchParams.entries());
+        return route.fulfill({ contentType: 'text/plain', body: 'Synthetic context summary' });
+      }
       if (name === '/api/coach') {
         lastCoachBody = request.postDataJSON();
         if (coachDelayMs > 0) await new Promise((r) => setTimeout(r, coachDelayMs));
@@ -71,9 +79,16 @@ async function test() {
       }
       if (name === '/api/hc/info') return reply(phone);
       if (name === '/api/day-tag') {
+        tagPostCount++;
         tagInFlight++;
         maxConcurrentTags = Math.max(maxConcurrentTags, tagInFlight);
-        await new Promise((r) => setTimeout(r, 80));
+        if (holdFirstTagGate) {
+          const gate = holdFirstTagGate;
+          holdFirstTagGate = null;
+          await gate;
+        } else {
+          await new Promise((r) => setTimeout(r, 40));
+        }
         tagInFlight--;
         if (failDayTag) return route.fulfill({ status: 500, json: { error: 'Simulated disk error during check-in write' } });
         return reply({ ok: true, tag: request.postDataJSON() });
@@ -139,20 +154,29 @@ async function test() {
           });
           assert.equal(failOverflow, false, 'Check-in save error overflowed 320px viewport or card');
 
-          // Recover and verify serialized saves under rapid taps AND across navigate-away/return.
+          // Recover and verify serialized saves under genuinely overlapping gated POSTs across navigation.
           failDayTag = false;
           maxConcurrentTags = 0;
-          await page.click(firstHabit); // Clear
-          await page.waitForTimeout(240); // first POST now in-flight
+          tagPostCount = 0;
+          holdFirstTagGate = new Promise((r) => { releaseFirstTagGate = r; });
+          await page.click(firstHabit); // Clear -> fires gated first POST after 220ms
+          await page.waitForFunction(() => true);
+          await page.waitForTimeout(260);
+          assert.equal(tagInFlight, 1, 'first /api/day-tag POST must be actively in flight');
           await page.click('[data-r=overview]');
           await page.waitForSelector('[data-r=overview][aria-current=page]', { state: 'attached' });
           await page.click('[data-r=today]');
           await page.waitForSelector('.checkin-card > summary');
           await page.click('.checkin-card > summary');
           await page.waitForSelector('#habitTags');
-          await page.click(firstHabit); // Yes while first save is still in flight across navigation
+          await page.click(firstHabit); // Yes -> debounces 220ms while first POST is STILL held open!
+          await page.waitForTimeout(280);
+          assert.equal(tagInFlight, 1, 'second edit past debounce must wait for first POST instead of overlapping');
+          assert.equal(tagPostCount, 1, 'must not start a second concurrent POST while first is held');
+          releaseFirstTagGate();
           await page.waitForSelector('#tagStatus.ok');
-          assert.ok(maxConcurrentTags <= 1, `expected serialized /api/day-tag requests across navigation, got ${maxConcurrentTags} concurrent`);
+          assert.equal(maxConcurrentTags, 1, `expected serialized /api/day-tag requests across navigation, got ${maxConcurrentTags} concurrent`);
+          assert.equal(tagPostCount, 2, 'queued second edit must flush sequentially after first completes');
         }
         if (section === 'sleep') await page.click('[data-v="14"]');
         if (section === 'heart') {
@@ -200,9 +224,13 @@ async function test() {
             assert.equal('sex' in lastSettingsBody, false, 'unloaded sex must not be wiped on goal save');
             failStatus = false;
 
-            // Delayed Coach reply must NOT repopulate cleared Sample chat.
+            // Delayed Coach reply must NOT repopulate cleared Sample chat, and context preview sends dataset guards.
             await page.click('[data-r=coach]');
             await page.waitForSelector('#clearChat');
+            await page.click('#ctxBtn');
+            await page.waitForSelector('#ctx:not([hidden])');
+            assert.equal(lastCtxQuery && lastCtxQuery.expectedDataset, 'sample');
+            assert.equal(lastCtxQuery && lastCtxQuery.clearGen, '0');
             coachDelayMs = 150;
             await page.fill('#q', 'Delayed message before clear');
             await page.press('#q', 'Enter');

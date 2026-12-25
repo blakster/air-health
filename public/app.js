@@ -1541,8 +1541,12 @@ function pageToday() {
             q.lastStatus = { cls: 'err', text: j.error || 'Dataset changed — reloading…' };
             setTagStatus('err', q.lastStatus.text);
             tagQueues.delete(tagQueueKey);
+            const prevKey = currentChatKey();
             await load();
-            if (view.querySelector('#habitTags')) { _skipNextDitherAnim = true; render({ keepScroll: true }); }
+            if (currentChatKey() !== prevKey || view.querySelector('#habitTags')) {
+              _skipNextDitherAnim = true;
+              render({ keepScroll: true });
+            }
             return;
           }
           if (!r.ok) {
@@ -1553,7 +1557,14 @@ function pageToday() {
           q.initialSick = payload.sick;
         }
         if (q.cancelled) return;
+        const prevKey = currentChatKey();
         await load();
+        if (currentChatKey() !== prevKey) {
+          tagQueues.delete(tagQueueKey);
+          _skipNextDitherAnim = true;
+          render({ keepScroll: true });
+          return;
+        }
         if (!q.dirty && !q.cancelled) {
           tagQueues.delete(tagQueueKey);
           if (view.querySelector(`.checkin-card[data-checkin-key="${CSS.escape(tagQueueKey)}"]`)) {
@@ -2269,17 +2280,19 @@ function pageCoach() {
   };
 
   const q = $('#q');
+  const pageChatKey = currentChatKey();
+  const pageDataset = D.isSample ? 'sample' : 'real';
+  const pageClearGen = D.status && Number.isFinite(D.status.clearGen) ? D.status.clearGen : 0;
+  const pageAccountKey = D.status && D.status.accountKey ? D.status.accountKey : 'local';
   if (q) {
     const grow = () => { q.style.height = 'auto'; q.style.height = Math.min(q.scrollHeight + 2, 160) + 'px'; };
     q.addEventListener('input', grow);
     const send = async (text) => {
       if (!text.trim() || !cs.configured) return;
+      if (currentChatKey() !== pageChatKey) { render(); return; }
       syncChatStore();
       const sendKey = chatStorageKey;
       const sendEpoch = chatEpoch;
-      const expectedDataset = D.isSample ? 'sample' : 'real';
-      const clearGen = D.status && Number.isFinite(D.status.clearGen) ? D.status.clearGen : 0;
-      const accountKey = D.status && D.status.accountKey ? D.status.accountKey : 'local';
       chat.push({ role: 'user', content: text.trim() }); paintChat(); q.value = ''; grow();
       const thinking = document.createElement('div'); thinking.className = 'msg assistant thinking'; thinking.setAttribute('aria-label', 'Thinking'); thinking.innerHTML = 'Thinking<span>.</span><span>.</span><span>.</span>'; box.appendChild(thinking); requestAnimationFrame(() => { const c = document.getElementById('composer'); if (c) c.scrollIntoView({ block: 'end' }); else window.scrollTo(0, document.documentElement.scrollHeight); });
       try {
@@ -2287,9 +2300,9 @@ function pageCoach() {
           method: 'POST',
           body: JSON.stringify({
             messages: chat.filter((m) => m.role !== 'sys'),
-            expectedDataset,
-            clearGen,
-            accountKey,
+            expectedDataset: pageDataset,
+            clearGen: pageClearGen,
+            accountKey: pageAccountKey,
           }),
         });
         const j = await r.json().catch(() => ({}));
@@ -2313,7 +2326,19 @@ function pageCoach() {
     const chips = $('#chips'); if (chips) chips.onclick = (e) => { const b = e.target.closest('.chip'); if (b) send(b.textContent); };
   }
   const cc = $('#clearChat'); if (cc) cc.onclick = () => { chat.length = 0; chatEpoch++; paintChat(); };
-  $('#ctxBtn').onclick = async (e) => { const btn = e.currentTarget; const el = $('#ctx'); const open = el.hidden; if (open && !el.textContent) el.textContent = await (await api('/api/coach/context')).text(); el.hidden = !open; btn.setAttribute('aria-expanded', String(open)); };
+  $('#ctxBtn').onclick = async (e) => {
+    const btn = e.currentTarget; const el = $('#ctx'); const open = el.hidden;
+    if (currentChatKey() !== pageChatKey) { render(); return; }
+    if (open && !el.textContent) {
+      const qs = new URLSearchParams({ expectedDataset: pageDataset, clearGen: String(pageClearGen), accountKey: pageAccountKey });
+      const r = await api(`/api/coach/context?${qs}`);
+      if (r.status === 409) { await load(); render(); return; }
+      if (currentChatKey() !== pageChatKey) return;
+      el.textContent = await r.text();
+    }
+    el.hidden = !open;
+    btn.setAttribute('aria-expanded', String(open));
+  };
 }
 
 function pageData() {
@@ -2448,8 +2473,9 @@ function initGoogleHealthCard() {
     const deviceWarn = s.connected && s.pairedDevices === 'none'
       ? `<p class="note" style="margin:0 0 10px;color:var(--neg)">Google Health reports no paired Fitbit device on this account yet.</p>`
       : '';
+    const lastErrText = s.lastError && MSG[s.lastError] ? MSG[s.lastError] : s.lastError;
     const lastErr = s.lastError && !s.syncing
-      ? `<p class="note" style="margin:0 0 10px;color:var(--neg)">Last sync note: <code>${esc(s.lastError)}</code></p>`
+      ? `<p class="note" style="margin:0 0 10px;color:var(--neg)">Last sync note: ${MSG[s.lastError] ? esc(lastErrText) : `<code>${esc(lastErrText)}</code>`}</p>`
       : '';
     const actions = s.connected
       ? `<div class="row" style="margin-top:10px">

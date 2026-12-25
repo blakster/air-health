@@ -241,19 +241,33 @@ async function testServerIsolation() {
     assert.equal(statusRes.settings.displayName, 'PrivateUser');
     assert.equal(statusRes.settings.age, 29);
 
-    // Missing guard fields on /api/day-tag and /api/coach must be rejected with HTTP 409.
-    const missingGuardTag = await fetch(`${base}/api/day-tag`, {
-      method: 'POST',
-      headers: hdr,
-      body: JSON.stringify({ date: '2026-04-01', sick: false, habits: { alcohol: true } }),
-    });
-    assert.equal(missingGuardTag.status, 409, 'missing dataset guard on /api/day-tag must return 409');
+    // Missing or malformed guard fields (null, false, "", [], "0") on /api/day-tag, /api/coach, and /api/coach/context must return HTTP 409.
+    for (const badGen of [undefined, null, false, '', [], '0']) {
+      const rTag = await fetch(`${base}/api/day-tag`, {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify({ date: '2026-04-01', expectedDataset: 'sample', clearGen: badGen, sick: false, habits: { alcohol: true } }),
+      });
+      assert.equal(rTag.status, 409, `malformed clearGen=${JSON.stringify(badGen)} on /api/day-tag must return 409`);
+      const rCoach = await fetch(`${base}/api/coach`, {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }], expectedDataset: 'sample', clearGen: badGen }),
+      });
+      assert.equal(rCoach.status, 409, `malformed clearGen=${JSON.stringify(badGen)} on /api/coach must return 409`);
+    }
     const staleCoach = await fetch(`${base}/api/coach`, {
       method: 'POST',
       headers: hdr,
       body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }], expectedDataset: 'real', clearGen: sampleDash.status.clearGen }),
     });
     assert.equal(staleCoach.status, 409, 'cross-dataset /api/coach request must return 409');
+    const unguardedCtx = await fetch(`${base}/api/coach/context`, { headers: { cookie } });
+    assert.equal(unguardedCtx.status, 409, 'unguarded /api/coach/context must return 409');
+    const staleCtx = await fetch(`${base}/api/coach/context?expectedDataset=real&clearGen=${sampleDash.status.clearGen}`, { headers: { cookie } });
+    assert.equal(staleCtx.status, 409, 'cross-dataset /api/coach/context must return 409');
+    const okCtx = await fetch(`${base}/api/coach/context?expectedDataset=sample&clearGen=${sampleDash.status.clearGen}&accountKey=local`, { headers: { cookie } });
+    assert.equal(okCtx.status, 200, 'valid guarded /api/coach/context must return 200');
 
     // Stale cross-dataset check-in rejected with HTTP 409.
     const staleDs = await fetch(`${base}/api/day-tag`, {
