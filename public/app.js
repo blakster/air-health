@@ -1663,7 +1663,7 @@ function pageOverview() {
       })()
       : '<p class="calm">Log 4 yes &amp; 4 no days on Today to unlock impacts.</p>'}
     </div>
-    <div class="card"><h2>Fitness age ${D.fitnessLevel ? `<span class="pill real"><i></i>VO₂ ${ordinal(D.fitnessLevel.percentile)} · ${esc(D.fitnessLevel.category)}</span>` : ''}</h2>
+    <div class="card"><h2>Fitness age ${D.fitnessLevel ? `<span class="pill real"><i></i>VO₂ ${ordinal(D.fitnessLevel.percentile)}${D.fitnessLevel.assumedDefaults ? ' est.' : ''} · ${esc(D.fitnessLevel.category)}</span>` : ''}</h2>
       ${D.fitnessAge ? `<div class="fa-head">
         <strong>${D.fitnessAge.estimatedAge != null ? `${fmt(D.fitnessAge.estimatedAge, 1)} yrs` : `${D.fitnessAge.deltaYears > 0 ? '+' : ''}${fmt(D.fitnessAge.deltaYears, 1)} yrs`}</strong>
         <span>${D.fitnessAge.estimatedAge != null ? `vs ${D.fitnessAge.chronologicalAge} (${D.fitnessAge.deltaYears > 0 ? '+' : ''}${fmt(D.fitnessAge.deltaYears, 1)}y)` : 'add Age in Settings'}</span>

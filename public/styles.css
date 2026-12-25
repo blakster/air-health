@@ -65,9 +65,9 @@ body{
 }
 input,textarea{caret-color:var(--heart)}
 button,a,summary,[role="button"],.chip,.tab{touch-action:manipulation;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
-@media (pointer:coarse){input,textarea,select{font-size:16px}}
 a{color:inherit;text-decoration-line:underline;text-decoration-thickness:from-font;text-underline-offset:.18em;text-decoration-color:color-mix(in oklab,currentColor 40%,transparent)}
 button,input,select,textarea{font:inherit;color:inherit}
+@media (pointer:coarse){input,textarea,select{font-size:16px}}
 :focus-visible{outline:2px solid var(--chartreuse);outline-offset:3px;border-radius:6px}
 ::selection{background:var(--persimmon);color:var(--ink)}
 b,strong{font-weight:560}
@@ -445,14 +445,14 @@ main:has(.coach-page){display:flex;flex-direction:column;padding-bottom:0}
 .ts-band.is-scrubbing i.is-active{opacity:1}
 .st-plot{position:relative}
 .st-guide{
-  position:absolute;top:0;height:88px;width:1px;margin:0;padding:0;border:0;
+  position:absolute;top:0;height:92px;width:1px;margin:0;padding:0;border:0;
   background:color-mix(in oklab,var(--text) 45%,transparent);
   transform:translateX(-50%);pointer-events:none;z-index:2;
 }
 .st-bars i.is-active{background:var(--steps)}
 .st-plot.is-scrubbing .st-bars i:not(.is-active){opacity:.55}
 @media (max-width:760px){
-  .st-guide{height:72px}
+  .st-guide{height:76px}
   .scrub-readout{min-height:2rem}
   .scrub-readout span{font-size:.8125rem}
 }
@@ -656,7 +656,7 @@ header.page p{font-size:14px}
 .card .drop{flex:1;display:flex;flex-direction:column;justify-content:center}
 .card .ring{margin-block:auto}
 .card .mini-disc{margin-top:auto}
-.movement .today-activity{margin-top:auto}
+.movement .today-activity:not(:empty){margin-top:auto;padding-top:14px}
 .imp-foot{margin-top:auto;padding-top:12px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12.5px;color:var(--text-3)}
 .imp-summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:0 0 14px}
 .imp-tile{background:var(--sheet-2);border:1px solid var(--hairline);border-radius:var(--r-inner);padding:10px 12px;min-width:0}
@@ -822,8 +822,7 @@ details[open] > .disc-sum .disc-chev{transform:rotate(180deg);color:var(--text)}
 .hm-list{margin-top:4px;padding-top:4px}
 .hm-row{display:grid;grid-template-columns:minmax(0,116px) minmax(60px,1fr) minmax(0,150px);gap:12px;align-items:center;padding:8px 0;font-size:13px;font-variant-numeric:tabular-nums}
 .hm-k{color:var(--text-2);font-weight:510;min-width:0;overflow-wrap:anywhere}
-.hm-bar{position:relative;height:8px;border-radius:999px;background:var(--raise)}
-.hm-bar::before{content:"";position:absolute;left:22%;right:22%;top:0;bottom:0;border-radius:999px;background:color-mix(in oklab,var(--sleep) 18%,transparent)}
+.hm-bar{position:relative;height:8px;border-radius:999px;background:color-mix(in oklab,var(--sleep) 22%,var(--raise))}
 .hm-mid{position:absolute;left:50%;top:-2px;bottom:-2px;width:1px;background:color-mix(in oklab,var(--text) 28%,transparent);transform:translateX(-.5px)}
 .hm-dot{position:absolute;top:50%;width:6px;height:14px;border-radius:999px;background:var(--sleep);box-shadow:0 0 0 2px var(--surface);transform:translate(-50%,-50%)}
 .hm-row.out .hm-dot{background:var(--heart)}
@@ -835,7 +834,7 @@ details[open] > .disc-sum .disc-chev{transform:rotate(180deg);color:var(--text)}
 .today-board{margin:0;padding:12px var(--pad)}
 .checkin-head{display:flex;align-items:center;justify-content:space-between;gap:10px 16px;flex-wrap:wrap}
 .chip.is-on{background:var(--text);color:var(--surface)}
-.chip.is-no{background:color-mix(in oklab,var(--neg) 14%,var(--raise));color:var(--text-2);text-decoration:line-through;text-decoration-color:color-mix(in oklab,var(--neg) 65%,transparent)}
+.chip.is-no,.chip.is-no:not(:disabled):hover{background:color-mix(in oklab,var(--neg) 14%,var(--raise));color:var(--text-2);text-decoration:line-through;text-decoration-color:color-mix(in oklab,var(--neg) 65%,transparent)}
 .chip .ch-m{font-style:normal;font-weight:700;margin-inline-end:5px;font-size:.8em}
 .tag-status{display:block;font-size:12px;color:var(--text-3);margin-top:8px;max-width:100%;overflow-wrap:anywhere;line-height:1.4}
 .tag-status:empty{display:none}

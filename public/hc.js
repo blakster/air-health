@@ -27,12 +27,12 @@
       <p style="margin:0 0 12px;color:var(--text-2)">Auto-sync every 15 min from Health Connect on Android.</p>
       <div class="row">${apk}<button type="button" class="btn${s.apk ? '' : ' ghost'}" id="hcPair">Pair phone</button></div><div id="hcCode"></div>
       <details class="mini-disc"><summary>Setup steps (3)${CHEV}</summary>
-        <ol class="steps" style="margin:.2rem 0 .4rem"><li>Open this dashboard over Tailscale on Android and install the APK.</li>
+        <ol class="steps" style="margin:.2rem 0 .4rem"><li>Open this dashboard over Tailscale on Android, install the APK, and allow your browser to install unknown apps when prompted.</li>
         <li>In Google Health: <b>Connections › Partner apps › Sync your favorite health apps</b> and allow all.</li>
-        <li>Open <b>Air Health Sync</b>, tap <b>Pair phone</b> above, and scan the QR or enter the code.</li></ol>
+        <li>Tap <b>Pair phone</b> above to create a code/QR, then open <b>Air Health Sync</b> to scan or enter it.</li></ol>
       </details>`;
     const list = Array.isArray(s.origins) ? s.origins.filter((o) => o && typeof o === 'object') : [];
-    const origins = list.length ? `<h3>Origins</h3><div class="sources">${list.map((o) => `<div class="s"><span><b>${e(o.label || o.pkg || 'Source')}</b><small>${e(o.pkg || '')}${Array.isArray(o.devices) && o.devices.length ? ` · ${e(o.devices.join(', '))}` : ''}</small><small class="types">${Object.entries(o.types || {}).filter(([, n]) => n).map(([t, n]) => `${e(TYPE[t] || t)} ${Number(n).toLocaleString('en-IN')}`).join(' · ') || 'no new records'}</small></span>${o.preferred ? '<span class="pill real"><i></i>Preferred</span>' : '<span class="pill">Fallback</span>'}</div>`).join('')}</div>` : '';
+    const origins = list.length ? `<h3>Origins</h3><div class="sources">${list.map((o) => `<div class="s"><span><b>${e(o.label || o.pkg || 'Source')}</b><small>${e(o.pkg || '')}${Array.isArray(o.devices) && o.devices.length ? ` · ${e(o.devices.join(', '))}` : ''}</small><small class="types">${Object.entries(o.types || {}).filter(([, n]) => n).map(([t, n]) => `${e(TYPE[t] || t)} ${Number(n).toLocaleString('en-IN')}`).join(' · ') || 'no new records'}</small></span>${o.preferred ? '<span class="pill real"><i></i>Preferred</span>' : '<span class="pill">Fallback</span>'}</div>`).join('')}</div><p class="note">Phone data replaces Takeout per day and metric; totals use one source and never double-count.</p>` : '';
     const dev = s.device && typeof s.device === 'object' ? s.device : {};
     const rng = Array.isArray(s.range) && s.range.length === 2 ? ` (${day(s.range[0])} – ${day(s.range[1])})` : '';
     return `
