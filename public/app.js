@@ -2524,7 +2524,8 @@ function initGoogleHealthCard() {
     const runSync = async (days) => {
       renderCard({ ...s, syncing: true });
       try {
-        const r = await api('/api/google-health/sync', { method: 'POST', body: JSON.stringify({ days, intradayDays: days > 14 ? 7 : 3 }) });
+        const payload = days > 14 ? { days, intradayDays: days } : { days };
+        const r = await api('/api/google-health/sync', { method: 'POST', body: JSON.stringify(payload) });
         const j = await r.json();
         if (!r.ok) { renderCard(j.status || { ...s, syncing: false, lastError: j.error || 'sync_failed' }); return; }
         await load();

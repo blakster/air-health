@@ -371,14 +371,15 @@ async function run() {
       // 2) Delayed Account A API 401 after Account B connects must abort immediately without refreshing B.
       let release401;
       const gate401 = new Promise((r) => { release401 = r; });
+      let bSwapped = false;
       let bRefreshes = 0;
       const conn401 = gh.createConnector({
         dataDir: tmp,
         fetch: async (url) => {
           const u = String(url);
-          if (u === 'https://oauth2.googleapis.com/token') { bRefreshes++; return jsonRes({ access_token: 'tok-b-ref', expires_in: 3600 }); }
+          if (u === 'https://oauth2.googleapis.com/token') { if (bSwapped) bRefreshes++; return jsonRes({ access_token: 'tok-b-ref', expires_in: 3600 }); }
           if (u.includes('/pairedDevices')) { await gate401; return jsonRes({ error: { message: 'unauth' } }, 401); }
-          bRefreshes++;
+          if (bSwapped) bRefreshes++;
           return jsonRes({ dataPoints: [] });
         },
         now: () => nowMs,
@@ -393,6 +394,7 @@ async function run() {
       });
       const p401 = conn401.sync({ days: 2, intradayDays: 0 });
       await new Promise((r) => setTimeout(r, 15));
+      bSwapped = true;
       fs.writeFileSync(authPath, JSON.stringify({ ...beforeSwap, sub: 'sub-user-2', grantId: 'grant-b-401', accessToken: 'tok-user-2-b', refreshToken: 'ref-b-401' }), { mode: 0o600 });
       release401();
       await assert.rejects(() => p401, (e) => e.code === 'auth_changed');
