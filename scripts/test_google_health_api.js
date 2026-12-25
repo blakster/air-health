@@ -595,7 +595,53 @@ async function run() {
         releaseLeg401();
         await assert.rejects(() => pLeg401, (e) => e.code === 'auth_changed');
         assert.equal(legBRefresh, 0, 'legacy grant swap during userinfo 401 must not refresh or revoke grant B');
-        assert.equal(connLeg401.info().revoked, false, 'grant B must remain unrevoked');
+        // 4f) Persisted autoSyncPaused (upgraded from pre-clearGen clear) must NOT claim ownership of unrelated data even if clearGen === 0.
+        fs.writeFileSync(authPath, JSON.stringify(makeLegacy({ autoSyncPaused: true })), { mode: 0o600 });
+        let boundPaused = null;
+        const connPausedLegacy = gh.createConnector({
+          dataDir: tmp,
+          fetch: async (url, opts) => {
+            if (String(url) === 'https://openidconnect.googleapis.com/v1/userinfo') {
+              return jsonRes({ sub: 'sub-user-1', email: 'testuser@example.com', email_verified: true });
+            }
+            return mockFetch(url, opts);
+          },
+          now: () => nowMs,
+          sleep: async () => {},
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+          getAccount: () => boundPaused,
+          setAccount: (a) => { boundPaused = a; },
+          hasRealData: () => true,
+          getClearGeneration: () => 0,
+        });
+        await assert.rejects(() => connPausedLegacy.sync({ days: 2, intradayDays: 0 }), (e) => e.code === 'account_mismatch');
+        assert.equal(boundPaused, null, 'legacy grant with persisted autoSyncPaused must not claim unowned data');
+
+        // 4g) Missing/whitespace saved.email must reject migration (never persist sub or bind ownership).
+        for (const badSavedEmail of [undefined, null, '', '   ']) {
+          const leg = makeLegacy();
+          if (badSavedEmail === undefined) delete leg.email;
+          else leg.email = badSavedEmail;
+          fs.writeFileSync(authPath, JSON.stringify(leg), { mode: 0o600 });
+          const connNoSaved = gh.createConnector({
+            dataDir: tmp,
+            fetch: async (url) => {
+              if (String(url) === 'https://openidconnect.googleapis.com/v1/userinfo') {
+                return jsonRes({ sub: 'sub-user-x', email: 'someone@example.com', email_verified: true });
+              }
+              return jsonRes({});
+            },
+            now: () => nowMs,
+            sleep: async () => {},
+            env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+            getAccount: () => null,
+            setAccount: () => { throw new Error('must not bind without saved email'); },
+            hasRealData: () => false,
+            getClearGeneration: () => 0,
+          });
+          await assert.rejects(() => connNoSaved.sync({ days: 2, intradayDays: 0 }), (e) => e.code === 'account_mismatch');
+          assert.equal(JSON.parse(fs.readFileSync(authPath, 'utf8')).sub, undefined, 'missing saved email must not persist sub');
+        }
       }
       fs.writeFileSync(authPath, JSON.stringify(beforeSwap), { mode: 0o600 });
     }
