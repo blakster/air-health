@@ -3,7 +3,7 @@ const $ = (s, el = document) => el.querySelector(s);
 const view = $('#view');
 let D = null; // dashboard payload
 let charts = [];
-const VALID_RANGES = [7, 14, 30, 60, 90, 0];
+const VALID_RANGES = [1, 7, 14, 30, 60, 90, 0];
 const _savedRangeRaw = localStorage.getItem('range');
 const _savedRangeNum = _savedRangeRaw !== null ? Number(_savedRangeRaw) : NaN;
 let range = VALID_RANGES.includes(_savedRangeNum) ? _savedRangeNum : 30;
@@ -932,7 +932,7 @@ function srcPill() {
   $('#srcpill').innerHTML = html + '<svg aria-hidden="true"><use href="/vendor/health-icons.svg#gear-six"/></svg>'; const t = $('#srcpillTop'); if (t) t.innerHTML = html;
 }
 function rangeSeg() {
-  const opts = [[7, '7d'], [14, '14d'], [30, '30d'], [60, '60d'], [90, '90d'], [0, 'All']];
+  const opts = [[1, '1d'], [7, '7d'], [14, '14d'], [30, '30d'], [60, '60d'], [90, '90d'], [0, 'All']];
   return `<div class="seg" id="rangeSeg" role="group" aria-label="Date range"><span class="seg-thumb" aria-hidden="true"></span>${opts.map(([v, l]) => `<button type="button" data-v="${v}" aria-pressed="${v === range}" class="${v === range ? 'on' : ''}">${l}</button>`).join('')}</div>`;
 }
 function placeThumb(seg, fromX) {
@@ -969,9 +969,12 @@ function windowModel() {
     : [];
   const start = rs[0]?.date || D.range?.[0] || null;
   const end = rs[rs.length - 1]?.date || D.range?.[1] || null;
-  const shortLabel = range ? `${range}d` : 'All';
-  const priorLabel = range ? `prior ${range}d` : '';
-  const dateSpan = start && end ? `${dShort(start)} – ${dShort(end)} · ${range ? `${spanN}d` : `${spanN} days`}` : '';
+  const is1d = range === 1;
+  const shortLabel = is1d ? '1d' : (range ? `${range}d` : 'All');
+  const priorLabel = is1d ? '30d avg' : (range ? `prior ${range}d` : '');
+  const dateSpan = is1d && end
+    ? `${dLong(end)} · single day`
+    : (start && end ? `${dShort(start)} – ${dShort(end)} · ${range ? `${spanN}d` : `${spanN} days`}` : '');
   const vals = (list, k) => list.map((r) => r[k]).filter((v) => v != null && Number.isFinite(+v)).map(Number);
   const meanOf = (arr) => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null);
   const avg = (k, dec = 0) => {
@@ -980,6 +983,10 @@ function windowModel() {
   };
   const prevAvg = (k, dec = 0) => {
     if (!range) return null;
+    if (is1d) {
+      const b = D.summary && D.summary[k] ? D.summary[k].avg30 : null;
+      return b == null ? null : +Number(b).toFixed(dec);
+    }
     const arr = vals(prevRs, k);
     const minReq = range <= 7 ? 2 : Math.min(3, Math.max(2, Math.floor(range / 10)));
     if (arr.length < minReq) return null;
@@ -1053,7 +1060,7 @@ function windowModel() {
     return allEx.filter((ex) => ex.date >= start && ex.date <= end);
   };
   const flags = (pred) => (D.flags || []).filter((f) => (!start || f.date >= start) && (!end || f.date <= end) && (!pred || pred(f)));
-  return { rs, prevRs, start, end, spanN, shortLabel, priorLabel, dateSpan, avg, prevAvg, count, latestIn, deltaHtml, sparkVals, stages, consistency, weekly, workouts, flags };
+  return { rs, prevRs, start, end, spanN, is1d, shortLabel, priorLabel, dateSpan, avg, prevAvg, count, latestIn, deltaHtml, sparkVals, stages, consistency, weekly, workouts, flags };
 }
 function spark(values, color, { goal } = {}) {
   const v = values.map((x) => (x == null ? null : +x));
@@ -1309,12 +1316,27 @@ function sleepBreakdownHtml(sleep) {
   </div>`;
 }
 
-/** Last-night sleep: Timeline (real hypnogram or honest proportion ribbon) + Pulse Breakdown toggle. */
-function sleepStageStrip(sleep) {
+/** Compact nap chip(s) when daytime naps exist on a row (separate from overnight main sleep). */
+function napChipHtml(row, { compact = false } = {}) {
+  if (!row || !(row.nap_minutes > 0)) return '';
+  const times = Array.isArray(row.naps) && row.naps.length
+    ? row.naps.map((n) => {
+        const a = (n.start || '').slice(11, 16), b = (n.end || '').slice(11, 16);
+        return a && b ? `${a}–${b}` : '';
+      }).filter(Boolean).join(', ')
+    : '';
+  if (compact) return `<span class="nap-tag" title="${esc(times ? `Nap ${times}` : 'Daytime nap')}">+${hmShort(row.nap_minutes)} nap</span>`;
+  return `<div class="nap-strip" aria-label="Daytime nap"><span class="nap-pill"><i></i>Nap · <b>${hmShort(row.nap_minutes)}</b>${times ? ` <small>${esc(times)}</small>` : ''}</span><small class="nap-note">Credited to sleep debt · kept separate from overnight timing</small></div>`;
+}
+
+/** Last-night sleep: Timeline (real hypnogram or honest proportion ribbon) + Pulse Breakdown toggle + naps. */
+function sleepStageStrip(sleep, napRow = null) {
+  const napSrc = (sleep && sleep.nap_minutes > 0 ? sleep : null) || (napRow && napRow.nap_minutes > 0 ? napRow : null);
   if (!sleep || sleep.sleep_minutes == null) {
     return `<section class="today-sleep empty" aria-label="Last night sleep">
       <h2 class="section-label">Sleep stages</h2>
-      <p class="calm">No sleep recorded. Wear the band to bed to see stages here.</p>
+      <p class="calm">No overnight sleep recorded. Wear the band to bed to see stages here.</p>
+      ${napSrc ? napChipHtml(napSrc) : ''}
     </section>`;
   }
   const deep = sleep.sleep_deep, light = sleep.sleep_light, rem = sleep.sleep_rem, wake = sleep.sleep_wake;
@@ -1391,6 +1413,7 @@ function sleepStageStrip(sleep) {
     </ul>
     <div id="sleepTimelinePane"${defaultTab === 'timeline' ? '' : ' hidden'}>${timelineHtml}</div>
     ${hasStages ? `<div id="sleepBreakdownPane"${defaultTab === 'breakdown' ? '' : ' hidden'}>${sleepBreakdownHtml(sleep)}</div>` : ''}
+    ${napSrc ? napChipHtml(napSrc) : ''}
   </section>`;
 }
 
@@ -1759,7 +1782,8 @@ function pageToday() {
   if (row.sedentary_minutes != null) push('Sedentary', true, `${fmt(row.sedentary_minutes)} min`, 'Today');
 
   const sleepGoal = D.settings.sleepGoalMinutes;
-  const sleepDetail = sleep && sleep.date !== date ? 'Logged ' + dShort(sleep.date) : 'Goal ' + hm(sleepGoal);
+  const sleepBaseDetail = sleep && sleep.date !== date ? 'Logged ' + dShort(sleep.date) : 'Goal ' + hm(sleepGoal);
+  const sleepDetail = row.nap_minutes > 0 ? `${sleepBaseDetail} · +${hmShort(row.nap_minutes)} nap` : sleepBaseDetail;
   const hmData = row.health_monitor || (sleep && sleep.health_monitor) || null;
   const whyData = (rec && rec.recovery_why) || row.recovery_why || null;
   const stTarget = row.strain_target || null;
@@ -1898,7 +1922,7 @@ function pageToday() {
   ${monitorHtml}
   ${intradayCard()}
   <div class="grid g2 day-detail">
-  ${sleepStageStrip(sleep)}
+  ${sleepStageStrip(sleep, row)}
   <div class="movement">${stepsDayStrip(row, goal)}
   <section class="today-activity" aria-label="Activity mix">
     ${mixBar([
@@ -2094,35 +2118,56 @@ function pageToday() {
 }
 
 function pageOverview() {
-  const wm = windowModel(); const rs = wm.rs;
+  const wm = windowModel();
+  const is1d = wm.is1d;
+  const rs = is1d ? D.rows.slice(-7) : wm.rs;
   const s = D.summary; const lsAny = last('sleep_minutes'); const rec = last('recovery');
+  const latestDay = D.rows[D.rows.length - 1] || {};
   // "Last night" only if the newest sleep is from the last day or two; an old manual log must not read as last night.
   const recent = (r) => r && (Date.parse(D.range[1]) - Date.parse(r.date)) / 864e5 <= 1;
   const ls = recent(lsAny) ? lsAny : null;
   const recLabel = rec ? (rec.recovery_src === 'readiness' ? 'Daily Readiness' : 'Recovery (estimate)') : 'Recovery';
   const recShort = rec && rec.recovery_src === 'readiness' ? 'Readiness' : 'Recovery';
   const c = C();
-  const winFlags = wm.flags();
-  const sleepAvg = wm.avg('sleep_minutes');
-  const recAvg = wm.avg('recovery');
-  const stepsAvg = wm.avg('steps');
-  const rhrAvg = wm.avg('resting_hr', 1);
-  const hrvAvg = wm.avg('hrv', 1);
+  const winFlags = is1d ? D.flags.slice(-6) : wm.flags();
+  const sleepVal = is1d ? (lsAny ? lsAny.sleep_minutes : null) : wm.avg('sleep_minutes');
+  const recVal = is1d ? (rec ? rec.recovery : null) : wm.avg('recovery');
+  const stepsVal = is1d ? (latestDay.steps ?? null) : wm.avg('steps');
+  const rhrVal = is1d ? s.resting_hr.latest : wm.avg('resting_hr', 1);
+  const hrvVal = is1d ? s.hrv.latest : wm.avg('hrv', 1);
+  const sparkRows = is1d ? D.rows.slice(-7) : wm.rs;
+  const spVals = (k) => sparkRows.map((r) => r[k]);
+  const roLbl = (name) => (is1d ? `${name} · latest` : `${name} · ${wm.shortLabel}`);
+  const sleepSub = is1d
+    ? (lsAny ? `${lsAny.nap_minutes > 0 ? `+${hmShort(lsAny.nap_minutes)} nap · ` : ''}${delta(lsAny.sleep_minutes, s.sleep_minutes.avg30, ' min', true, 0, '30d avg') || dShort(lsAny.date)}` : 'No sleep')
+    : wm.deltaHtml('sleep_minutes', ' min', true, 0, ls ? `Last ${hm(ls.sleep_minutes)}` : '');
+  const recSub = is1d
+    ? (rec ? (rec.readiness_state ? `<b>${esc(rec.readiness_state)}</b> · ${dShort(rec.date)}` : delta(rec.recovery, s.recovery?.avg30, '', true, 0, '30d avg') || dShort(rec.date)) : '')
+    : wm.deltaHtml('recovery', '', true, 0, rec ? `Latest <b>${rec.recovery}</b>` : '');
+  const stepsSub = is1d
+    ? (stepsVal != null ? `${Math.round((stepsVal / (D.settings.stepGoal || 10000)) * 100)}% of ${fmt(D.settings.stepGoal)} goal` : 'No steps yet')
+    : wm.deltaHtml('steps', '', true);
+  const rhrSub = is1d
+    ? (delta(s.resting_hr.latest, s.resting_hr.avg30, ' bpm', false, 1, '30d avg') || (s.resting_hr.latestDate ? dShort(s.resting_hr.latestDate) : ''))
+    : wm.deltaHtml('resting_hr', ' bpm', false, 1, s.resting_hr.latest != null ? `Latest <b>${fmt(s.resting_hr.latest, 1)}</b>` : '');
+  const hrvSub = is1d
+    ? (delta(s.hrv.latest, s.hrv.avg30, ' ms', true, 1, '30d avg') || (s.hrv.latestDate ? dShort(s.hrv.latestDate) : ''))
+    : wm.deltaHtml('hrv', ' ms', true, 1, s.hrv.latest != null ? `Latest <b>${fmt(s.hrv.latest, 1)}</b>` : '');
   view.innerHTML = `
   <header class="page"><div><h1>Good ${greet()}${D.settings.displayName && D.settings.displayName !== "there" ? `, ${esc(D.settings.displayName)}` : ""}</h1><p>Latest data ${dFull(D.range[1])}${wm.dateSpan ? ` · <span class="win-span">${esc(wm.dateSpan)}</span>` : ''}</p></div>${rangeSeg()}</header>
   <section class="report-sheet" aria-label="Window summary">
-    <p class="lede">${lede(ls, rec)}</p>
+    <p class="lede">${lede(ls, rec)}${is1d ? ` <a class="lede-link" href="#/today">Open full day →</a>` : ''}</p>
     <div class="readouts">
-      ${readout(`Sleep · ${wm.shortLabel}`, c.sleep, hm(sleepAvg), '', wm.deltaHtml('sleep_minutes', ' min', true, 0, ls ? `Last ${hm(ls.sleep_minutes)}` : ''), spark(wm.sparkVals('sleep_minutes'), c.sleep))}
-      ${readout(`${recShort} · ${wm.shortLabel}`, c.recov, fmt(recAvg), recAvg != null ? '/100' : '', wm.deltaHtml('recovery', '', true, 0, rec ? `Latest <b>${rec.recovery}</b>` : ''), spark(wm.sparkVals('recovery'), c.recov))}
-      ${readout(`Steps · ${wm.shortLabel}`, c.steps, fmt(stepsAvg), '', wm.deltaHtml('steps', '', true), spark(wm.sparkVals('steps'), c.steps, { goal: D.settings.stepGoal }))}
-      ${readout(`Resting HR · ${wm.shortLabel}`, c.heart, fmt(rhrAvg, 1), rhrAvg != null ? 'bpm' : '', wm.deltaHtml('resting_hr', ' bpm', false, 1, s.resting_hr.latest != null ? `Latest <b>${fmt(s.resting_hr.latest, 1)}</b>` : ''), spark(wm.sparkVals('resting_hr'), c.heart))}
-      ${readout(`HRV · ${wm.shortLabel}`, c.hrv, fmt(hrvAvg, 1), hrvAvg != null ? 'ms' : '', wm.deltaHtml('hrv', ' ms', true, 1, s.hrv.latest != null ? `Latest <b>${fmt(s.hrv.latest, 1)}</b>` : ''), spark(wm.sparkVals('hrv'), c.hrv))}
+      ${readout(roLbl('Sleep'), c.sleep, hm(sleepVal), '', sleepSub, spark(spVals('sleep_minutes'), c.sleep))}
+      ${readout(roLbl(recShort), c.recov, fmt(recVal), recVal != null ? '/100' : '', recSub, spark(spVals('recovery'), c.recov))}
+      ${readout(is1d ? 'Steps · today' : `Steps · ${wm.shortLabel}`, c.steps, fmt(stepsVal), '', stepsSub, spark(spVals('steps'), c.steps, { goal: D.settings.stepGoal }))}
+      ${readout(roLbl('Resting HR'), c.heart, fmt(rhrVal, 1), rhrVal != null ? 'bpm' : '', rhrSub, spark(spVals('resting_hr'), c.heart))}
+      ${readout(roLbl('HRV'), c.hrv, fmt(hrvVal, 1), hrvVal != null ? 'ms' : '', hrvSub, spark(spVals('hrv'), c.hrv))}
     </div>
   </section>
   <div class="grid split">
-    <div class="card"><h2>Recovery &amp; sleep ${legend([['ln', c.recov, recLabel, 0], ['', c.sleep, 'Asleep', 1]])}</h2><div class="chart"><canvas id="c1"></canvas></div></div>
-    <div class="card"><h2>Resting HR &amp; HRV ${legend([['ln', c.heart, 'RHR bpm', 0], ['ln', c.hrv, 'HRV ms', 1]])}</h2><div class="chart"><canvas id="c3"></canvas></div></div>
+    <div class="card"><h2>Recovery &amp; sleep ${is1d ? '<small>7d context</small>' : ''} ${legend([['ln', c.recov, recLabel, 0], ['', c.sleep, 'Asleep', 1]])}</h2><div class="chart"><canvas id="c1"></canvas></div></div>
+    <div class="card"><h2>Resting HR &amp; HRV ${is1d ? '<small>7d context</small>' : ''} ${legend([['ln', c.heart, 'RHR bpm', 0], ['ln', c.hrv, 'HRV ms', 1]])}</h2><div class="chart"><canvas id="c3"></canvas></div></div>
     <div class="card"><h2>What moves Recovery <small>90d next-day · 90% CI</small></h2>
       ${D.impacts && D.impacts.length ? (() => {
         const list = D.impacts.slice(0, 6);
@@ -2152,8 +2197,8 @@ function pageOverview() {
       <ul class="why-list">${D.fitnessAge.factors.map((f) => `<li><span class="why-k">${esc(f.label)}</span>${divBar(f.years, 2.5, false)}<span class="why-v">${esc(f.detail)}</span><span class="why-z ${f.years <= -0.3 ? 'good' : f.years >= 0.4 ? 'bad' : ''}">${f.years > 0 ? '+' : ''}${fmt(f.years, 1)}y</span></li>`).join('')}</ul>`
       : '<p class="calm">Needs a few more days of data.</p>'}
     </div>
-    <div class="card full worth-card"><h2>Worth a look <span class="row" style="gap:10px"><small>${esc(wm.shortLabel)} · vs 30d baseline</small>${winFlags.length ? coachLink('Review my recent "Worth a look" observations against my 30-day baseline and tell me what stands out.') : ''}</span></h2>
-      ${flagList(winFlags.slice(-6).reverse(), `Everything steady in ${wm.shortLabel === 'All' ? 'your history' : `the last ${wm.shortLabel}`}.`)}</div>
+    <div class="card full worth-card"><h2>Worth a look <span class="row" style="gap:10px"><small>${is1d ? 'Recent · vs 30d baseline' : `${esc(wm.shortLabel)} · vs 30d baseline`}</small>${winFlags.length ? coachLink('Review my recent "Worth a look" observations against my 30-day baseline and tell me what stands out.') : ''}</span></h2>
+      ${flagList(winFlags.slice(-6).reverse(), `Everything steady in ${is1d ? 'recent days' : (wm.shortLabel === 'All' ? 'your history' : `the last ${wm.shortLabel}`)}.`)}</div>
   </div>`;
   chart('c1', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [
     { type: 'line', label: recLabel, data: rs.map((r) => r.recovery), borderColor: c.recov, backgroundColor: c.recov, tension: 0.35, yAxisID: 'y', borderWidth: 2.4, order: 0 },
@@ -2235,13 +2280,179 @@ function needCompareHtml(sp, lastNight) {
   </div>`;
 }
 
+/** Pulse-style Overnight Heart Rate During Sleep card (zoomed bedtime -> wake with lead-in/out & dip %). */
+function sleepHrCard(night) {
+  if (!night || night.sleep_minutes == null) return '';
+  return `<div class="card full sleep-hr-card" id="sleepHrCard" aria-busy="true">
+    <h2>Heart rate during sleep <small id="sleepHrSub">Loading overnight trace…</small></h2>
+    <div class="shr-body" id="sleepHrBody">
+      <div class="shr-trace">
+        <div class="chart shr-chart"><canvas id="shrc" role="img" aria-label="Overnight heart rate during sleep"></canvas></div>
+        <p class="ih-readout shr-readout" id="sleepHrReadout" aria-live="polite"><strong>—</strong><span>bpm during sleep</span></p>
+      </div>
+      <dl class="ih-stats shr-stats" id="sleepHrStats"><div class="ih-mets">${['Lowest', 'Sleep avg', 'Highest', 'Overnight dip'].map((l) => `<div class="ih-stat"><dt>${l}</dt><dd>—</dd><dd class="s"></dd></div>`).join('')}</div></dl>
+    </div>
+  </div>`;
+}
+async function initSleepHr(night) {
+  const card = $('#sleepHrCard');
+  if (!card || !night) return;
+  const setEmpty = (msg) => {
+    if (!card.isConnected) return;
+    card.setAttribute('aria-busy', 'false');
+    const sub = $('#sleepHrSub'); if (sub) sub.textContent = '';
+    const body = $('#sleepHrBody'); if (body) body.innerHTML = `<div class="chart is-empty"><p class="nodata">${esc(msg)}</p></div>`;
+  };
+  if (night.bed_clock == null || night.wake_clock == null) return setEmpty('Bedtime and wake time not recorded for this night.');
+  try {
+    const toMin = (v) => ((Math.round(v + 720) % 1440) + 1440) % 1440;
+    const bedMin = toMin(night.bed_clock);
+    const wakeMin = toMin(night.wake_clock);
+    const crossesMidnight = bedMin > wakeMin;
+    const prevDate = addDayISO(night.date, -1);
+    const [dayCur, dayPrev] = await Promise.all([
+      ihDay(night.date),
+      crossesMidnight ? ihDay(prevDate) : Promise.resolve(null),
+    ]);
+    if (!card.isConnected) return;
+    const pad = 20; // Pulse-style 20m lead-in / lead-out outside sleep boundaries
+    // Linear minute timeline relative to 00:00 of night.date (negative minutes = previous evening)
+    const sleepStart = crossesMidnight ? bedMin - 1440 : bedMin;
+    const sleepEnd = wakeMin;
+    const winStart = sleepStart - pad;
+    const winEnd = Math.min(1439, sleepEnd + pad);
+    const pts = [];
+    const inSleepVals = [];
+    let lo = null, loX = null, hi = null, hiX = null;
+    for (let x = winStart; x <= winEnd; x++) {
+      let v = null;
+      if (x < 0) v = dayPrev && Array.isArray(dayPrev.avg) ? dayPrev.avg[x + 1440] : null;
+      else v = dayCur && Array.isArray(dayCur.avg) ? dayCur.avg[x] : null;
+      pts.push({ x, y: v });
+      if (v != null && x >= sleepStart && x <= sleepEnd) {
+        inSleepVals.push(v);
+        if (lo == null || v < lo) { lo = v; loX = x; }
+        if (hi == null || v > hi) { hi = v; hiX = x; }
+      }
+    }
+    if (inSleepVals.length < 5) return setEmpty('No per-minute overnight heart rate recorded for this night.');
+    const avgSleep = inSleepVals.reduce((a, b) => a + b, 0) / inSleepVals.length;
+    // Daytime awake HR on night.date for Overnight Dip % (healthy target >= 10%)
+    let dipTxt = '—', dipSub = 'vs daytime HR';
+    if (dayCur && Array.isArray(dayCur.avg)) {
+      const awakeVals = [];
+      for (let m = Math.max(0, sleepEnd + 30); m < 1440; m++) if (dayCur.avg[m] != null) awakeVals.push(dayCur.avg[m]);
+      if (awakeVals.length >= 30) {
+        const avgDay = awakeVals.reduce((a, b) => a + b, 0) / awakeVals.length;
+        const dipPct = Math.round(((avgDay - avgSleep) / avgDay) * 100);
+        dipTxt = `${dipPct > 0 ? '−' : '+'}${Math.abs(dipPct)}<small>%</small>`;
+        dipSub = dipPct >= 10 ? 'Healthy dip (≥10%)' : `Day avg ${fmt(avgDay)} bpm`;
+      }
+    }
+    const fmtRel = (x) => hhmm(((x % 1440) + 1440) % 1440);
+    card.setAttribute('aria-busy', 'false');
+    const sub = $('#sleepHrSub');
+    if (sub) sub.textContent = `${dLong(night.date)} · ${fmtRel(sleepStart)} → ${fmtRel(sleepEnd)} IST`;
+    const stats = $('#sleepHrStats');
+    if (stats) {
+      stats.innerHTML = `<div class="ih-mets">
+        <div class="ih-stat"><dt>Lowest</dt><dd>${fmt(lo)}<small>bpm</small></dd><dd class="s">at ${fmtRel(loX)}</dd></div>
+        <div class="ih-stat"><dt>Sleep avg</dt><dd>${fmt(avgSleep)}<small>bpm</small></dd><dd class="s">${night.resting_hr != null ? `RHR ${fmt(night.resting_hr, 1)}` : `${inSleepVals.length} min`}</dd></div>
+        <div class="ih-stat"><dt>Highest</dt><dd>${fmt(hi)}<small>bpm</small></dd><dd class="s">at ${fmtRel(hiX)}</dd></div>
+        <div class="ih-stat"><dt>Overnight dip</dt><dd>${dipTxt}</dd><dd class="s">${esc(dipSub)}</dd></div>
+      </div>`;
+    }
+    const readoutEl = $('#sleepHrReadout');
+    const setShrReadout = (bpm, relMin) => {
+      if (!readoutEl) return;
+      if (bpm == null) readoutEl.innerHTML = `<strong>${fmt(avgSleep)}</strong><span>bpm avg during sleep</span>`;
+      else readoutEl.innerHTML = `<strong>${fmt(bpm)}</strong><span>bpm at ${fmtRel(relMin)} IST</span>`;
+    };
+    setShrReadout(null, 0);
+    const c = C();
+    const yMin = Math.max(36, Math.floor((lo - 4) / 5) * 5);
+    const yMax = Math.ceil((hi + 5) / 5) * 5;
+    const sleepShadePlugin = {
+      id: 'sleepShade',
+      beforeDatasetsDraw(ch) {
+        const { ctx: g, chartArea: a, scales: { x } } = ch;
+        if (!a || !x) return;
+        const x1 = Math.max(a.left, x.getPixelForValue(sleepStart));
+        const x2 = Math.min(a.right, x.getPixelForValue(sleepEnd));
+        if (x2 - x1 < 4) return;
+        g.save();
+        g.fillStyle = alpha(C().sleep, 0.09);
+        g.fillRect(x1, a.top, x2 - x1, a.bottom - a.top);
+        g.strokeStyle = alpha(C().sleep, 0.35);
+        g.setLineDash([3, 3]);
+        g.beginPath();
+        g.moveTo(x1, a.top); g.lineTo(x1, a.bottom);
+        g.moveTo(x2, a.top); g.lineTo(x2, a.bottom);
+        g.stroke();
+        g.restore();
+      },
+    };
+    const cv = $('#shrc');
+    if (!cv) return;
+    chart('shrc', {
+      type: 'line', _noGuide: true,
+      data: { datasets: [{
+        label: 'Sleep HR', data: pts, borderColor: c.heart, backgroundColor: 'transparent', fill: false,
+        borderWidth: 2, spanGaps: false, tension: 0.15, pointRadius: 0, pointHoverRadius: 0,
+        segment: { borderColor: (ctx) => { const x = ctx.p0 && ctx.p0.parsed ? ctx.p0.parsed.x : 0; return (x < sleepStart || x >= sleepEnd) ? alpha(c.heart, 0.32) : c.heart; } },
+      }] },
+      options: {
+        parsing: false, normalized: true, events: [],
+        animation: reduceMotion() ? false : { duration: 360, easing: 'easeOutCubic' },
+        layout: { padding: { top: 12, bottom: 4, left: 4, right: 4 } },
+        plugins: { tooltip: { enabled: false } },
+        scales: {
+          x: { type: 'linear', min: winStart, max: winEnd, grid: { display: false }, border: { display: true, color: alpha(c.ink, 0.2) },
+            ticks: { maxTicksLimit: 6, maxRotation: 0, color: c.ink3, callback: (v) => fmtRel(Math.round(v)) } },
+          y: yScale({ min: yMin, max: yMax, ticks: { maxTicksLimit: 5 } }),
+        },
+      },
+      plugins: [sleepShadePlugin, ditherAreaPlugin({ color: () => C().heart, level: 0.52, cell: 3, intraday: true }), ihTroughPlugin(lo, loX - 0.5), ihHoverDot],
+    });
+    const shrChart = charts[charts.length - 1];
+    const worn = pts.map((p, idx) => (p.y != null ? { idx, x: p.x, bpm: p.y } : null)).filter(Boolean);
+    bindPointerScrub(cv, {
+      onMove: (e) => {
+        if (!shrChart || !worn.length) return;
+        const area = shrChart.chartArea; const xs = shrChart.scales && shrChart.scales.x;
+        if (!area || !xs || area.right <= area.left) return;
+        const pos = Chart.helpers.getRelativePosition({ clientX: e.clientX, clientY: area.top + 1 }, shrChart);
+        const targetX = xs.getValueForPixel(Math.min(area.right, Math.max(area.left, pos.x)));
+        let best = worn[0], bestD = Infinity;
+        for (const w of worn) { const d = Math.abs(w.x - targetX); if (d < bestD) { bestD = d; best = w; } }
+        if (bestD > 20) return;
+        shrChart.setActiveElements([{ datasetIndex: 0, index: best.idx }]);
+        shrChart.draw();
+        setShrReadout(best.bpm, best.x);
+      },
+      onClear: () => {
+        if (shrChart) { shrChart.setActiveElements([]); shrChart.draw(); }
+        setShrReadout(null, 0);
+      },
+    });
+  } catch {
+    setEmpty('Could not load overnight heart rate.');
+  }
+}
+
 function pageSleep() {
-  const wm = windowModel(); const rs = wm.rs;
-  const s = D.summary; const cons = wm.consistency() || D.consistency;
-  const st = wm.stages(); const hasStages = D.available.sleep_deep && (st.sleep_deep != null || st.sleep_light != null || st.sleep_rem != null);
+  const wm = windowModel(); const is1d = wm.is1d;
+  const s = D.summary; const c = C();
+  const lastNight = last('sleep_minutes');
+  const rs = is1d ? (lastNight ? [lastNight] : wm.rs) : wm.rs;
+  const cons = is1d ? null : (wm.consistency() || D.consistency);
+  const st = is1d && lastNight
+    ? { sleep_deep: lastNight.sleep_deep, sleep_light: lastNight.sleep_light, sleep_rem: lastNight.sleep_rem, sleep_wake: lastNight.sleep_wake, nights: lastNight.sleep_deep != null ? 1 : 0 }
+    : wm.stages();
+  const hasStages = D.available.sleep_deep && (st.sleep_deep != null || st.sleep_light != null || st.sleep_rem != null);
   const asleepTot = (st.sleep_deep || 0) + (st.sleep_light || 0) + (st.sleep_rem || 0) || 1;
-  const rec = wm.latestIn('recovery') || last('recovery'); const c = C();
-  const nights = rs.filter((r) => r.sleep_minutes != null).reverse(); const lastNight = last('sleep_minutes');
+  const rec = (is1d && lastNight && lastNight.recovery != null ? lastNight : null) || wm.latestIn('recovery') || last('recovery');
+  const nights = (is1d ? D.rows.slice(-14) : rs).filter((r) => r.sleep_minutes != null).reverse();
   const recName = rec && rec.recovery_src === 'readiness' ? 'Daily Readiness' : 'Recovery (estimate)';
   const recShort = rec && rec.recovery_src === 'readiness' ? 'Readiness' : 'Recovery';
   const sp = D.sleepPlanner;
@@ -2250,55 +2461,32 @@ function pageSleep() {
   const activeWake = sp ? (customWake || sp.expectedWake) : null;
   const plannerTargets = sp ? (customWake ? computeBedTargets(customWake, sp.tonightNeedMin, sp.efficiencyPct) : sp.targets) : null;
   const ss = D.sleepScore || { avg7: s.sleep_score.avg7, prev7: s.sleep_score.prev7, count: s.sleep_score.count, isEstimate: false, hasEstimate: false };
-  const ssWinAvg = wm.avg('sleep_score_val');
+  const ssWinAvg = is1d ? (lastNight ? lastNight.sleep_score_val : null) : wm.avg('sleep_score_val');
   const hasSleepScore = ss.count > 0;
   const ssTitle = ss.isEstimate ? 'Sleep score (estimate)' : 'Sleep score';
-  const ssReadoutLabel = ss.isEstimate ? `Sleep score (est.) · ${wm.shortLabel}` : `Sleep score · ${wm.shortLabel}`;
+  const ssReadoutLabel = is1d
+    ? (ss.isEstimate ? 'Sleep score (est.) · 1d' : 'Sleep score · 1d')
+    : (ss.isEstimate ? `Sleep score (est.) · ${wm.shortLabel}` : `Sleep score · ${wm.shortLabel}`);
   const ssSub = hasSleepScore
-    ? wm.deltaHtml('sleep_score_val', '', true, 0, ss.isEstimate ? 'Duration, efficiency, stages & timing' : '')
+    ? (is1d
+      ? (delta(ssWinAvg, ss.avg30, '', true, 0, '30d avg') || (ss.isEstimate ? 'Duration, efficiency, stages & timing' : ''))
+      : wm.deltaHtml('sleep_score_val', '', true, 0, ss.isEstimate ? 'Duration, efficiency, stages & timing' : ''))
     : 'No sleep logged yet';
-  const sleepWinAvg = wm.avg('sleep_minutes');
-  const recWinAvg = wm.avg('recovery');
-  // Pulse-style Recovery tier breakdown counts for the active range
-  const recVals = rs.map((r) => r.recovery).filter((v) => v != null);
-  const tierHigh = recVals.filter((v) => v >= 70).length;
-  const tierMid = recVals.filter((v) => v >= 45 && v < 70).length;
-  const tierLow = recVals.filter((v) => v < 45).length;
-  const tierTot = recVals.length;
-  const tierStripHtml = tierTot ? `<div class="tier-strip" aria-label="Recovery breakdown in ${esc(wm.shortLabel)}">
-    <div class="tier-bar" aria-hidden="true">
-      ${tierHigh ? `<i class="hi" style="width:${(tierHigh / tierTot * 100).toFixed(1)}%"></i>` : ''}
-      ${tierMid ? `<i class="mid" style="width:${(tierMid / tierTot * 100).toFixed(1)}%"></i>` : ''}
-      ${tierLow ? `<i class="lo" style="width:${(tierLow / tierTot * 100).toFixed(1)}%"></i>` : ''}
-    </div>
-    <div class="tier-counts">
-      <span><b class="hi"></b>Peak (70+) <strong>${tierHigh}d</strong></span>
-      <span><b class="mid"></b>Steady (45–69) <strong>${tierMid}d</strong></span>
-      <span><b class="lo"></b>Low (&lt;45) <strong>${tierLow}d</strong></span>
-    </div>
-  </div>` : '';
-  view.innerHTML = `
-  <header class="page"><div><h1>Sleep and recovery</h1><p>Duration, stages, timing and readiness${wm.dateSpan ? ` · <span class="win-span">${esc(wm.dateSpan)}</span>` : ''}</p></div>${rangeSeg()}</header>
-  <section class="report-sheet"><div class="readouts r4">
-    ${readout(`Average sleep · ${wm.shortLabel}`, c.sleep, hm(sleepWinAvg), '', wm.deltaHtml('sleep_minutes', ' min', true), spark(wm.sparkVals('sleep_minutes'), c.sleep))}
-    ${readout(ssReadoutLabel, c.sleepLight, fmt(ssWinAvg), hasSleepScore && ssWinAvg != null ? 'of 100' : '', ssSub, hasSleepScore ? spark(wm.sparkVals('sleep_score_val'), c.sleepLight) : '')}
-    ${readout(`Bed &amp; wake · ${wm.shortLabel}`, c.ink3, cons ? `${cons.avgBedtime}<small>to</small> ${cons.avgWaketime}` : '—', '', cons ? `Regularity <b>${cons.score}</b>/100 · ±${cons.sdBedMin}m bedtime` : '')}
-    ${readout(`${recShort} · ${wm.shortLabel}`, c.recov, fmt(recWinAvg), recWinAvg != null ? 'of 100' : '', wm.deltaHtml('recovery', '', true, 0, rec ? (rec.readiness_state ? `Latest ${rec.recovery} (${esc(rec.readiness_state)})` : `Latest <b>${rec.recovery}</b>`) : ''), spark(wm.sparkVals('recovery'), c.recov))}
-  </div></section>
-  <div class="grid g2">
-    ${sp ? `<div class="card full"><h2>Tonight’s sleep planner <span class="planner-ctl" id="plannerCtl"><label for="plannerWake">Wake</label><span class="time-pill"><input type="time" id="plannerWake" value="${esc(activeWake)}" aria-label="Target wake time"><button type="button" class="time-pop-btn" id="plannerWakeBtn" aria-expanded="false" aria-haspopup="dialog" aria-label="Choose target wake time">${CHEV_DN}</button></span><button type="button" class="planner-reset" id="plannerReset"${customWake ? '' : ' hidden'}>Reset (${esc(sp.expectedWake)})</button><small>${sp.efficiencyPct}% avg efficiency</small></span></h2>
-      <div class="planner-grid">
-        <div class="planner-meta">
-          <div><span>Tonight’s need</span><strong>${hm(sp.tonightNeedMin)}</strong><small>Base ${hm(sp.baseNeedMin)}${sp.debtMin ? ` + debt` : ''}${sp.strainExtraMin ? ` + ${sp.strainExtraMin}m strain` : ''}</small></div>
-          <div><span>14-night sleep debt</span><strong>${sp.debtMin ? hm(sp.debtMin) : '0m'}</strong><small>${sp.debtMin ? '20% folded into tonight’s need' : 'Bank is clear'}</small></div>
-          ${needCompareHtml(sp, lastNight)}
-        </div>
-        <div class="planner-beds" id="plannerBeds">${bedTiersHtml(plannerTargets)}</div>
-      </div>
-    </div>` : ''}
-    <div class="card full"><h2>${hasStages ? 'Sleep stages per night' : 'Sleep duration'} ${hasStages ? legend([['', c.sleep, 'Deep', 0], ['', c.sleepLight, 'Light', 1], ['', c.rem, 'REM', 2], ['', c.wake, 'Awake', 3], ['dash', c.goal, 'Goal']]) : ''}</h2><div class="chart lg"><canvas id="s1"></canvas></div></div>
-    <div class="card"><h2>Bed &amp; wake <small>${cons ? `Usual ${cons.avgBedtime}–${cons.avgWaketime} (±${cons.sdBedMin}m)` : 'Bedtime to wake'}</small></h2><div class="chart"><canvas id="s2"></canvas></div></div>
-    <div class="card"><h2>Stage mix <small>${esc(wm.shortLabel)} avg · ${plural(st.nights, 'night')} · hover or tap</small></h2>${hasStages ? (() => {
+  const sleepWinAvg = is1d ? (lastNight ? lastNight.sleep_minutes : null) : wm.avg('sleep_minutes');
+  const recWinAvg = is1d ? (rec ? rec.recovery : null) : wm.avg('recovery');
+  const sleepReadoutSub = is1d
+    ? (lastNight ? `${lastNight.nap_minutes > 0 ? `+${hmShort(lastNight.nap_minutes)} nap · ` : ''}${delta(lastNight.sleep_minutes, s.sleep_minutes.avg30, ' min', true, 0, '30d avg') || dShort(lastNight.date)}` : 'No sleep logged')
+    : wm.deltaHtml('sleep_minutes', ' min', true);
+  const bedReadoutVal = is1d
+    ? (lastNight && lastNight.bed_clock != null ? `${clock(lastNight.bed_clock)}<small>to</small> ${clock(lastNight.wake_clock)}` : '—')
+    : (cons ? `${cons.avgBedtime}<small>to</small> ${cons.avgWaketime}` : '—');
+  const bedReadoutSub = is1d
+    ? (lastNight && lastNight.sleep_efficiency != null ? `Efficiency <b>${lastNight.sleep_efficiency}%</b>${lastNight.time_in_bed ? ` · ${hm(lastNight.time_in_bed)} in bed` : ''}` : (lastNight ? dLong(lastNight.date) : ''))
+    : (cons ? `Regularity <b>${cons.score}</b>/100 · ±${cons.sdBedMin}m bedtime` : '');
+  const recReadoutSub = is1d
+    ? (rec ? (rec.readiness_state ? `State <b>${esc(rec.readiness_state)}</b> · ${dShort(rec.date)}` : (delta(rec.recovery, s.recovery?.avg30, '', true, 0, '30d avg') || dShort(rec.date))) : '')
+    : wm.deltaHtml('recovery', '', true, 0, rec ? (rec.readiness_state ? `Latest ${rec.recovery} (${esc(rec.readiness_state)})` : `Latest <b>${rec.recovery}</b>`) : '');
+  const stageMixCard = `<div class="card"><h2>Stage mix <small>${is1d && lastNight ? `${dLong(lastNight.date)} · hover or tap` : `${esc(wm.shortLabel)} avg · ${plural(st.nights, 'night')} · hover or tap`}</small></h2>${hasStages ? (() => {
       // Donut slices strictly represent 100% of asleep stages so center "asleep" readout matches slice geometry.
       const asleepRows = [
         { label: 'Deep', v: st.sleep_deep || 0, color: c.sleep, fill: 'gradient', pct: Math.round((st.sleep_deep || 0) / asleepTot * 100) },
@@ -2319,11 +2507,62 @@ function pageSleep() {
           return `<button type="button" class="ring-row"${sIdx >= 0 ? ` data-slice="${sIdx}" aria-pressed="false"` : ' disabled'}><span class="rr-k"><i style="background:${x.color}"></i>${x.label}</span><span class="rr-v">${hm(x.v)}</span><span class="rr-p">${x.pct}%</span></button>`;
         }).join('')}${awakeMin > 0 ? `<div class="ring-row ring-awake"><span class="rr-k"><i style="background:${c.wake}"></i>Awake</span><span class="rr-v">${hm(awakeMin)}</span><span class="rr-p">${awakePct}% in bed</span></div>` : ''}</div>
       </div>`;
-    })() : '<p class="calm">No stage data in this range.</p>'}</div>
-    <div class="card"><h2>${recName} ${legend([['', c.pos, '70+'], ['', c.recov, '45–69'], ['', c.heart, '<45']])}</h2>${tierStripHtml}<div class="chart"><canvas id="s3"></canvas></div></div>
-    <div class="card"><h2>${ssTitle} ${hasSleepScore ? legend([['ln', c.sleep, 'Nightly', 0], ['ln', c.ink, '7-day average', 1]]) : ''}</h2>${hasSleepScore ? '<div class="chart"><canvas id="s5"></canvas></div>' : '<p class="calm">No sleep nights logged yet.</p>'}</div>
-    <div class="card full"><h2>Nights in ${esc(wm.shortLabel)} <span class="row" style="gap:8px"><small>${plural(nights.length, 'night')}</small>${nights.length > 7 ? `<button type="button" class="btn ghost why-btn" id="nightsMore" aria-expanded="false">Show all ${nights.length}</button>` : ''}</span></h2>${nights.length ? `<div class="tablewrap"><table><thead><tr><th>Night ending</th><th class="num">Bed</th><th class="num">Wake</th><th class="num">Asleep</th><th class="num">Deep</th><th class="num">REM</th><th class="num">Awake</th><th class="num">${ss.isEstimate ? 'Score (est.)' : 'Score'}</th><th class="num">Readiness</th></tr></thead><tbody>
-      ${nights.map((r, i) => `<tr class="is-link${i >= 7 ? ' night-extra' : ''}" data-href="#/today?day=${esc(r.date)}"${i >= 7 ? ' hidden' : ''}><td><a class="row-date" href="#/today?day=${esc(r.date)}">${dLong(r.date)}</a></td><td class="num">${clock(r.bed_clock)}</td><td class="num">${clock(r.wake_clock)}</td><td class="num">${hm(r.sleep_minutes)}</td><td class="num">${r.sleep_deep != null ? r.sleep_deep + ' min' : '—'}</td><td class="num">${r.sleep_rem != null ? r.sleep_rem + ' min' : '—'}</td><td class="num">${r.sleep_wake != null ? r.sleep_wake + ' min' : '—'}</td><td class="num"${r.sleep_score_src === 'estimate' ? ' title="Estimated from duration, efficiency, stages &amp; timing"' : ''}>${r.sleep_score_val ?? '—'}</td><td class="num">${r.readiness ?? '—'}</td></tr>`).join('')}</tbody></table></div>` : `<p class="calm">No nights tracked in this window.${lastNight ? ` The last sleep on record ends ${dLong(lastNight.date)}.` : ''} Wear the band to bed to fill this in.</p>`}</div>
+    })() : '<p class="calm">No stage data in this range.</p>'}</div>`;
+  const plannerCard = sp ? `<div class="card full"><h2>Tonight’s sleep planner <span class="planner-ctl" id="plannerCtl"><label for="plannerWake">Wake</label><span class="time-pill"><input type="time" id="plannerWake" value="${esc(activeWake)}" aria-label="Target wake time"><button type="button" class="time-pop-btn" id="plannerWakeBtn" aria-expanded="false" aria-haspopup="dialog" aria-label="Choose target wake time">${CHEV_DN}</button></span><button type="button" class="planner-reset" id="plannerReset"${customWake ? '' : ' hidden'}>Reset (${esc(sp.expectedWake)})</button><small>${sp.efficiencyPct}% avg efficiency</small></span></h2>
+      <div class="planner-grid">
+        <div class="planner-meta">
+          <div><span>Tonight’s need</span><strong>${hm(sp.tonightNeedMin)}</strong><small>Base ${hm(sp.baseNeedMin)}${sp.debtMin ? ` + debt` : ''}${sp.strainExtraMin ? ` + ${sp.strainExtraMin}m strain` : ''}</small></div>
+          <div><span>14-night sleep debt</span><strong>${sp.debtMin ? hm(sp.debtMin) : '0m'}</strong><small>${sp.debtMin ? '20% folded into tonight’s need' : 'Bank is clear'}</small></div>
+          ${needCompareHtml(sp, lastNight)}
+        </div>
+        <div class="planner-beds" id="plannerBeds">${bedTiersHtml(plannerTargets)}</div>
+      </div>
+    </div>` : '';
+  const nightsCard = `<div class="card full"><h2>${is1d ? 'Recent nights' : `Nights in ${esc(wm.shortLabel)}`} <span class="row" style="gap:8px"><small>${plural(nights.length, 'night')}</small>${nights.length > 7 ? `<button type="button" class="btn ghost why-btn" id="nightsMore" aria-expanded="false">Show all ${nights.length}</button>` : ''}</span></h2>${nights.length ? `<div class="tablewrap"><table><thead><tr><th>Night ending</th><th class="num">Bed</th><th class="num">Wake</th><th class="num">Asleep</th><th class="num">Deep</th><th class="num">REM</th><th class="num">Awake</th><th class="num">${ss.isEstimate ? 'Score (est.)' : 'Score'}</th><th class="num">Readiness</th></tr></thead><tbody>
+      ${nights.map((r, i) => `<tr class="is-link${i >= 7 ? ' night-extra' : ''}" data-href="#/today?day=${esc(r.date)}"${i >= 7 ? ' hidden' : ''}><td><a class="row-date" href="#/today?day=${esc(r.date)}">${dLong(r.date)}</a></td><td class="num">${clock(r.bed_clock)}</td><td class="num">${clock(r.wake_clock)}</td><td class="num">${hm(r.sleep_minutes)}${r.nap_minutes > 0 ? ` ${napChipHtml(r, { compact: true })}` : ''}</td><td class="num">${r.sleep_deep != null ? r.sleep_deep + ' min' : '—'}</td><td class="num">${r.sleep_rem != null ? r.sleep_rem + ' min' : '—'}</td><td class="num">${r.sleep_wake != null ? r.sleep_wake + ' min' : '—'}</td><td class="num"${r.sleep_score_src === 'estimate' ? ' title="Estimated from duration, efficiency, stages &amp; timing"' : ''}>${r.sleep_score_val ?? '—'}</td><td class="num">${r.readiness ?? '—'}</td></tr>`).join('')}</tbody></table></div>` : `<p class="calm">No nights tracked in this window.${lastNight ? ` The last sleep on record ends ${dLong(lastNight.date)}.` : ''} Wear the band to bed to fill this in.</p>`}</div>`;
+  // Pulse-style Recovery tier breakdown counts for multi-day ranges
+  const recVals = rs.map((r) => r.recovery).filter((v) => v != null);
+  const tierHigh = recVals.filter((v) => v >= 70).length;
+  const tierMid = recVals.filter((v) => v >= 45 && v < 70).length;
+  const tierLow = recVals.filter((v) => v < 45).length;
+  const tierTot = recVals.length;
+  const tierStripHtml = !is1d && tierTot ? `<div class="tier-strip" aria-label="Recovery breakdown in ${esc(wm.shortLabel)}">
+    <div class="tier-bar" aria-hidden="true">
+      ${tierHigh ? `<i class="hi" style="width:${(tierHigh / tierTot * 100).toFixed(1)}%"></i>` : ''}
+      ${tierMid ? `<i class="mid" style="width:${(tierMid / tierTot * 100).toFixed(1)}%"></i>` : ''}
+      ${tierLow ? `<i class="lo" style="width:${(tierLow / tierTot * 100).toFixed(1)}%"></i>` : ''}
+    </div>
+    <div class="tier-counts">
+      <span><b class="hi"></b>Peak (70+) <strong>${tierHigh}d</strong></span>
+      <span><b class="mid"></b>Steady (45–69) <strong>${tierMid}d</strong></span>
+      <span><b class="lo"></b>Low (&lt;45) <strong>${tierLow}d</strong></span>
+    </div>
+  </div>` : '';
+  const sleepSpanText = is1d && lastNight ? `${dLong(lastNight.date)} · single night` : wm.dateSpan;
+  view.innerHTML = `
+  <header class="page"><div><h1>Sleep and recovery</h1><p>Duration, stages, timing and readiness${sleepSpanText ? ` · <span class="win-span">${esc(sleepSpanText)}</span>` : ''}</p></div>${rangeSeg()}</header>
+  <section class="report-sheet"><div class="readouts r4">
+    ${readout(is1d ? 'Last night · 1d' : `Average sleep · ${wm.shortLabel}`, c.sleep, hm(sleepWinAvg), '', sleepReadoutSub, is1d ? '' : spark(wm.sparkVals('sleep_minutes'), c.sleep))}
+    ${readout(ssReadoutLabel, c.sleepLight, fmt(ssWinAvg), hasSleepScore && ssWinAvg != null ? 'of 100' : '', ssSub, !is1d && hasSleepScore ? spark(wm.sparkVals('sleep_score_val'), c.sleepLight) : '')}
+    ${readout(is1d ? 'Bed &amp; wake · 1d' : `Bed &amp; wake · ${wm.shortLabel}`, c.ink3, bedReadoutVal, '', bedReadoutSub)}
+    ${readout(`${recShort} · ${wm.shortLabel}`, c.recov, fmt(recWinAvg), recWinAvg != null ? 'of 100' : '', recReadoutSub, is1d ? '' : spark(wm.sparkVals('recovery'), c.recov))}
+  </div></section>
+  <div class="grid g2">
+    ${is1d ? `
+      ${sleepStageStrip(lastNight)}
+      ${stageMixCard}
+      ${sleepHrCard(lastNight)}
+      ${plannerCard}
+      ${nightsCard}
+    ` : `
+      ${plannerCard}
+      <div class="card full"><h2>${hasStages ? 'Sleep stages per night' : 'Sleep duration'} ${hasStages ? legend([['', c.sleep, 'Deep', 0], ['', c.sleepLight, 'Light', 1], ['', c.rem, 'REM', 2], ['', c.wake, 'Awake', 3], ['dash', c.goal, 'Goal']]) : ''}</h2><div class="chart lg"><canvas id="s1"></canvas></div></div>
+      <div class="card"><h2>Bed &amp; wake <small>${cons ? `Usual ${cons.avgBedtime}–${cons.avgWaketime} (±${cons.sdBedMin}m)` : 'Bedtime to wake'}</small></h2><div class="chart"><canvas id="s2"></canvas></div></div>
+      ${stageMixCard}
+      <div class="card"><h2>${recName} ${legend([['', c.pos, '70+'], ['', c.recov, '45–69'], ['', c.heart, '<45']])}</h2>${tierStripHtml}<div class="chart"><canvas id="s3"></canvas></div></div>
+      <div class="card"><h2>${ssTitle} ${hasSleepScore ? legend([['ln', c.sleep, 'Nightly', 0], ['ln', c.ink, '7-day average', 1]]) : ''}</h2>${hasSleepScore ? '<div class="chart"><canvas id="s5"></canvas></div>' : '<p class="calm">No sleep nights logged yet.</p>'}</div>
+      ${nightsCard}
+    `}
   </div>`;
   const wakeIn = $('#plannerWake');
   const wakeReset = $('#plannerReset');
@@ -2355,6 +2594,11 @@ function pageSleep() {
     nightsMore.textContent = show ? 'Show 7 nights' : `Show all ${nights.length}`;
     nightsMore.setAttribute('aria-expanded', String(!!show));
   };
+  if (is1d) {
+    bindTodayScrubs(lastNight, null, D.settings.stepGoal || 10000);
+    initSleepHr(lastNight);
+    return;
+  }
   const h = (k) => rs.map((r) => (r.sleep_minutes != null && r[k] != null ? +(r[k] / 60).toFixed(2) : null));
   const isUnstaged = (r) => r && r.sleep_minutes != null && r.sleep_deep == null && r.sleep_light == null && r.sleep_rem == null;
   const lightOrClassic = rs.map((r) => (r.sleep_minutes == null ? null : (isUnstaged(r) ? +(r.sleep_minutes / 60).toFixed(2) : (r.sleep_light != null ? +(r.sleep_light / 60).toFixed(2) : null))));
@@ -2436,32 +2680,26 @@ function drawMiniHrCanvas(cv, samples, zones) {
 }
 
 function pageActivity() {
-  const wm = windowModel(); const rs = wm.rs;
+  const wm = windowModel(); const is1d = wm.is1d; const rs = is1d ? D.rows.slice(-7) : wm.rs;
+  const day = D.rows[D.rows.length - 1] || {};
   const k = D.streaks; const c = C();
   const goal = D.settings.stepGoal;
-  const trackedSteps = rs.filter((r) => r.steps != null);
+  const trackedSteps = wm.rs.filter((r) => r.steps != null);
   const hitInWin = trackedSteps.filter((r) => r.steps >= goal).length;
-  const workouts = wm.workouts();
+  const workouts = is1d
+    ? (() => {
+        const allEx = (D.exercises || []).slice().reverse();
+        const cut = addDayISO(day.date || todayIST(), -6);
+        const todayEx = allEx.filter((ex) => ex.date === day.date);
+        return todayEx.length ? todayEx : allEx.filter((ex) => ex.date >= cut);
+      })()
+    : wm.workouts();
   const wk = wm.weekly();
   const hasSplitActive = rs.some((r) => r.very_active_minutes != null || r.fairly_active_minutes != null);
-  const stepsWinAvg = wm.avg('steps');
-  const activeWinAvg = wm.avg('active_minutes');
-  const calWinAvg = wm.avg('calories');
-  view.innerHTML = `
-  <header class="page"><div><h1>Steps and activity</h1><p>Daily movement, active minutes and streaks${wm.dateSpan ? ` · <span class="win-span">${esc(wm.dateSpan)}</span>` : ''}</p></div>${rangeSeg()}</header>
-  <section class="report-sheet"><div class="readouts r4">
-    ${readout(`Steps · ${wm.shortLabel}`, c.steps, fmt(stepsWinAvg), '', wm.deltaHtml('steps', '', true), spark(wm.sparkVals('steps'), c.steps, { goal }))}
-    ${readout(`Active min · ${wm.shortLabel}`, c.steps, fmt(activeWinAvg), activeWinAvg != null ? 'min' : '', wm.deltaHtml('active_minutes', ' min', true), spark(wm.sparkVals('active_minutes'), c.steps))}
-    ${readout(`Goal hit · ${wm.shortLabel}`, c.ink3, hitInWin, `of ${trackedSteps.length}`, `Streak <b>${k.current}d</b> · longest <b>${k.longest}d</b>`)}
-    ${readout(`Calories · ${wm.shortLabel}`, c.ink3, fmt(calWinAvg), D.available.calories && calWinAvg != null ? 'kcal' : '', D.available.calories ? wm.deltaHtml('calories', '', true) : 'Not in this data', D.available.calories ? spark(wm.sparkVals('calories'), c.ink3) : '')}
-  </div></section>
-  <div class="grid g2">
-    <div class="card full"><h2>Daily steps ${legend([['', c.steps, `Goal met (${fmt(goal)})`], ['', c.barMuted, 'Under goal'], ['ln', c.ink, '7-day average', 0], ['dash', c.goal, 'Goal']])}</h2><div class="chart lg"><canvas id="a1"></canvas></div></div>
-    <div class="card"><h2>Day strain <span class="row" style="gap:8px">${legend([['', c.sleepLight, '<9'], ['', c.recov, '9–14'], ['', c.heart, '14+']])}${(() => { const lr = rs[rs.length - 1]; return lr && lr.acwr != null ? `<span class="pill ${lr.acwr <= 1.3 && lr.acwr >= 0.8 ? 'real' : 'sample'}"><i></i>ACWR ${fmt(lr.acwr, 2)} · ${esc(lr.acwr_band)}</span>` : ''; })()}</span></h2><div class="chart"><canvas id="a5"></canvas></div></div>
-    <div class="card"><h2>Active minutes ${hasSplitActive ? legend([['', c.recov, 'Very', 0], ['', c.steps, 'Fairly', 1]]) : legend([['', c.steps, 'Active min']])}</h2><div class="chart"><canvas id="a2"></canvas></div></div>
-    <div class="card"><h2>Weekly averages <small>Steps/day · ${esc(wm.shortLabel)}</small></h2><div class="chart sm"><canvas id="a3"></canvas></div></div>
-    <div class="card"><h2>Calories burned</h2>${D.available.calories ? '<div class="chart sm"><canvas id="a4"></canvas></div>' : '<p class="calm">Calories are not in this data.</p>'}</div>
-    ${workouts.length ? `<div class="card"><h2>Workouts in ${esc(wm.shortLabel)} <span class="row" style="gap:8px"><small>${plural(workouts.length, 'session')} · tap to inspect</small>${workouts.length > 8 ? `<button type="button" class="btn ghost why-btn" id="workoutsMore" aria-expanded="false">Show all ${workouts.length}</button>` : ''}</span></h2><div class="tablewrap"><table id="workoutsTable"><thead><tr><th>Date</th><th>Activity</th><th class="num">Duration</th><th class="num">Distance</th><th class="num">Calories</th></tr></thead><tbody>
+  const stepsWinAvg = is1d ? (day.steps ?? null) : wm.avg('steps');
+  const activeWinAvg = is1d ? (day.active_minutes ?? null) : wm.avg('active_minutes');
+  const calWinAvg = is1d ? (day.calories ?? null) : wm.avg('calories');
+  const workoutsCard = workouts.length ? `<div class="card"><h2>${is1d ? 'Recent workouts' : `Workouts in ${esc(wm.shortLabel)}`} <span class="row" style="gap:8px"><small>${plural(workouts.length, 'session')} · tap to inspect</small>${workouts.length > 8 ? `<button type="button" class="btn ghost why-btn" id="workoutsMore" aria-expanded="false">Show all ${workouts.length}</button>` : ''}</span></h2><div class="tablewrap"><table id="workoutsTable"><thead><tr><th>Date</th><th>Activity</th><th class="num">Duration</th><th class="num">Distance</th><th class="num">Calories</th></tr></thead><tbody>
       ${workouts.map((ex, i) => {
         const nm = ex.name || ex.type || 'Workout';
         const pace = ex.distance_km > 0.2 && ex.duration_min > 0 ? `${Math.floor(ex.duration_min / ex.distance_km)}:${String(Math.round(((ex.duration_min / ex.distance_km) % 1) * 60)).padStart(2, '0')} /km` : null;
@@ -2477,9 +2715,41 @@ function pageActivity() {
           </div>
           <div class="wk-hr" data-wk-hr="${i}"></div>
         </div></td></tr>`;
-      }).join('')}</tbody></table></div></div>` : ''}
-    <div class="card"><h2>Week by week <small>${esc(wm.shortLabel)}</small></h2><div class="tablewrap"><table><thead><tr><th>Week of</th><th class="num">Steps a day</th><th class="num">Active min a day</th><th class="num">Sleep</th></tr></thead><tbody>
-      ${wk.slice().reverse().map((w) => `<tr><td>${dShort(w.week)}</td><td class="num">${fmt(w.steps)}</td><td class="num">${fmt(w.active_minutes)}</td><td class="num">${hm(w.sleep_minutes)}</td></tr>`).join('')}</tbody></table></div></div>
+      }).join('')}</tbody></table></div></div>` : '';
+  view.innerHTML = `
+  <header class="page"><div><h1>Steps and activity</h1><p>Daily movement, active minutes and streaks${wm.dateSpan ? ` · <span class="win-span">${esc(wm.dateSpan)}</span>` : ''}</p></div>${rangeSeg()}</header>
+  <section class="report-sheet"><div class="readouts r4">
+    ${readout(`Steps · ${wm.shortLabel}`, c.steps, fmt(stepsWinAvg), '', is1d ? (stepsWinAvg != null ? `${Math.round((stepsWinAvg / goal) * 100)}% of ${fmt(goal)} goal` : 'No steps yet') : wm.deltaHtml('steps', '', true), is1d ? '' : spark(wm.sparkVals('steps'), c.steps, { goal }))}
+    ${readout(`Active min · ${wm.shortLabel}`, c.steps, fmt(activeWinAvg), activeWinAvg != null ? 'min' : '', is1d ? (day.very_active_minutes != null ? `${fmt(day.very_active_minutes)}m very · ${fmt(day.fairly_active_minutes || 0)}m fair` : 'Moderate + vigorous') : wm.deltaHtml('active_minutes', ' min', true), is1d ? '' : spark(wm.sparkVals('active_minutes'), c.steps))}
+    ${is1d
+      ? readout('Day strain · 1d', c.recov, day.strain != null ? fmt(day.strain, 1) : '—', day.strain != null ? '/21' : '', day.strain_target ? `Target <b>${fmt(day.strain_target.low, 1)}–${fmt(day.strain_target.high, 1)}</b>` : `Streak <b>${k.current}d</b>`)
+      : readout(`Goal hit · ${wm.shortLabel}`, c.ink3, hitInWin, `of ${trackedSteps.length}`, `Streak <b>${k.current}d</b> · longest <b>${k.longest}d</b>`)}
+    ${readout(`Calories · ${wm.shortLabel}`, c.ink3, fmt(calWinAvg), D.available.calories && calWinAvg != null ? 'kcal' : '', is1d ? (day.distance_km != null ? `${fmt(day.distance_km, 2)} km walked` : (D.available.calories ? dShort(day.date) : 'Not in this data')) : (D.available.calories ? wm.deltaHtml('calories', '', true) : 'Not in this data'), !is1d && D.available.calories ? spark(wm.sparkVals('calories'), c.ink3) : '')}
+  </div></section>
+  <div class="grid g2">
+    ${is1d ? `
+      <div class="movement full">${stepsDayStrip(day, goal)}
+        <section class="today-activity" aria-label="Activity mix">
+          ${mixBar([
+            { label: 'Very', value: day.very_active_minutes || 0, tone: 'very' },
+            { label: 'Fair', value: day.fairly_active_minutes || 0, tone: 'fair' },
+            { label: 'Light', value: day.light_minutes || 0, tone: 'light' },
+            { label: 'Still', value: day.sedentary_minutes || 0, tone: 'still' },
+          ])}
+        </section>
+      </div>
+      <div class="card${workoutsCard ? '' : ' full'}"><h2>Daily steps <small>7d context</small> ${legend([['', c.steps, `Goal met`], ['', c.barMuted, 'Under goal'], ['ln', c.ink, '7d avg', 0], ['dash', c.goal, 'Goal']])}</h2><div class="chart"><canvas id="a1"></canvas></div></div>
+      ${workoutsCard}
+    ` : `
+      <div class="card full"><h2>Daily steps ${legend([['', c.steps, `Goal met (${fmt(goal)})`], ['', c.barMuted, 'Under goal'], ['ln', c.ink, '7-day average', 0], ['dash', c.goal, 'Goal']])}</h2><div class="chart lg"><canvas id="a1"></canvas></div></div>
+      <div class="card"><h2>Day strain <span class="row" style="gap:8px">${legend([['', c.sleepLight, '<9'], ['', c.recov, '9–14'], ['', c.heart, '14+']])}${(() => { const lr = rs[rs.length - 1]; return lr && lr.acwr != null ? `<span class="pill ${lr.acwr <= 1.3 && lr.acwr >= 0.8 ? 'real' : 'sample'}"><i></i>ACWR ${fmt(lr.acwr, 2)} · ${esc(lr.acwr_band)}</span>` : ''; })()}</span></h2><div class="chart"><canvas id="a5"></canvas></div></div>
+      <div class="card"><h2>Active minutes ${hasSplitActive ? legend([['', c.recov, 'Very', 0], ['', c.steps, 'Fairly', 1]]) : legend([['', c.steps, 'Active min']])}</h2><div class="chart"><canvas id="a2"></canvas></div></div>
+      <div class="card"><h2>Weekly averages <small>Steps/day · ${esc(wm.shortLabel)}</small></h2><div class="chart sm"><canvas id="a3"></canvas></div></div>
+      <div class="card"><h2>Calories burned</h2>${D.available.calories ? '<div class="chart sm"><canvas id="a4"></canvas></div>' : '<p class="calm">Calories are not in this data.</p>'}</div>
+      ${workoutsCard}
+      <div class="card"><h2>Week by week <small>${esc(wm.shortLabel)}</small></h2><div class="tablewrap"><table><thead><tr><th>Week of</th><th class="num">Steps a day</th><th class="num">Active min a day</th><th class="num">Sleep</th></tr></thead><tbody>
+        ${wk.slice().reverse().map((w) => `<tr><td>${dShort(w.week)}</td><td class="num">${fmt(w.steps)}</td><td class="num">${fmt(w.active_minutes)}</td><td class="num">${hm(w.sleep_minutes)}</td></tr>`).join('')}</tbody></table></div></div>
+    `}
   </div>`;
   const workoutsMore = $('#workoutsMore');
   if (workoutsMore) workoutsMore.onclick = () => {
@@ -2552,6 +2822,10 @@ function pageActivity() {
     });
   }
   stepsChart('a1', rs);
+  if (is1d) {
+    bindTodayScrubs(null, day, goal);
+    return;
+  }
   chart('a2', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: hasSplitActive ? [
     { label: 'Very active', _tip: c.recov, data: rs.map((r) => r.very_active_minutes), backgroundColor: 'transparent', _dither: { color: c.recov, level: 0.94, floor: 0.4, localFade: true }, stack: 'a' },
     { label: 'Fairly active', data: rs.map((r) => r.fairly_active_minutes), _tip: c.steps, backgroundColor: 'transparent', _dither: { color: c.steps, level: 0.78, floor: 0.3, localFade: true }, stack: 'a' }]
@@ -2568,29 +2842,54 @@ function pageActivity() {
 }
 
 function pageHeart() {
-  const wm = windowModel(); const rs = wm.rs; const c = C();
-  const hrFlags = wm.flags((f) => f.metric === 'resting_hr' || f.metric === 'hrv');
-  const rhrAvg = wm.avg('resting_hr', 1);
-  const hrvAvg = wm.avg('hrv', 1);
-  const spo2Avg = wm.avg('spo2_avg', 1);
-  const brAvg = wm.avg('breathing_rate', 1);
+  const wm = windowModel(); const is1d = wm.is1d; const rs = is1d ? D.rows.slice(-7) : wm.rs; const c = C();
+  const s = D.summary;
+  const hrFlags = is1d
+    ? D.flags.filter((f) => f.metric === 'resting_hr' || f.metric === 'hrv').slice(-6)
+    : wm.flags((f) => f.metric === 'resting_hr' || f.metric === 'hrv');
+  const rhrAvg = is1d ? s.resting_hr.latest : wm.avg('resting_hr', 1);
+  const hrvAvg = is1d ? s.hrv.latest : wm.avg('hrv', 1);
+  const spo2Avg = is1d ? s.spo2_avg.latest : wm.avg('spo2_avg', 1);
+  const brAvg = is1d ? s.breathing_rate.latest : wm.avg('breathing_rate', 1);
   const rhrLat = wm.latestIn('resting_hr');
   const hrvLat = wm.latestIn('hrv');
+  const latestDay = D.rows[D.rows.length - 1] || {};
+  const latestHm = latestDay.health_monitor || (last('sleep_minutes') && last('sleep_minutes').health_monitor) || null;
+  const hmCard1d = is1d && latestHm && latestHm.checked > 0 ? `<div class="card"><h2>Health Monitor <span class="pill ${latestHm.allGood ? 'real' : latestHm.multiShift ? 'sample' : ''}"><i></i>${latestHm.inRange} of ${latestHm.checked} in range</span></h2>
+    <ul class="hm-list">${latestHm.vitals.map((v) => {
+      const pct = v.pos != null ? Math.max(4, Math.min(96, v.pos * 100)) : 50;
+      const cls = v.status === 'in_range' ? 'ok' : (v.status === 'high' || v.status === 'low') ? 'out' : 'na';
+      const badgeTxt = v.status === 'in_range' && v.low != null && v.high != null ? `Within ${v.low}–${v.high}` : v.status === 'high' && v.high != null ? `Above ${v.high}` : v.status === 'low' && v.low != null ? `Below ${v.low}` : (v.status === 'calibrating' ? 'Calibrating' : 'No reading');
+      return `<li class="hm-row ${cls}"><span class="hm-k">${esc(v.label)}</span><span class="hm-bar" aria-hidden="true"><i class="hm-mid"></i>${v.pos != null ? `<i class="hm-dot" style="left:${pct.toFixed(1)}%"></i>` : ''}</span><span class="hm-v"><b>${v.value != null ? `${v.value} ${esc(v.unit)}` : '—'}</b><span class="hm-badge ${cls}">${esc(badgeTxt)}</span></span></li>`;
+    }).join('')}</ul></div>` : '';
+  const rhrSub = is1d
+    ? (delta(s.resting_hr.latest, s.resting_hr.avg30, ' bpm', false, 1, '30d avg') || (s.resting_hr.latestDate ? dShort(s.resting_hr.latestDate) : ''))
+    : wm.deltaHtml('resting_hr', ' bpm', false, 1, rhrLat ? `Latest <b>${fmt(rhrLat.resting_hr, 1)}</b> (${dShort(rhrLat.date)})` : '');
+  const hrvSub = is1d
+    ? (delta(s.hrv.latest, s.hrv.avg30, ' ms', true, 1, '30d avg') || (s.hrv.latestDate ? dShort(s.hrv.latestDate) : ''))
+    : wm.deltaHtml('hrv', ' ms', true, 1, hrvLat ? `Latest <b>${fmt(hrvLat.hrv, 1)}</b> (${dShort(hrvLat.date)})` : '');
+  const spo2Sub = !D.available.spo2_avg ? 'Not in this data'
+    : is1d ? (delta(s.spo2_avg.latest, s.spo2_avg.avg30, '%', true, 1, '30d avg') || (s.spo2_avg.latestDate ? dShort(s.spo2_avg.latestDate) : 'Overnight average'))
+    : wm.deltaHtml('spo2_avg', '%', true, 1, 'Overnight average');
+  const brSub = !D.available.breathing_rate ? 'Not in this data'
+    : is1d ? (delta(s.breathing_rate.latest, s.breathing_rate.avg30, '', false, 1, '30d avg') || (s.breathing_rate.latestDate ? dShort(s.breathing_rate.latestDate) : 'During sleep'))
+    : wm.deltaHtml('breathing_rate', '', false, 1, 'During sleep');
   view.innerHTML = `
   <header class="page"><div><h1>Heart rate and HRV</h1><p>Resting heart rate, heart-rate variability and personal baseline${wm.dateSpan ? ` · <span class="win-span">${esc(wm.dateSpan)}</span>` : ''}</p></div>${rangeSeg()}</header>
   <section class="report-sheet"><div class="readouts r4">
-    ${readout(`Resting HR · ${wm.shortLabel}`, c.heart, fmt(rhrAvg, 1), rhrAvg != null ? 'bpm' : '', wm.deltaHtml('resting_hr', ' bpm', false, 1, rhrLat ? `Latest <b>${fmt(rhrLat.resting_hr, 1)}</b> (${dShort(rhrLat.date)})` : ''), spark(wm.sparkVals('resting_hr'), c.heart))}
-    ${readout(`HRV · ${wm.shortLabel}`, c.hrv, fmt(hrvAvg, 1), hrvAvg != null ? 'ms' : '', wm.deltaHtml('hrv', ' ms', true, 1, hrvLat ? `Latest <b>${fmt(hrvLat.hrv, 1)}</b> (${dShort(hrvLat.date)})` : ''), spark(wm.sparkVals('hrv'), c.hrv))}
-    ${readout(`SpO₂ · ${wm.shortLabel}`, c.recov, fmt(spo2Avg, 1), D.available.spo2_avg && spo2Avg != null ? '%' : '', D.available.spo2_avg ? wm.deltaHtml('spo2_avg', '%', true, 1, 'Overnight average') : 'Not in this data', D.available.spo2_avg ? spark(wm.sparkVals('spo2_avg'), c.recov) : '')}
-    ${readout(`Breathing · ${wm.shortLabel}`, c.ink3, fmt(brAvg, 1), D.available.breathing_rate && brAvg != null ? '/min' : '', D.available.breathing_rate ? wm.deltaHtml('breathing_rate', '', false, 1, 'During sleep') : 'Not in this data', D.available.breathing_rate ? spark(wm.sparkVals('breathing_rate'), c.ink3) : '')}
+    ${readout(is1d ? 'Resting HR · latest' : `Resting HR · ${wm.shortLabel}`, c.heart, fmt(rhrAvg, 1), rhrAvg != null ? 'bpm' : '', rhrSub, is1d ? '' : spark(wm.sparkVals('resting_hr'), c.heart))}
+    ${readout(is1d ? 'HRV · latest' : `HRV · ${wm.shortLabel}`, c.hrv, fmt(hrvAvg, 1), hrvAvg != null ? 'ms' : '', hrvSub, is1d ? '' : spark(wm.sparkVals('hrv'), c.hrv))}
+    ${readout(is1d ? 'SpO₂ · latest' : `SpO₂ · ${wm.shortLabel}`, c.recov, fmt(spo2Avg, 1), D.available.spo2_avg && spo2Avg != null ? '%' : '', spo2Sub, !is1d && D.available.spo2_avg ? spark(wm.sparkVals('spo2_avg'), c.recov) : '')}
+    ${readout(is1d ? 'Breathing · latest' : `Breathing · ${wm.shortLabel}`, c.ink3, fmt(brAvg, 1), D.available.breathing_rate && brAvg != null ? '/min' : '', brSub, !is1d && D.available.breathing_rate ? spark(wm.sparkVals('breathing_rate'), c.ink3) : '')}
   </div></section>
-  ${intradayCard({ badge: 'Daily detail' })}
+  ${intradayCard({ badge: is1d ? '' : 'Daily detail' })}
   <div class="grid g2">
-    <div class="card"><h2>Resting heart rate ${legend([['ln', c.heart, '7d avg'], ['', alpha(c.heart, 0.15), 'Usual band']])}</h2><div class="chart"><canvas id="h1"></canvas></div></div>
-    <div class="card"><h2>HRV (RMSSD) ${legend([['ln', c.hrv, '7d avg'], ['', alpha(c.hrv, 0.15), 'Usual band']])}</h2><div class="chart"><canvas id="h2"></canvas></div></div>
-    <div class="card"><h2>Notable deviations <small>${hrFlags.length ? `${hrFlags.length} in ${wm.shortLabel}` : `Steady in ${wm.shortLabel}`}</small></h2>
-      ${flagList(hrFlags.slice(-6).reverse(), `No notable deviations in ${wm.shortLabel === 'All' ? 'your history' : `the last ${wm.shortLabel}`}.`)}</div>
-    <div class="card"><h2>${D.available.spo2_avg ? 'SpO₂ &amp; breathing' : 'All-day heart rate'} ${D.available.spo2_avg ? legend([['ln', c.sleepLight, 'SpO₂ %', 0], ['ln', c.rem, 'Breaths/m', 1]]) : legend([['ln', c.heart, 'Daily avg', 0], ['', alpha(c.heart, 0.32), 'Low–high', 1]])}</h2><div class="chart"><canvas id="h3"></canvas></div></div>
+    ${is1d && hmCard1d ? hmCard1d : ''}
+    <div class="card"><h2>Notable deviations <small>${hrFlags.length ? `${hrFlags.length} ${is1d ? 'recent' : `in ${wm.shortLabel}`}` : `Steady`}</small></h2>
+      ${flagList(hrFlags.slice(-6).reverse(), `No notable deviations in ${is1d ? 'recent days' : (wm.shortLabel === 'All' ? 'your history' : `the last ${wm.shortLabel}`)}.`)}</div>
+    <div class="card"><h2>Resting heart rate ${is1d ? '<small>7d context</small>' : ''} ${legend([['ln', c.heart, '7d avg'], ['', alpha(c.heart, 0.15), 'Usual band']])}</h2><div class="chart"><canvas id="h1"></canvas></div></div>
+    <div class="card"><h2>HRV (RMSSD) ${is1d ? '<small>7d context</small>' : ''} ${legend([['ln', c.hrv, '7d avg'], ['', alpha(c.hrv, 0.15), 'Usual band']])}</h2><div class="chart"><canvas id="h2"></canvas></div></div>
+    ${is1d ? '' : `<div class="card"><h2>${D.available.spo2_avg ? 'SpO₂ &amp; breathing' : 'All-day heart rate'} ${D.available.spo2_avg ? legend([['ln', c.sleepLight, 'SpO₂ %', 0], ['ln', c.rem, 'Breaths/m', 1]]) : legend([['ln', c.heart, 'Daily avg', 0], ['', alpha(c.heart, 0.32), 'Low–high', 1]])}</h2><div class="chart"><canvas id="h3"></canvas></div></div>`}
   </div>`;
   initIntraday();
   const band = (k, color) => [
@@ -2605,12 +2904,14 @@ function pageHeart() {
     options: { plugins: { tooltip: { filter: (x) => x.datasetIndex >= 2, callbacks: { label: (x) => ` ${x.dataset.label} ${fmt(x.raw, 1)} ${unit}`, afterBody: (items) => (items[0] && fl.has(rs[items[0].dataIndex].date) ? 'Flagged: outside your usual range' : '') } } },
       scales: { x: xScale(), y: yScale({ grace: '6%', ticks: { callback: (v) => fmt(v, 0) } }) } } }); };
   line('h1', 'resting_hr', c.heart, 'bpm'); line('h2', 'hrv', c.hrv, 'ms');
-  if (D.available.spo2_avg) chart('h3', { _dates: dates(rs), type: 'line', data: { labels: labels(rs), datasets: [{ label: 'SpO₂', data: rs.map((r) => r.spo2_avg), borderColor: c.sleepLight, backgroundColor: c.sleepLight, tension: 0.3, yAxisID: 'y', borderWidth: 2.2 }, { label: 'Breathing', data: rs.map((r) => r.breathing_rate), borderColor: c.rem, backgroundColor: c.rem, tension: 0.3, yAxisID: 'y1', borderWidth: 2 }] },
-    options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${x.dataset.label} ${fmt(x.raw, 1)}${x.datasetIndex ? ' per min' : '%'}` } } }, scales: { y: yScale({ suggestedMin: 92, suggestedMax: 100 }), y1: yScale({ position: 'right', grid: { display: false } }), x: xScale() } } });
-  else chart('h3', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [
-    { type: 'line', label: 'Average', data: rs.map((r) => r.hr_avg), borderColor: c.heart, backgroundColor: c.heart, tension: 0.3, borderWidth: 2, pointRadius: 3, order: 0 },
-    { label: 'Range', data: rs.map((r) => (r.hr_min != null && r.hr_max != null ? [r.hr_min, r.hr_max] : null)), _tip: c.heart, backgroundColor: alpha(c.heart, 0.18), hoverBackgroundColor: alpha(c.heart, 0.3), borderRadius: 3, borderSkipped: false, order: 1 }] },
-    options: { plugins: { tooltip: { callbacks: { label: (x) => (Array.isArray(x.raw) ? ` Range ${fmt(x.raw[0], 0)}–${fmt(x.raw[1], 0)} bpm` : ` Average ${fmt(x.raw, 0)} bpm`) } } }, scales: { x: xScale(), y: yScale({ grace: '6%', ticks: { callback: (v) => fmt(v, 0) } }) } } });
+  if (!is1d) {
+    if (D.available.spo2_avg) chart('h3', { _dates: dates(rs), type: 'line', data: { labels: labels(rs), datasets: [{ label: 'SpO₂', data: rs.map((r) => r.spo2_avg), borderColor: c.sleepLight, backgroundColor: c.sleepLight, tension: 0.3, yAxisID: 'y', borderWidth: 2.2 }, { label: 'Breathing', data: rs.map((r) => r.breathing_rate), borderColor: c.rem, backgroundColor: c.rem, tension: 0.3, yAxisID: 'y1', borderWidth: 2 }] },
+      options: { plugins: { tooltip: { callbacks: { label: (x) => ` ${x.dataset.label} ${fmt(x.raw, 1)}${x.datasetIndex ? ' per min' : '%'}` } } }, scales: { y: yScale({ suggestedMin: 92, suggestedMax: 100 }), y1: yScale({ position: 'right', grid: { display: false } }), x: xScale() } } });
+    else chart('h3', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: [
+      { type: 'line', label: 'Average', data: rs.map((r) => r.hr_avg), borderColor: c.heart, backgroundColor: c.heart, tension: 0.3, borderWidth: 2, pointRadius: 3, order: 0 },
+      { label: 'Range', data: rs.map((r) => (r.hr_min != null && r.hr_max != null ? [r.hr_min, r.hr_max] : null)), _tip: c.heart, backgroundColor: alpha(c.heart, 0.18), hoverBackgroundColor: alpha(c.heart, 0.3), borderRadius: 3, borderSkipped: false, order: 1 }] },
+      options: { plugins: { tooltip: { callbacks: { label: (x) => (Array.isArray(x.raw) ? ` Range ${fmt(x.raw[0], 0)}–${fmt(x.raw[1], 0)} bpm` : ` Average ${fmt(x.raw, 0)} bpm`) } } }, scales: { x: xScale(), y: yScale({ grace: '6%', ticks: { callback: (v) => fmt(v, 0) } }) } } });
+  }
 }
 
 // ---------------- intraday heart rate (Fathom-like quiet trace + Vora sleep band + Pulse Low pin) ----------------

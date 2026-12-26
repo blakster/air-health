@@ -261,7 +261,11 @@ async function test() {
             await page.waitForSelector('.time-pop[hidden]', { state: 'attached' });
           }
           if (width === 1600) {
-            // Test lockstep range switching (7d -> 14d -> 30d -> All) updates top readouts & labels
+            // Test lockstep range switching (1d -> 7d -> 14d -> All) updates top readouts, Sleep HR card & labels
+            await page.click('[data-v="1"]');
+            await page.waitForSelector('.readouts .ro:first-child .label:has-text("1d")');
+            await page.waitForSelector('#sleepHrCard');
+            await page.waitForSelector('#shrc');
             await page.click('[data-v="7"]');
             await page.waitForSelector('.readouts .ro:first-child .label:has-text("7d")');
             await page.click('[data-v="14"]');
@@ -317,7 +321,10 @@ async function test() {
           await page.keyboard.press('ArrowLeft');
         }
         if (section === 'activity' && width === 1600) {
-          // Verify lockstep range label on Activity & inline expandable Workout Detail drawer
+          // Verify lockstep range label on Activity (1d -> 7d -> All) & inline expandable Workout Detail drawer
+          await page.click('[data-v="1"]');
+          await page.waitForSelector('.readouts .ro:first-child .label:has-text("1d")');
+          await page.waitForSelector('.today-steps');
           await page.click('[data-v="7"]');
           await page.waitForSelector('.readouts .ro:first-child .label:has-text("7d")');
           await page.click('[data-v="0"]');
@@ -332,6 +339,11 @@ async function test() {
           await page.click('[data-v="30"]');
         }
         if (section === 'heart') {
+          if (width === 1600) {
+            await page.click('[data-v="1"]');
+            await page.waitForSelector('.readouts .ro:first-child .label:has-text("latest")');
+            await page.click('[data-v="30"]');
+          }
           await page.click('#ihPrev');
           await page.waitForSelector('#ihDate:has-text("13 June")');
         }
