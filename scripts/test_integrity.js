@@ -97,6 +97,25 @@ function makeDay(date, overrides = {}) {
   assert.equal(res.streaks.longest, 4, 'unfinished calendar Today must preserve longest step streak');
 }
 
+// 2c) Untracked / dead-band stub sleep (<60m, 0-min, or stray sleep_wake without real sleep) is stripped in analytics.
+{
+  const days = {
+    '2026-12-06': makeDay('2026-12-06', { sleep_minutes: 440 }),
+    '2026-12-07': { date: '2026-12-07', steps: 5000, sleep_minutes: 24, sleep_light: 24, sleep_wake: 12, time_in_bed: 36, bedtime: '2026-12-06T23:40', waketime: '2026-12-07T00:16' },
+    '2026-12-08': { date: '2026-12-08', steps: 6000, sleep_wake: 18, time_in_bed: 18 },
+    '2026-12-09': makeDay('2026-12-09', { sleep_minutes: 460 }),
+  };
+  const res = analytics.build({ isSample: false, days, sleep: [], tags: {} }, { stepGoal: 10000, sleepGoalMinutes: 450 });
+  const dec7 = res.rows.find((r) => r.date === '2026-12-07');
+  const dec8 = res.rows.find((r) => r.date === '2026-12-08');
+  assert.equal(dec7.sleep_minutes, undefined, '<60m stub sleep must be stripped');
+  assert.equal(dec7.sleep_wake, undefined, 'stray sleep_wake on stub night must be stripped');
+  assert.equal(dec7.sleep_score_val, null, 'stub night must not compute a sleep score');
+  assert.equal(dec8.sleep_minutes, undefined, 'awake-only record must not create sleep');
+  assert.equal(dec8.sleep_wake, undefined, 'stray sleep_wake without sleep_minutes must be stripped');
+  assert.equal(res.summary.sleep_minutes.avg7, 450, 'stub nights must not drag down sleep averages');
+}
+
 // 3) Missing habit logs are unknown (excluded), NOT negative ("no") observations.
 {
   const days = {};

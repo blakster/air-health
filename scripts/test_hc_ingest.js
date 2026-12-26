@@ -118,11 +118,22 @@ const rec = (t, id, s, e, v, o = FB, lm = 1000, extra = {}) => ({ t, id, lm, o, 
   assert.ok(d6.sleep_stages && d6.sleep_stages.length, 'deleted SleepSession keeps stage epochs');
   assert.strictEqual(store.active().sleep.filter((x) => x.date === '2026-10-06' && x.logId === 'hc:sl1').length, 1);
 
-  // 4d. A short stub session (<30 min) must not replace last-good overnight sleep.
+  // 4d. A short stub session (<60 min) must not replace last-good overnight sleep.
   hc.ingest({ kind: 'changes', records: [rec('SleepSession', 'sl-stub', '2026-10-06T12:00:00Z', '2026-10-06T12:10:00Z', { title: 'nap', stages: [] })] });
   d6 = store.active().days['2026-10-06'];
   assert.strictEqual(d6.sleep_minutes, 400, 'stub nap does not wipe overnight sleep');
   assert.strictEqual(d6.bedtime, '2026-10-05T23:30');
+
+  // 4d-ii. On a fresh untracked day (band uncharged), a <60m stub, awake-only session, or phone Bedtime/Clock record must NOT persist sleep.
+  hc.ingest({ kind: 'changes', records: [
+    rec('Steps', 'st-uncharged', '2026-10-07T04:00:00Z', '2026-10-07T04:05:00Z', { count: 400 }),
+    rec('SleepSession', 'sl-short-dead', '2026-10-06T19:00:00Z', '2026-10-06T19:25:00Z', { stages: [[T('2026-10-06T19:00:00Z'), T('2026-10-06T19:20:00Z'), 'LIGHT'], [T('2026-10-06T19:20:00Z'), T('2026-10-06T19:25:00Z'), 'AWAKE']] }),
+    rec('SleepSession', 'sl-phone-bedtime', '2026-10-06T18:00:00Z', '2026-10-07T01:30:00Z', { stages: [] }, 'com.google.android.deskclock'),
+  ] });
+  const d7 = store.active().days['2026-10-07'];
+  assert.strictEqual(d7.steps, 400);
+  assert.strictEqual(d7.sleep_minutes, undefined, 'short dead-band stub & phone bedtime app must not create sleep_minutes on an untracked day');
+  assert.strictEqual(d7.sleep_wake, undefined, 'stub sleep must not leave stray sleep_wake on an untracked day');
 
   // 4e. A later real sleep session replaces last-good (drop the stub first so minutes are not summed).
   hc.ingest({ kind: 'changes', records: [rec('SleepSession', 'sl2', '2026-10-05T18:30:00Z', '2026-10-06T01:30:00Z', { title: null, stages: [

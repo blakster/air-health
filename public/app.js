@@ -2355,15 +2355,17 @@ function pageSleep() {
     nightsMore.textContent = show ? 'Show 7 nights' : `Show all ${nights.length}`;
     nightsMore.setAttribute('aria-expanded', String(!!show));
   };
-  const h = (k) => rs.map((r) => (r[k] != null ? +(r[k] / 60).toFixed(2) : null));
+  const h = (k) => rs.map((r) => (r.sleep_minutes != null && r[k] != null ? +(r[k] / 60).toFixed(2) : null));
+  const isUnstaged = (r) => r && r.sleep_minutes != null && r.sleep_deep == null && r.sleep_light == null && r.sleep_rem == null;
+  const lightOrClassic = rs.map((r) => (r.sleep_minutes == null ? null : (isUnstaged(r) ? +(r.sleep_minutes / 60).toFixed(2) : (r.sleep_light != null ? +(r.sleep_light / 60).toFixed(2) : null))));
   chart('s1', { _dates: dates(rs), type: 'bar', data: { labels: labels(rs), datasets: hasStages ? [
     { label: 'Deep', _tip: c.sleep, data: h('sleep_deep'), backgroundColor: 'transparent', _dither: { color: c.sleep, level: 0.94, floor: 0.5, localFade: true }, stack: 's' },
-    { label: 'Light', _tip: c.sleepLight, data: h('sleep_light'), backgroundColor: 'transparent', _dither: { color: c.sleepLight, level: 0.78, floor: 0.36, localFade: true }, stack: 's' },
+    { label: 'Light', _tip: c.sleepLight, data: lightOrClassic, backgroundColor: 'transparent', _dither: { color: c.sleepLight, level: 0.78, floor: 0.36, localFade: true }, stack: 's' },
     { label: 'REM', _tip: c.rem, data: h('sleep_rem'), backgroundColor: 'transparent', _dither: { color: c.rem, variant: 'hatched', level: 0.9 }, stack: 's' },
     { label: 'Awake', _tip: c.wake, data: h('sleep_wake'), backgroundColor: 'transparent', _dither: { color: c.wake, level: 0.92, floor: 0.48, localFade: true }, stack: 's' },
     { type: 'line', label: 'Goal', data: rs.map(() => D.settings.sleepGoalMinutes / 60), borderColor: alpha(c.goal, 0.5), borderDash: [3, 4], borderWidth: 1.25, pointHoverRadius: 0 }]
     : [{ label: 'Asleep', _tip: c.sleep, data: h('sleep_minutes'), backgroundColor: 'transparent', _dither: { color: c.sleep, level: 0.85, floor: 0.24 } }] },
-    options: { plugins: { tooltip: { filter: (x) => x.dataset.label !== 'Goal', callbacks: { label: (x) => ` ${x.dataset.label} ${hm(x.raw * 60)}` } } }, scales: { x: xScale({ stacked: true, ticks: { maxTicksLimit: 10, maxRotation: 0, autoSkipPadding: 14, padding: 6 } }), y: yScale({ stacked: true, ticks: { stepSize: 2, callback: (v) => `${v}h` } }) } } });
+    options: { plugins: { tooltip: { filter: (x) => x.dataset.label !== 'Goal', callbacks: { label: (x) => { const row = rs[x.dataIndex]; const lbl = x.dataset.label === 'Light' && isUnstaged(row) ? 'Asleep (unstaged)' : x.dataset.label; return ` ${lbl} ${hm(x.raw * 60)}`; } } } }, scales: { x: xScale({ stacked: true, ticks: { maxTicksLimit: 10, maxRotation: 0, autoSkipPadding: 14, padding: 6 } }), y: yScale({ stacked: true, ticks: { stepSize: 2, callback: (v) => `${v}h` } }) } } });
   const bc = rs.map((r) => r.bed_clock).filter((v) => v != null), wc = rs.map((r) => r.wake_clock).filter((v) => v != null);
   const yMin = bc.length ? Math.floor((Math.min(...bc) - 30) / 60) * 60 : 600, yMax = wc.length ? Math.ceil((Math.max(...wc) + 30) / 60) * 60 : 1200;
   const s2Datasets = [{ label: 'In bed', _tip: c.sleep, data: rs.map((r) => (r.bed_clock != null && r.wake_clock != null ? [r.bed_clock, r.wake_clock] : null)), backgroundColor: 'transparent', _dither: { color: c.sleep, level: 0.85, floor: 0.28, localFade: true }, borderSkipped: false }];

@@ -99,6 +99,37 @@ async function run() {
     { t: 'rem', s: 150, d: 100 },
   ]);
 
+  // Sleep: excludes HEALTH_CONNECT phone mirrors, 0-asleep awake-only records, and <60m dead-band stubs from daySleep
+  const filteredSleep = gh.mapSleep([
+    {
+      name: 'users/me/dataTypes/sleep/dataPoints/hc-mirror',
+      dataSource: { platform: 'HEALTH_CONNECT' },
+      sleep: {
+        interval: { startTime: '2026-12-06T18:00:00Z', endTime: '2026-12-07T01:00:00Z' },
+        metadata: { mainSleep: true },
+        summary: { minutesAsleep: 390, minutesAwake: 30 },
+      },
+    },
+    {
+      name: 'users/me/dataTypes/sleep/dataPoints/dead-band-stub',
+      dataSource: { platform: 'FITBIT' },
+      sleep: {
+        interval: { startTime: '2026-12-06T18:30:00Z', endTime: '2026-12-06T19:00:00Z' },
+        metadata: { mainSleep: true },
+        summary: { minutesAsleep: 22, minutesAwake: 8 },
+      },
+    },
+    {
+      name: 'users/me/dataTypes/sleep/dataPoints/awake-only',
+      dataSource: { platform: 'FITBIT' },
+      sleep: {
+        interval: { startTime: '2026-12-06T19:00:00Z', endTime: '2026-12-06T19:45:00Z' },
+        summary: { minutesAsleep: 0, minutesAwake: 45 },
+      },
+    },
+  ], 'Asia/Kolkata');
+  assert.equal(filteredSleep.daySleep['2026-12-07'], undefined, 'HEALTH_CONNECT mirror, <60m stub and 0-asleep records must not create tracked sleep');
+
   // Intraday HR: skips HEALTH_CONNECT, keeps band samples
   const hrDay = gh.mapHeartRateDay('2026-09-12', [
     { dataSource: { platform: 'FITBIT' }, heartRate: { sampleTime: { physicalTime: '2026-09-12T03:00:10Z' }, beatsPerMinute: 70 } }, // 08:30 IST
