@@ -1090,3 +1090,139 @@ input:focus-visible,.composer:focus-within{outline:2px solid var(--steps);outlin
 @media (pointer:coarse){
  input,input[type],textarea,select,.key-form input,.key-form select,.time-pill input[type="time"],.settings input,.settings select,.settings select.set-sel,.set-fields input,.set-fields select,.box input,.composer textarea{font-size:16px}
 }
+
+/* ---- Lockstep window span + Pulse / Vora / Lumen enhancements ---- */
+.win-span{color:var(--text-2);font-weight:500;font-variant-numeric:tabular-nums}
+
+/* Today Morning Brief & Actionable Strain Nudge */
+.brief-strip{
+  display:flex;align-items:center;justify-content:space-between;gap:10px 16px;flex-wrap:wrap;
+  margin:0 0 var(--gap);padding:12px 16px;
+  background:color-mix(in oklab,var(--sleep) 7%,var(--surface));
+  border:1px solid color-mix(in oklab,var(--sleep) 22%,var(--hairline));
+  border-radius:var(--r-card);
+}
+.brief-txt{margin:0;font-size:13.5px;line-height:1.45;color:var(--text);flex:1 1 260px;min-width:0;text-wrap:pretty}
+
+/* Pulse-style Timeline | Breakdown toggle & Typical-range Breakdown bars on Today Sleep */
+.stage-seg{
+  display:inline-flex;align-items:center;padding:2px;gap:2px;border-radius:10px;
+  background:var(--raise);border:1px solid var(--hairline);flex:none;
+}
+.stage-seg button{
+  border:0;background:none;color:var(--text-2);font:520 12px/1 var(--sans);
+  padding:6px 10px;border-radius:8px;cursor:pointer;min-height:28px;
+  transition:background-color 120ms ease,color 120ms ease,transform 120ms var(--ease-out);
+}
+.stage-seg button:active{transform:scale(.95)}
+.stage-seg button.on{background:var(--surface);color:var(--text);font-weight:600;box-shadow:0 1px 2px #0001}
+@media (hover:hover) and (pointer:fine){.stage-seg button:not(.on):hover{color:var(--text)}}
+.sb-list{display:grid;gap:10px;margin-top:4px}
+.sb-row{display:grid;gap:5px}
+.sb-row.is-rest{
+  padding:8px 10px;margin:-2px -10px 2px;border-radius:10px;
+  background:color-mix(in oklab,var(--sleep) 7%,var(--sheet-2));
+  border:1px solid color-mix(in oklab,var(--sleep) 20%,transparent);
+}
+.sb-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12.5px;font-variant-numeric:tabular-nums}
+.sb-k{display:inline-flex;align-items:center;gap:6px;color:var(--text);font-weight:530}
+.sb-k b{display:inline-block;width:8px;height:8px;border-radius:2px;flex:none}
+.sb-k b.deep{background:var(--sleep)}
+.sb-k b.rem{background:var(--rem)}
+.sb-k b.light{background:var(--sleep-light)}
+.sb-k b.wake{background:var(--wake)}
+.sb-v{color:var(--text-2)}
+.sb-v strong{color:var(--text);font-weight:600}
+.sb-v small{color:var(--text-3);font-size:11.5px}
+.sb-track{position:relative;height:9px;border-radius:999px;background:var(--raise);overflow:visible}
+.sb-fill{position:absolute;top:0;bottom:0;left:0;border-radius:999px;opacity:.88}
+.sb-fill.deep{background:var(--sleep)}
+.sb-fill.rem{background:var(--rem)}
+.sb-fill.light{background:var(--sleep-light)}
+.sb-fill.wake{background:var(--wake)}
+.sb-bracket{
+  position:absolute;top:-3px;bottom:-3px;border-radius:4px;
+  border:1.5px solid color-mix(in oklab,var(--text) 34%,transparent);
+  background:color-mix(in oklab,var(--text) 6%,transparent);
+  pointer-events:none;
+}
+.sb-bracket.is-in{border-color:color-mix(in oklab,var(--pos) 65%,var(--text))}
+
+/* Health Monitor semantic baseline pills */
+.hm-badge{
+  display:inline-flex;align-items:center;justify-content:flex-end;width:fit-content;margin-inline-start:auto;
+  padding:2px 7px;border-radius:999px;font-size:11px;font-weight:550;line-height:1.3;
+  background:var(--raise);color:var(--text-3);font-variant-numeric:tabular-nums;
+}
+.hm-badge.ok{background:color-mix(in oklab,var(--pos) 14%,transparent);color:color-mix(in oklab,var(--pos) 84%,var(--text))}
+.hm-badge.out{background:color-mix(in oklab,var(--heart) 16%,transparent);color:color-mix(in oklab,var(--heart) 86%,var(--text))}
+
+/* Inline Check-in Retry button */
+.tag-retry{
+  border:1px solid color-mix(in oklab,var(--neg) 40%,var(--line));background:transparent;
+  color:var(--neg);font:560 11.5px/1 var(--sans);padding:3px 8px;border-radius:999px;
+  cursor:pointer;margin-inline-start:6px;transition:background-color 120ms ease;
+}
+@media (hover:hover) and (pointer:fine){.tag-retry:hover{background:color-mix(in oklab,var(--neg) 12%,transparent)}}
+
+/* Pulse-style Hours vs. Needed segmented comparison bar inside Sleep Planner */
+.need-compare{grid-column:1 / -1;display:grid;gap:8px;padding-top:10px;border-top:1px solid var(--line)}
+.nc-row{display:grid;gap:4px}
+.nc-head{display:flex;justify-content:space-between;align-items:baseline;font-size:12px;color:var(--text-2);font-variant-numeric:tabular-nums}
+.nc-head strong{font-weight:600;color:var(--text)}
+.nc-track{display:flex;height:8px;border-radius:999px;background:var(--raise);overflow:hidden;gap:1px}
+.nc-seg{display:block;height:100%}
+.nc-seg.actual{background:var(--sleep);border-radius:999px}
+.nc-seg.base{background:var(--sleep-light)}
+.nc-seg.debt{background:var(--wake)}
+.nc-seg.strain{background:var(--heart)}
+.nc-legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:11px;color:var(--text-3);font-variant-numeric:tabular-nums}
+.nc-legend span{display:inline-flex;align-items:center;gap:5px}
+.nc-legend b{display:inline-block;width:7px;height:7px;border-radius:2px}
+.nc-legend b.base{background:var(--sleep-light)}
+.nc-legend b.debt{background:var(--wake)}
+.nc-legend b.strain{background:var(--heart)}
+
+/* Pulse-style Recovery Tier breakdown pill strip */
+.tier-strip{display:grid;gap:6px;margin:0 0 12px}
+.tier-bar{display:flex;height:7px;border-radius:999px;background:var(--raise);overflow:hidden;gap:2px}
+.tier-bar i{display:block;height:100%;border-radius:999px}
+.tier-bar i.hi{background:var(--pos)}
+.tier-bar i.mid{background:var(--recov)}
+.tier-bar i.lo{background:var(--heart)}
+.tier-counts{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:var(--text-2);font-variant-numeric:tabular-nums}
+.tier-counts span{display:inline-flex;align-items:center;gap:5px}
+.tier-counts b{display:inline-block;width:7px;height:7px;border-radius:50%}
+.tier-counts b.hi{background:var(--pos)}
+.tier-counts b.mid{background:var(--recov)}
+.tier-counts b.lo{background:var(--heart)}
+.tier-counts strong{color:var(--text);font-weight:600}
+
+/* Quiet Awake footer row on Stage Mix */
+.ring-awake{cursor:default;opacity:.85;border-top:1px solid var(--line);margin-top:4px;padding-top:8px;border-radius:0}
+.ring-awake:hover{background:none}
+
+/* Pulse-style Inline Expandable Workout Detail Drawer */
+.wk-row{cursor:pointer;transition:background-color 120ms ease}
+@media (hover:hover) and (pointer:fine){.wk-row:hover{background:var(--sheet-2)}}
+.wk-row:focus-visible{outline:2px solid var(--steps);outline-offset:-2px}
+.wk-chev{display:inline-block;width:14px;color:var(--text-3);transition:transform 160ms var(--ease-out),color 120ms ease;font-size:11px}
+.wk-row.is-open .wk-chev{transform:rotate(90deg);color:var(--text)}
+.wk-detail-row[hidden]{display:none}
+.wk-detail-row > td{padding:0!important;border-bottom:1px solid var(--line)}
+.wk-detail{padding:12px 14px;background:var(--sheet-2);border-radius:10px;margin:4px 0 8px;display:grid;gap:10px}
+.wk-meta{display:flex;flex-wrap:wrap;align-items:center;gap:10px 18px;font-variant-numeric:tabular-nums}
+.wk-meta > div{display:grid;gap:1px}
+.wk-meta span{font-size:11px;color:var(--text-3)}
+.wk-meta strong{font-size:14px;font-weight:600;color:var(--text)}
+.wk-hr{display:grid;gap:6px}
+.wk-hr-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--text-2);font-variant-numeric:tabular-nums}
+.wk-hr-head b{color:var(--text);font-weight:600}
+.wk-hr-cv{display:block;width:100%;height:64px;border-radius:8px;background:var(--surface);border:1px solid var(--hairline)}
+.wk-hr-note{margin:0;font-size:12px;color:var(--text-3)}
+
+@media(max-width:520px){
+  .brief-strip{padding:11px 13px}
+  .sb-row.is-rest{margin:-2px -6px 2px;padding:8px 6px}
+  .wk-detail{padding:10px}
+}

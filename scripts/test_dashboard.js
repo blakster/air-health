@@ -161,6 +161,17 @@ async function test() {
         await page.click(section === 'data' && width < 1000 ? '#srcpill' : '[data-r=' + section + ']');
         await page.waitForSelector('[data-r=' + section + '][aria-current=page]', { state: 'attached' });
         if (section === 'today' && width === 1600) {
+          // Verify hm(479.6) rounding bug fix (never '7h 60m')
+          assert.equal(await page.evaluate(() => hm(479.6)), '8h 00m', 'hm(479.6) must round to 8h 00m');
+          // Verify Pulse-style Timeline | Breakdown toggle on Sleep stages
+          const brBtn = await page.$('#sleepStageSeg button[data-stab="breakdown"]');
+          if (brBtn) {
+            await brBtn.click();
+            await page.waitForSelector('#sleepBreakdownPane:not([hidden])');
+            assert.match(await page.innerText('#sleepBreakdownPane'), /Restorative/, 'Breakdown pane must include Restorative sleep row');
+            await page.click('#sleepStageSeg button[data-stab="timeline"]');
+            await page.waitForSelector('#sleepTimelinePane:not([hidden])');
+          }
           // Verify bespoke Calendar popover opens on desktop click, selects a recorded day, and closes cleanly
           await page.click('#todayJumpBtn');
           await page.waitForSelector('.cal-pop:not([hidden])');
@@ -203,6 +214,7 @@ async function test() {
           assert.equal(await page.getAttribute(firstHabit, 'data-state'), 'no');
           assert.equal(await page.getAttribute(firstHabit, 'aria-pressed'), null);
           await page.waitForSelector('#tagStatus.err');
+          await page.waitForSelector('#tagRetryBtn');
           const failOverflow = await page.evaluate(() => {
             const card = document.querySelector('.checkin-card');
             const st = document.querySelector('#tagStatus');
@@ -249,6 +261,16 @@ async function test() {
             await page.waitForSelector('.time-pop[hidden]', { state: 'attached' });
           }
           if (width === 1600) {
+            // Test lockstep range switching (7d -> 14d -> 30d -> All) updates top readouts & labels
+            await page.click('[data-v="7"]');
+            await page.waitForSelector('.readouts .ro:first-child .label:has-text("7d")');
+            await page.click('[data-v="14"]');
+            await page.waitForSelector('.readouts .ro:first-child .label:has-text("14d")');
+            await page.click('[data-v="0"]');
+            await page.waitForSelector('.readouts .ro:first-child .label:has-text("All")');
+            await page.click('[data-v="14"]');
+            await page.waitForSelector('.need-compare');
+            await page.waitForSelector('.tier-strip');
             const beforeBed = await page.innerText('#plannerBeds .bed-tier.is-peak strong');
             // Test bespoke wake time popover preset selection
             await page.click('#plannerWakeBtn');
@@ -293,6 +315,21 @@ async function test() {
           assert.equal(afterRadio.tabIndex, 0, 'newly checked theme radio must have tabindex=0');
           assert.equal(afterRadio.focused, true, 'ArrowRight must move focus to the next theme radio');
           await page.keyboard.press('ArrowLeft');
+        }
+        if (section === 'activity' && width === 1600) {
+          // Verify lockstep range label on Activity & inline expandable Workout Detail drawer
+          await page.click('[data-v="7"]');
+          await page.waitForSelector('.readouts .ro:first-child .label:has-text("7d")');
+          await page.click('[data-v="0"]');
+          await page.waitForSelector('.readouts .ro:first-child .label:has-text("All")');
+          const firstWk = await page.$('#workoutsTable tr.wk-row');
+          if (firstWk) {
+            await firstWk.click();
+            await page.waitForSelector('#workoutsTable tr.wk-detail-row:not([hidden])');
+            await firstWk.click();
+            await page.waitForSelector('#workoutsTable tr.wk-detail-row[hidden]', { state: 'attached' });
+          }
+          await page.click('[data-v="30"]');
         }
         if (section === 'heart') {
           await page.click('#ihPrev');
