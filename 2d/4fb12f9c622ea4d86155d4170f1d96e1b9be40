@@ -1,0 +1,25 @@
+lib/sources/healthConnect.js
+  ai_agent 57-58,346-348,422-423,462-465
+lib/analytics.js
+  ai_agent 175-177,184-195
+lib/parser.js
+  ai_agent 77,79-81
+scripts/test_google_health_api.js
+  ai_agent 102-132
+public/app.js
+  ai_agent 2358-2360,2363,2368
+lib/store.js
+  ai_agent 208-219
+lib/sources/googleHealthApi.js
+  ai_agent 325,330,346,395-399,408,1846-1853
+scripts/test_hc_ingest.js
+  ai_agent 121,127-136
+scripts/test_integrity.js
+  ai_agent 100-118
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "2d4fb12f9c622ea4d86155d4170f1d96e1b9be40",
+  "prompts": {}
+}
