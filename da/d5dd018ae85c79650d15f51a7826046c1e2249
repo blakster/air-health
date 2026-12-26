@@ -1,0 +1,11 @@
+scripts/test_integrity.js
+  ai_agent 86-99
+lib/analytics.js
+  ai_agent 579,581-586,625
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "dad5dd018ae85c79650d15f51a7826046c1e2249",
+  "prompts": {}
+}
