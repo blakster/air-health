@@ -1260,9 +1260,51 @@ input:focus-visible,.composer:focus-within{outline:2px solid var(--steps);outlin
   .shr-chart{height:170px}
   .shr-stats{border-top:1px solid var(--line);padding-top:14px}
 }
-/* Keep 7-button range bar crisp on narrow phones without overflow */
+/* Keep range bar crisp on narrow phones without overflow */
 @media (max-width:420px){
   .seg{max-width:100%;overflow-x:auto;scrollbar-width:none}
   .seg::-webkit-scrollbar{display:none}
   .seg button{padding:0 8px;font-size:12px}
+}
+
+/* ---- Interactive 7-day Week Strip + Day Sleep HR / Day Workouts spacing ---- */
+.week-strip{
+  display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:6px;
+  margin:0 0 var(--gap);padding:6px;
+  background:var(--surface);border:1px solid var(--hairline);border-radius:var(--r-card);
+}
+.ws-nav{
+  display:grid;place-items:center;width:34px;height:44px;border:0;border-radius:10px;
+  background:none;color:var(--text-2);text-decoration:none;cursor:pointer;
+  transition:background-color 120ms ease,color 120ms ease,transform 140ms var(--ease-out);
+}
+.ws-nav:active:not(:disabled){transform:scale(.93)}
+.ws-nav:disabled{opacity:.3;cursor:default}
+@media (hover:hover) and (pointer:fine){.ws-nav:not(:disabled):hover{background:var(--raise);color:var(--text)}}
+.ws-days{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px}
+.ws-day{
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;
+  padding:6px 2px;border-radius:10px;text-decoration:none;color:var(--text);min-width:0;
+  font-variant-numeric:tabular-nums;
+  transition:background-color 120ms ease,color 120ms ease,transform 140ms var(--ease-out);
+}
+.ws-day em{font-style:normal;font-size:10.5px;font-weight:520;color:var(--text-3);line-height:1.1}
+.ws-day b{font-size:14px;font-weight:600;line-height:1.2}
+.ws-dot{width:4px;height:4px;border-radius:50%;background:transparent;margin-top:1px}
+.ws-day.is-has .ws-dot{background:var(--steps);opacity:.75}
+.ws-day.has-sleep .ws-dot{background:var(--sleep);opacity:.9}
+.ws-day.is-empty{opacity:.34;cursor:default}
+.ws-day.is-has:active{transform:scale(.95)}
+@media (hover:hover) and (pointer:fine){.ws-day.is-has:not(.is-sel):hover{background:var(--raise)}}
+.ws-day.is-sel{background:var(--text);color:var(--surface)}
+.ws-day.is-sel em{color:color-mix(in oklab,var(--surface) 72%,transparent)}
+.ws-day.is-sel .ws-dot{background:var(--surface);opacity:.9}
+.sleep-hr-card,.day-workouts{margin:0 0 var(--gap)}
+@media (max-width:420px){
+  .week-strip{padding:4px;gap:2px}
+  .ws-nav{width:26px;height:40px}
+  .ws-days{gap:2px}
+  .ws-day{padding:5px 1px;border-radius:8px}
+  .ws-day em{font-size:10px}
+  .ws-day b{font-size:13px}
 }

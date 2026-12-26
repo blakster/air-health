@@ -172,6 +172,12 @@ async function test() {
             await page.click('#sleepStageSeg button[data-stab="timeline"]');
             await page.waitForSelector('#sleepTimelinePane:not([hidden])');
           }
+          // Verify 7-day Week Strip renders and jumps straight to another day in the week (plus Overnight Sleep HR card)
+          await page.waitForSelector('.week-strip .ws-day.is-sel');
+          await page.click('.week-strip .ws-day.is-has:not(.is-sel)');
+          await page.waitForSelector('.date-tools>a');
+          await page.waitForSelector('#sleepHrCard #shrc');
+          await page.click('.date-tools>a');
           // Verify bespoke Calendar popover opens on desktop click, selects a recorded day, and closes cleanly
           await page.click('#todayJumpBtn');
           await page.waitForSelector('.cal-pop:not([hidden])');
@@ -261,11 +267,8 @@ async function test() {
             await page.waitForSelector('.time-pop[hidden]', { state: 'attached' });
           }
           if (width === 1600) {
-            // Test lockstep range switching (1d -> 7d -> 14d -> All) updates top readouts, Sleep HR card & labels
-            await page.click('[data-v="1"]');
-            await page.waitForSelector('.readouts .ro:first-child .label:has-text("1d")');
-            await page.waitForSelector('#sleepHrCard');
-            await page.waitForSelector('#shrc');
+            // Test lockstep range switching (7d -> 14d -> All) updates top readouts & labels (no 1d button)
+            assert.equal(await page.$('[data-v="1"]'), null, '1d toggle must not appear in trend range bar');
             await page.click('[data-v="7"]');
             await page.waitForSelector('.readouts .ro:first-child .label:has-text("7d")');
             await page.click('[data-v="14"]');
@@ -304,6 +307,13 @@ async function test() {
           }
         }
         if (section === 'overview' && width === 1600) {
+          // Verify clicking a day bar on Overview's Recovery & Sleep chart navigates directly to that day's detail
+          const c1Box = await page.locator('#c1').boundingBox();
+          assert.ok(c1Box && c1Box.width > 100);
+          await page.mouse.click(c1Box.x + c1Box.width * 0.5, c1Box.y + c1Box.height * 0.5);
+          await page.waitForFunction(() => location.hash.startsWith('#/today?day='));
+          await page.click('[data-r=overview]');
+          await page.waitForSelector('[data-r=overview][aria-current=page]', { state: 'attached' });
           // Verify theme radiogroup roving tabindex + keyboard ArrowRight activation
           const checkedTab = await page.evaluate(() => [...document.querySelectorAll('#themeCtl [role="radio"]')].map((b) => [b.getAttribute('aria-checked'), b.tabIndex]));
           assert.equal(checkedTab.filter(([c, t]) => c === 'true' && t === 0).length, 1, 'Theme radiogroup must have exactly one checked radio with tabindex=0');
@@ -321,10 +331,7 @@ async function test() {
           await page.keyboard.press('ArrowLeft');
         }
         if (section === 'activity' && width === 1600) {
-          // Verify lockstep range label on Activity (1d -> 7d -> All) & inline expandable Workout Detail drawer
-          await page.click('[data-v="1"]');
-          await page.waitForSelector('.readouts .ro:first-child .label:has-text("1d")');
-          await page.waitForSelector('.today-steps');
+          // Verify lockstep range label on Activity (7d -> All) & inline expandable Workout Detail drawer
           await page.click('[data-v="7"]');
           await page.waitForSelector('.readouts .ro:first-child .label:has-text("7d")');
           await page.click('[data-v="0"]');
@@ -339,11 +346,6 @@ async function test() {
           await page.click('[data-v="30"]');
         }
         if (section === 'heart') {
-          if (width === 1600) {
-            await page.click('[data-v="1"]');
-            await page.waitForSelector('.readouts .ro:first-child .label:has-text("latest")');
-            await page.click('[data-v="30"]');
-          }
           await page.click('#ihPrev');
           await page.waitForSelector('#ihDate:has-text("13 June")');
         }
