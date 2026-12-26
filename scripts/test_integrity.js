@@ -83,6 +83,20 @@ function makeDay(date, overrides = {}) {
   assert.equal(lastRow.sleep_debt, 0, 'sleep deficit from 14 nights ago must drop to 0 on the 15th day');
 }
 
+// 2b) Unfinished calendar Today below step goal must NOT break an active step streak.
+{
+  const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: process.env.USER_TZ || 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  const days = {};
+  for (let i = 4; i >= 1; i--) {
+    const d = isoDate(todayStr, -i);
+    days[d] = makeDay(d, { steps: 10500 });
+  }
+  days[todayStr] = makeDay(todayStr, { steps: 2200 }); // mid-day partial steps on calendar Today
+  const res = analytics.build({ isSample: false, days, sleep: [], tags: {} }, { stepGoal: 10000, sleepGoalMinutes: 450 });
+  assert.equal(res.streaks.current, 4, 'unfinished calendar Today below goal must preserve active step streak');
+  assert.equal(res.streaks.longest, 4, 'unfinished calendar Today must preserve longest step streak');
+}
+
 // 3) Missing habit logs are unknown (excluded), NOT negative ("no") observations.
 {
   const days = {};
