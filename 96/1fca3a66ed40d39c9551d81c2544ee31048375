@@ -1,0 +1,23 @@
+lib/analytics.js
+  ai_agent 176,185-192,203-215,278,284,286-288
+lib/sources/googleHealthApi.js
+  ai_agent 326,398,400-427
+lib/parser.js
+  ai_agent 77,80,83-102,104-105
+scripts/test_hc_ingest.js
+  ai_agent 151-161
+scripts/test_integrity.js
+  ai_agent 119-140
+lib/sources/healthConnect.js
+  ai_agent 59,349-362,365-368,432,443,446-451,455-458
+scripts/test_google_health_api.js
+  ai_agent 94-95
+lib/coach.js
+  ai_agent 104-107
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "961fca3a66ed40d39c9551d81c2544ee31048375",
+  "prompts": {}
+}
