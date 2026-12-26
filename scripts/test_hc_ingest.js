@@ -148,6 +148,17 @@ const rec = (t, id, s, e, v, o = FB, lm = 1000, extra = {}) => ({ t, id, lm, o, 
   assert.strictEqual(store.active().sleep.filter((x) => x.logId === 'hc:sl2').length, 1);
   assert.strictEqual(store.active().sleep.filter((x) => x.logId === 'hc:sl1').length, 0, 'replaced session dropped');
 
+  // 4e-ii. A secondary daytime nap alongside main overnight sleep is tracked separately in nap_minutes (not added to sleep_minutes).
+  hc.ingest({ kind: 'changes', records: [
+    rec('SleepSession', 'sl-nap-afternoon', '2026-10-06T09:00:00Z', '2026-10-06T09:35:00Z', { title: 'Nap', stages: [] }),
+  ] });
+  d6 = store.active().days['2026-10-06'];
+  assert.strictEqual(d6.sleep_minutes, 420, 'daytime nap must not inflate overnight main sleep_minutes');
+  assert.strictEqual(d6.nap_minutes, 35, 'daytime nap tracked separately in nap_minutes');
+  assert.strictEqual(d6.naps.length, 1);
+  // Clean up afternoon nap so downstream session-count assertions stay unchanged.
+  hc.ingest({ kind: 'changes', records: [], deleted: ['sl-nap-afternoon'] });
+
   // 5. Day with only Google Fit + HC aggregate -> aggregate (HC's own de-duplicated total), not a sum.
   hc.ingest({ kind: 'backfill', records: [rec('Steps', 'g3', '2026-10-04T05:00:00Z', '2026-10-04T05:01:00Z', { count: 500 }, FIT), rec('Steps', 'g4', '2026-10-04T05:00:00Z', '2026-10-04T05:01:00Z', { count: 450 }, 'com.sec.android.app.shealth')],
     aggregates: [{ date: '2026-10-04', steps: 520, origins: [FIT] }] });

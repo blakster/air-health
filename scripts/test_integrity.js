@@ -116,6 +116,28 @@ function makeDay(date, overrides = {}) {
   assert.equal(res.summary.sleep_minutes.avg7, 450, 'stub nights must not drag down sleep averages');
 }
 
+// 2d) Naps reconcile from dataset.sleep (main:false), credit sleep debt without inflating main sleep_minutes, and appear in Coach context.
+{
+  const coach = require('../lib/coach');
+  const days = {
+    '2026-12-10': makeDay('2026-12-10', { sleep_minutes: 360 }), // 90m under 450m goal
+  };
+  const noNap = analytics.build({ isSample: false, days, sleep: [], tags: {} }, { stepGoal: 10000, sleepGoalMinutes: 450 });
+  const withNap = analytics.build({
+    isSample: false,
+    days,
+    sleep: [{ logId: 'nap-1', date: '2026-12-10', start: '2026-12-10T14:10', end: '2026-12-10T14:50', minutes_asleep: 40, main: false }],
+    tags: {},
+  }, { stepGoal: 10000, sleepGoalMinutes: 450 });
+  const rNo = noNap.rows[0], rYes = withNap.rows[0];
+  assert.equal(rYes.sleep_minutes, 360, 'nap must not inflate overnight sleep_minutes');
+  assert.equal(rYes.nap_minutes, 40, 'nap_minutes reconciled from dataset.sleep');
+  assert.equal(rYes.total_sleep_minutes, 400);
+  assert.ok(rYes.sleep_debt < rNo.sleep_debt, 'daytime nap must reduce rolling sleep debt');
+  const ctx = coach.buildContext(withNap, '');
+  assert.match(ctx, /Daytime naps last 14d.*2026-12-10 0h 40m \(14:10–14:50\)/);
+}
+
 // 3) Missing habit logs are unknown (excluded), NOT negative ("no") observations.
 {
   const days = {};

@@ -91,6 +91,8 @@ async function run() {
   ], 'Asia/Kolkata');
   assert.equal(sessions.length, 2);
   assert.equal(daySleep['2026-09-12'].sleep_minutes, 420);
+  assert.equal(daySleep['2026-09-12'].nap_minutes, 40, 'secondary nap must be tracked separately from main sleep_minutes');
+  assert.equal(daySleep['2026-09-12'].naps.length, 1);
   assert.equal(daySleep['2026-09-12'].bedtime, '2026-09-11T23:00');
   assert.equal(daySleep['2026-09-12'].waketime, '2026-09-12T07:00');
   assert.deepEqual(daySleep['2026-09-12'].sleep_stages, [
