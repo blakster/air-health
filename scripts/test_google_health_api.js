@@ -281,6 +281,12 @@ async function run() {
     assert.ok(!JSON.stringify(conn.info()).includes('tok-refreshed'), 'tokens must never leak in info()');
     assert.equal(boundAccount.sub, 'sub-user-1');
 
+    const recentStart = calls.length;
+    assert.equal((await conn.sync({ days: 7, intradayDays: 0 })).ok, true);
+    const recentSteps = calls.slice(recentStart).filter((u) => u.includes('/dataTypes/steps/dataPoints?'));
+    assert.equal(recentSteps.length, 1);
+    assert.match(new URL(recentSteps[0]).searchParams.get('filter'), />= "2026-09-05T18:30:00.000Z"/);
+
     // Account switch while another user's real data exists must be rejected (no silent merge)
     const { state: st2 } = conn.authUrl({ reqOrigin: 'https://example.ts.net', forceConsent: true });
     const conn2 = gh.createConnector({
@@ -840,6 +846,7 @@ async function run() {
       const savedDays = new Set();
       const fetchedHrDays = [];
       let mergedDays = {};
+      const hourlyWindows = [];
       let stepsRollupCalls = 0;
       let stepsRollupPaged = false;
       const rollupCounts = { distance: 0, 'active-zone-minutes': 0, 'sedentary-period': 0 };
@@ -850,6 +857,13 @@ async function run() {
           const u = String(url);
           for (const rk of Object.keys(rollupCounts)) {
             if (u.includes(`/dataTypes/${rk}/dataPoints:dailyRollUp`)) rollupCounts[rk]++;
+          }
+          if (u.includes('/dataTypes/steps/dataPoints?')) {
+            const filter = new URL(u).searchParams.get('filter');
+            const [startTime, endTime] = [...filter.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+            hourlyWindows.push([startTime, endTime]);
+            const minuteEnd = new Date(Date.parse(startTime) + 60000).toISOString();
+            return jsonRes({ dataPoints: [{ steps: { interval: { startTime, endTime: minuteEnd }, count: '42' } }] });
           }
           if (u.includes('/dataTypes/steps/dataPoints:dailyRollUp')) {
             stepsRollupCalls++;
@@ -894,6 +908,13 @@ async function run() {
       // Full 90d sync with progressive background HR: Phase 1 returns fast with newest 14d HR, Phase 2 completes remaining 76d!
       const r90 = await connPerf.sync({ days: 90, intradayDays: 90 });
       assert.equal(r90.ok, true);
+      assert.equal(hourlyWindows.length, 5);
+      assert.equal(hourlyWindows[0][0], '2026-08-13T18:30:00.000Z', '30 inclusive days from local midnight');
+      assert.equal(mergedDays['2026-08-14'].steps_hourly[0], 42);
+      hourlyWindows.forEach(([start, end], i) => {
+        assert.ok(Date.parse(end) - Date.parse(start) <= 7 * 86400000);
+        if (i) assert.equal(start, hourlyWindows[i - 1][1]);
+      });
       assert.equal(stepsRollupCalls, 2, '90-day steps rollup must use 1×90d chunk (+1 paginated page), not 7×14d chunks');
       assert.equal(rollupCounts.distance, 1, '90-day distance rollup must use 1×90d chunk');
       assert.equal(rollupCounts['active-zone-minutes'], 1, '90-day active-zone-minutes rollup must use 1×90d chunk');
@@ -944,6 +965,8 @@ async function run() {
       });
       const rAuto = await connAuto.sync({ days: 7, auto: true });
       assert.equal(rAuto.ok, true);
+      assert.deepEqual(autoSkippedUrls.filter((u) => u.includes('/dataTypes/steps/dataPoints?')).map(extractHrDay),
+        ['2026-09-11'], 'routine hourly refresh starts yesterday');
       assert.equal(emptyDayAttempts, 2, 'in-range empty historical day 2026-09-08 retried on attempt 2');
       assert.ok(autoReqCount <= 11, `expected routine 15m auto-sync <= 11 requests (down from 21+), got ${autoReqCount}`);
       assert.ok(!autoSkippedUrls.some((u) => u.includes('/daily-resting-heart-rate/')), 'fresh overnight RHR skipped on 15m auto tick');
