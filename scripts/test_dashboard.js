@@ -1,5 +1,5 @@
 'use strict';
-// Offline smoke & regression test for Poolside Rich Air Health dashboard.
+// Offline smoke & regression test for Poolside Rich Poise dashboard.
 // Playwright serves only bundled assets and synthetic API responses.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -137,7 +137,7 @@ async function test() {
       if (name === '/api/google-health/status') {
         return reply({ available: true, clientConfigured: false, fromEnv: false, redirectUri: 'http://dashboard.test/oauth/callback', configured: false, connected: false, revoked: false, syncing: false, ...googleStatus });
       }
-      if (name === '/' || /^\/(fonts|vendor)\//.test(name) || ['/styles.css', '/app.js', '/poolside.js'].includes(name)) {
+      if (name === '/' || /^\/(fonts|vendor)\//.test(name) || ['/styles.css', '/favicon.svg', '/app.js', '/poolside.js'].includes(name)) {
         return route.fulfill({ path: path.join(__dirname, '../public', name === '/' ? 'index.html' : name) });
       }
       return route.abort();
@@ -187,12 +187,22 @@ async function test() {
       await page.goto('http://dashboard.test/#/today');
       await page.waitForSelector('#throughMount canvas');
 
+      assert.equal(await page.title(), 'Poise');
+      assert.equal(await page.innerText('#brandSlot'), 'Poise');
+      assert.equal(await page.getAttribute('#brandSlot', 'aria-label'), 'Poise, Today');
       if (width > 760) await checkHeader(width);
       // Check fallback recovery & sleep provenance on Today when latest day lacks them
       assert.equal(await page.innerText('.rings .card:first-child .num'), String(previous.recovery));
       assert.match(await page.innerText('.rings .card:nth-child(2)'), /Logged Jun 13/);
 
       if (width === 1600) {
+        const icon = await page.getAttribute('link[rel="icon"]', 'href');
+        assert.equal(icon, '/favicon.svg');
+        await page.evaluate(async (src) => {
+          const image = new Image();
+          image.src = src;
+          await image.decode();
+        }, icon);
         assert.equal(await page.evaluate(() => window.hm(479.6)), '8h 00m', 'hm(479.6) must round to 8h 00m');
         // Bespoke calendar popover + day stepping
         await page.click('#dayJumpBtn');
@@ -262,6 +272,34 @@ async function test() {
 
         if (width > 760) await checkHeader(width);
         await checkRings();
+        if (route === 'today' || route === 'movement') {
+          const heading = page.locator('.step-heading');
+          assert.match(await heading.innerText(), route === 'today' ? /6,000 steps\s+of 10,000/ : /6,000 steps\s+10,000 goal/);
+          const aligned = await heading.evaluate((el) => {
+            const goal = el.querySelector('small').getBoundingClientRect();
+            const icon = el.querySelector('button').getBoundingClientRect();
+            return icon.left >= goal.right && icon.top < goal.bottom && icon.bottom > goal.top;
+          });
+          assert.ok(aligned, `Steps help must follow the goal at ${width}px`);
+        }
+        if (route === 'sources') {
+          const appearance = page.getByRole('radiogroup', { name: 'Appearance' });
+          assert.equal(await appearance.isVisible(), width <= 760);
+          if (width === 390) {
+            await page.emulateMedia({ colorScheme: 'light' });
+            await page.click('#themeQuick');
+            assert.ok(await appearance.getByRole('radio', { name: 'Dark' }).isChecked());
+            await appearance.getByRole('radio', { name: 'Light' }).click();
+            assert.equal(await page.getAttribute('html', 'data-theme'), 'light');
+            await appearance.getByRole('radio', { name: 'Light' }).press('End');
+            assert.ok(await appearance.getByRole('radio', { name: 'Device' }).isChecked());
+            assert.equal(await page.evaluate(() => localStorage.getItem('air-theme')), null);
+            await page.emulateMedia({ colorScheme: 'dark' });
+            await page.waitForSelector('html[data-theme="dark"]');
+            assert.equal(await page.getAttribute('#themeCtl [aria-checked="true"]', 'data-theme-pref'), 'system');
+            await page.emulateMedia({ colorScheme: 'light' });
+          }
+        }
         assert.ok(await page.locator('main .info-btn[aria-haspopup="dialog"]').count(), `missing help on ${route}`);
         if (route === 'trends') {
           const banner = page.locator('.page-body > .fitness-banner[href="#/fitness-age"]');
@@ -468,7 +506,7 @@ async function test() {
       if (name === '/api/dashboard') return route.fulfill({ json: sampleDash });
       if (name === '/api/status') return route.fulfill({ json: { status: sampleDash.status, coach: sampleDash.coach, sources: [], settings: personalSettings } });
       if (name === '/api/google-health/status') return route.fulfill({ json: { available: true, clientConfigured: false, connected: false } });
-      if (name === '/' || /^\/(fonts|vendor)\//.test(name) || ['/styles.css', '/app.js', '/poolside.js'].includes(name)) {
+      if (name === '/' || /^\/(fonts|vendor)\//.test(name) || ['/styles.css', '/favicon.svg', '/app.js', '/poolside.js'].includes(name)) {
         return route.fulfill({ path: path.join(__dirname, '../public', name === '/' ? 'index.html' : name) });
       }
       return route.abort();

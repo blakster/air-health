@@ -1,4 +1,4 @@
-/* Air Health · Poolside Rich Canvas Instrument Engine
+/* Poise · Poolside Rich Canvas Instrument Engine
    Zero-dependency HiDPI Canvas primitives + pointer & keyboard [role="slider"] scrubbing. */
 (function () {
   const clamp = (x, l = 0, h = 1) => Math.max(l, Math.min(h, x));

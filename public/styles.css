@@ -2,7 +2,7 @@
 @font-face{font-family:Newsreader;src:url(/fonts/newsreader-latin-standard-normal.woff2);font-weight:200 800;font-display:swap}
 
 /* ============================================================
-   Air Health · Poolside Rich Design System
+   Poise · Poolside Rich Design System
    Light: White Tile · Cobalt · Seafoam · Coral · Deep Navy ink
    Dark:  Deep Navy (#101b2b) · Ice Cobalt · Seafoam · Warm Coral
    ============================================================ */
@@ -169,17 +169,19 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
-  font-family: var(--sans);
-  font-weight: 700;
-  letter-spacing: -.04em;
-  font-size: 22px;
+  gap: 6px;
+  font-family: "Newsreader", var(--serif);
+  font-weight: 550;
+  letter-spacing: -.025em;
+  font-size: 26px;
   color: var(--ink);
   flex-shrink: 0;
   white-space: nowrap;
 }
 .brand svg { color: var(--b); flex-shrink: 0; }
+.brand:not(.is-back) > span { text-box: trim-both cap alphabetic; }
 .brand.is-back {
+  font-family: var(--sans);
   font-weight: 600;
   font-size: 15px;
   letter-spacing: -.015em;
@@ -429,7 +431,7 @@ main#view:focus { outline: none; }
   font-weight: 600;
   border-radius: 9px;
 }
-.seg button.sel {
+.seg button.sel, .seg button[aria-checked="true"] {
   background: var(--seg-active);
   color: var(--b);
   box-shadow: var(--seg-shadow);
@@ -507,6 +509,9 @@ main#view:focus { outline: none; }
   color: var(--mut);
   border-radius: 50%;
 }
+.step-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 7px; }
+.step-heading > span { white-space: nowrap; }
+.step-heading .info-btn { font-size: min(1em, 21px); vertical-align: calc(.5cap - 9px); }
 .info-btn[aria-expanded="true"] { color: var(--b); background: var(--tone); }
 .info-pop {
   position: fixed;
@@ -1092,16 +1097,17 @@ td.num, th.num {
 }
 
 @media (min-width: 761px) {
-  #mobileLockBtn { display: none; }
+  #mobileLockBtn, #appearance { display: none; }
 }
 
 @media (max-width: 760px) {
   body { font-size: 14px; }
   .topbar { border-bottom: 0; background: var(--bg); -webkit-backdrop-filter: none; backdrop-filter: none; }
   .topbar-inner { height: 56px; padding: 0 16px; }
-  .brand { font-size: 19px; gap: 7px; }
-  .brand svg { width: 25px; height: 22px; }
+  .brand:not(.is-back) { font-size: 23px; gap: 5px; }
+  .brand:not(.is-back) svg { width: 23px; height: 23px; }
   .theme-ctl, .lock-btn { display: none; }
+  #appearance .seg button { height: 38px; }
   .theme-quick { display: inline-flex; width: 36px; height: 36px; }
   .status-btn { font-size: 12.5px; padding: 5px 8px; }
 

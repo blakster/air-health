@@ -1,8 +1,14 @@
-# Air Health
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/poise-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/poise-logo-light.svg">
+    <img src="docs/poise-logo-light.svg" alt="Poise" height="56">
+  </picture>
+</p>
 
 **Local-first** dashboard for Fitbit Air / Google Health: sleep & recovery, steps & activity, heart rate (including through-the-day HR), plus an optional AI coach.
 
-Your metrics stay on **the machine you run**. There is no Air Health cloud for health data — only optional Coach calls you configure yourself (SuperGrok or an API key).
+Your metrics stay on **the machine you run**. There is no Poise cloud for health data — only optional Coach calls you configure yourself (SuperGrok or an API key).
 
 ![Today (sample data)](docs/screenshots/desktop-today.png)
 
@@ -15,7 +21,7 @@ Your metrics stay on **the machine you run**. There is no Air Health cloud for h
 > Screenshots below use **sample** numbers, not anyone’s real health export.
 
 <p align="center">
-  <img src="docs/screenshots/desktop-heart.png" width="48%" alt="Heart (sample)" />
+  <img src="docs/screenshots/desktop-heart.png" width="48%" alt="Movement · Pulse (sample)" />
   <img src="docs/screenshots/desktop-coach.png" width="48%" alt="Coach (sample)" />
 </p>
 
@@ -33,7 +39,7 @@ Passcode is written to `data/.passcode` on first run (or set `APP_PASSCODE` in `
 
 Stack: Node 22 + Express, vanilla JS + Chart.js — no frontend build step. JSON store: `data/store.json`.
 
-**Theme:** sun / moon / system icons in the header (default **System** = `prefers-color-scheme`). Choice is stored in `localStorage`.
+**Theme:** Poise follows your device by default. Use the header to switch between light and dark. On mobile, choose **Data sources → Appearance → Device** to follow your system again. Poise saves your choice in `localStorage`.
 
 ## Data sources
 
@@ -72,13 +78,13 @@ DISPLAY_NAME=Alex   # greeting + coach tone; default "there"
 
 ## Screenshots
 
-| Today | Heart | Coach |
+| Today | Movement · Pulse | Coach |
 |-------|-------|-------|
 | ![](docs/screenshots/desktop-today.png) | ![](docs/screenshots/desktop-heart.png) | ![](docs/screenshots/desktop-coach.png) |
 
 Light theme (sample):
 
-| Today | Heart |
+| Today | Movement · Pulse |
 |-------|-------|
 | ![](docs/screenshots/desktop-today-light.png) | ![](docs/screenshots/desktop-heart-light.png) |
 

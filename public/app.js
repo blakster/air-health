@@ -1,5 +1,5 @@
-/* Air Health — Poolside Rich Live Application
-   Wired to real Air Health analytics (/api/dashboard), intraday HR (/api/intraday),
+/* Poise — Poolside Rich Live Application
+   Wired to real Poise analytics (/api/dashboard), intraday HR (/api/intraday),
    serialized check-ins (/api/day-tag), AI Coach (/api/coach), Google Health API v4,
    and Fitbit Takeout uploads. */
 'use strict';
@@ -329,20 +329,20 @@ function resolveTheme(pref = themePref()) {
   if (pref === 'light' || pref === 'dark') return pref;
   return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
+function syncThemeControls(pref = themePref()) {
+  $$('[data-theme-pref]').forEach((b) => {
+    const on = b.dataset.themePref === pref;
+    b.setAttribute('aria-checked', String(on));
+    b.tabIndex = on ? 0 : -1;
+  });
+}
 function applyTheme(pref = themePref()) {
   const resolved = resolveTheme(pref);
   document.documentElement.setAttribute('data-theme', resolved);
   document.documentElement.style.colorScheme = resolved;
   const meta = resolved === 'light' ? '#ffffff' : '#101b2b';
   $$('meta[name="theme-color"]').forEach((m) => { m.content = meta; });
-  const ctl = $('#themeCtl');
-  if (ctl) {
-    ctl.querySelectorAll('[data-theme-pref]').forEach((b) => {
-      const on = b.dataset.themePref === pref;
-      b.setAttribute('aria-checked', on ? 'true' : 'false');
-      b.tabIndex = on ? 0 : -1;
-    });
-  }
+  syncThemeControls(pref);
   const quick = $('#themeQuick');
   if (quick) quick.innerHTML = ico(resolved === 'dark' ? 'sun' : 'moon', 18);
   return resolved;
@@ -354,28 +354,28 @@ function setThemePref(pref) {
   applyTheme(pref);
   PS.paintAll(document);
 }
+function bindThemeControl(ctl) {
+  ctl.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-theme-pref]');
+    if (b) setThemePref(b.dataset.themePref);
+  });
+  ctl.addEventListener('keydown', (e) => {
+    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
+    const btns = $$('[data-theme-pref]', ctl);
+    const cur = btns.findIndex((b) => b.getAttribute('aria-checked') === 'true');
+    e.preventDefault();
+    let idx = cur < 0 ? 0 : cur;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') idx = (idx + 1) % btns.length;
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') idx = (idx - 1 + btns.length) % btns.length;
+    else if (e.key === 'Home') idx = 0;
+    else if (e.key === 'End') idx = btns.length - 1;
+    setThemePref(btns[idx].dataset.themePref);
+    btns[idx].focus();
+  });
+}
 applyTheme();
 (() => {
-  const ctl = $('#themeCtl');
-  if (ctl) {
-    ctl.addEventListener('click', (e) => {
-      const b = e.target.closest('[data-theme-pref]');
-      if (b) setThemePref(b.dataset.themePref);
-    });
-    ctl.addEventListener('keydown', (e) => {
-      if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
-      const btns = $$('[data-theme-pref]', ctl);
-      const cur = btns.findIndex((b) => b.getAttribute('aria-checked') === 'true');
-      e.preventDefault();
-      let idx = cur < 0 ? 0 : cur;
-      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') idx = (idx + 1) % btns.length;
-      else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') idx = (idx - 1 + btns.length) % btns.length;
-      else if (e.key === 'Home') idx = 0;
-      else if (e.key === 'End') idx = btns.length - 1;
-      setThemePref(btns[idx].dataset.themePref);
-      btns[idx].focus();
-    });
-  }
+  bindThemeControl($('#themeCtl'));
   const quick = $('#themeQuick');
   if (quick) quick.onclick = () => setThemePref(resolveTheme() === 'dark' ? 'light' : 'dark');
   const logout = $('#logout');
@@ -409,25 +409,25 @@ function clampPopover(pop) {
 }
 
 const sectionNotes = {
-  Recovery: 'Recovery uses Fitbit Readiness when available. Otherwise Air Health estimates a score out of 100 from sleep and overnight readings relative to your baseline.',
+  Recovery: 'Recovery uses Fitbit Readiness when available. Otherwise Poise estimates a score out of 100 from sleep and overnight readings relative to your baseline.',
   Sleep: 'The ring shows your Fitbit sleep score when available. The local estimate weighs time asleep against your need, plus efficiency, sleep stages and bedtime consistency when recorded.',
-  Strain: 'Strain estimates daily effort on a scale from 0 to 21. Air Health weights active minutes by intensity and uses steps alone when activity minutes are missing.',
+  Strain: 'Strain estimates daily effort on a scale from 0 to 21. Poise weights active minutes by intensity and uses steps alone when activity minutes are missing.',
   'Through the day': 'The line follows recorded heart rate by minute. The blue band marks sleep and coral bars mark workouts. The footer counts all workouts for the day.',
   'Overnight vitals': 'The lines show recent readings over seven days. Each dot compares the selected reading with your personal range. A blank track means there is no reading or baseline yet.',
   Steps: 'The bar compares recorded steps with your daily goal in Sources. Hourly counts come from separate records and may be unavailable even when a daily total exists.',
-  'Asleep vs need': 'Time asleep excludes awake periods. After seven eligible nights, Air Health compares your goal with the 75th percentile of sleep over the previous 60 days to estimate need.',
+  'Asleep vs need': 'Time asleep excludes awake periods. After seven eligible nights, Poise compares your goal with the 75th percentile of sleep over the previous 60 days to estimate need.',
   'Overnight timeline': 'The timeline aligns your sleep session with available heart rate readings. Each stage block spans the time reported by your tracker.',
   'Stage breakdown': 'Bars show recorded minutes awake and in each sleep stage. Brackets mark the middle half of up to 30 staged nights, excluding nights marked unwell.',
   Workouts: 'This list groups recorded workouts by start date. Each entry uses the duration, distance and calories reported by the source.',
   'Model weights': 'Each percentage is the share of the total weight for signals used in the local estimate. Missing signals get zero weight. Fitbit Readiness uses its own model.',
-  "Tonight's plan": 'Choose a share of your estimated need and a wake time. Air Health uses recent sleep efficiency to estimate time in bed, then counts back to bedtime.',
+  "Tonight's plan": 'Choose a share of your estimated need and a wake time. Poise uses recent sleep efficiency to estimate time in bed, then counts back to bedtime.',
   'Estimated need': 'Tonight’s estimate adds 20% of outstanding sleep debt and extra time for above-average strain to your base need. The result stays between 7 and 10 hours.',
   '14-night debt': 'Each bar shows the remaining shortfall over the previous 14 nights, including that day. Naps and extra sleep reduce the balance, and older shortfalls carry less weight.',
   'Period trend': 'Each point represents a recorded day in the selected range. For 90 days or more, the heavier line shows calendar month averages.',
   'Period averages': 'Each average uses only days with that reading in the selected period. The small lines trace up to 14 recent days in that period.',
   'Recent days': 'This list shows up to 30 days from the selected range, newest first. Open a date to inspect its recovery, sleep and movement.',
   'Sleep schedule': 'Each column spans a recorded bedtime and wake time. The colored sections show the share of time in each stage and the lower row marks naps.',
-  'Usual window': 'The shaded bands show the middle 50% of your bedtimes and wake times. Air Health calculates each range separately from all available nights.',
+  'Usual window': 'The shaded bands show the middle 50% of your bedtimes and wake times. Poise calculates each range separately from all available nights.',
   'Training load': 'The acute to chronic workload ratio divides your average effort over 7 days by your average over 28 days. A value of 1 means the two averages match.',
   'Recovery and strain': 'The lines pair daily recovery with estimated strain on separate scales. Recovery is scored out of 100 and strain out of 21.',
   'Lag correlation': 'Each dot pairs a reading with recovery on the same day or after the selected delay. With at least 14 pairs, Pearson’s r measures linear association from −1 to +1. Association alone cannot establish cause.',
@@ -435,13 +435,13 @@ const sectionNotes = {
   'Fitness age': 'This estimate applies 75% of the combined driver values to your profile age, capped at 10 years in either direction. It needs at least three drivers and is a fitness comparison, not a biological age measurement.',
   'Model drivers': 'Each bar shows how many years one factor adds or subtracts before scaling. The model uses recent activity, sleep and heart readings where available.',
   'VO₂ max': 'The marker ranks your latest recorded VO₂ max against a reference group by age and sex. Missing profile values use defaults, so the percentile is approximate.',
-  'Daily check-in': 'Choose Yes or No for habits you remember. Air Health pairs each answer with the following day’s recovery and leaves unknown answers out.',
+  'Daily check-in': 'Choose Yes or No for habits you remember. Poise pairs each answer with the following day’s recovery and leaves unknown answers out.',
   'Mark unwell': 'Mark this day to exclude it from personal baselines. Your readings stay in the daily record.',
-  'Next-day recovery': 'Each dot shows average next-day recovery after Yes minus the average after No. Air Health resamples both groups to estimate a 90% confidence interval. If the line crosses zero, the direction is unclear.',
+  'Next-day recovery': 'Each dot shows average next-day recovery after Yes minus the average after No. Poise resamples both groups to estimate a 90% confidence interval. If the line crosses zero, the direction is unclear.',
   'Coach grounding and privacy': 'When you send a message, Coach shares your conversation and a summary from the active dataset with your configured AI provider. Sample and personal chats stay separate. Open What Coach sees to review the summary.',
   '30-day coverage': 'Each mark represents a day in the last 30 days. Color indicates a recorded reading for that category, while gray marks a gap.',
   'Google Health API': 'Sync now refreshes recent records from the connected Google account. Sync 90 days also checks up to 30 days of hourly steps. Routine sync refreshes hourly steps for yesterday and today.',
-  'Takeout upload': 'Choose a Google Takeout archive, folder or supported export files. Air Health groups imported readings by date and merges them with your saved records.',
+  'Takeout upload': 'Choose a Google Takeout archive, folder or supported export files. Poise groups imported readings by date and merges them with your saved records.',
 };
 
 function info(title) {
@@ -1021,7 +1021,7 @@ function pageToday() {
           </section>
           <section class="card tight">
             <div class="spread wrap">
-              <div class="row"><h2>${steps != null ? `${fmt(steps)} steps` : 'No steps'}${info("Steps")}</h2><small>of ${fmt(stepGoal)}</small></div>
+              <h2 class="step-heading">${steps != null ? `${fmt(steps)} steps` : 'No steps'} <span><small>of ${fmt(stepGoal)}</small>${info('Steps')}</span></h2>
               ${goLink(dayHref('movement'), paceText)}
             </div>
             ${PS.led(steps != null ? steps / stepGoal : 0, paceRatio, 'c')}
@@ -1216,7 +1216,7 @@ function buildSleepCompositeHtml(sleepObj, intradayDay, prevIntradayDay = null) 
   let blocks = [];
   let totalMin = 0;
 
-  // Format A (real Air Health / Google / Takeout compact): { t: 'deep'|'light'|'rem'|'wake', s: offsetMin, d: durMin }
+  // Format A (real Poise / Google / Takeout compact): { t: 'deep'|'light'|'rem'|'wake', s: offsetMin, d: durMin }
   const compact = rawList
     .filter((x) => x && typeof x.s === 'number' && typeof x.d === 'number' && x.d > 0)
     .map((x) => ({
@@ -1421,7 +1421,7 @@ function pageMovement(defaultTab = null) {
       <div class="split">
         <div class="stack">
           <section class="card tight">
-            <div class="spread wrap"><div class="num">${steps != null ? `${fmt(steps)} steps` : '—'}${info('Steps')}</div><small>${fmt(stepGoal)} goal</small></div>
+            <h2 class="step-heading num">${steps != null ? `${fmt(steps)} steps` : '—'} <span><small>${fmt(stepGoal)} goal</small>${info('Steps')}</span></h2>
             ${PS.led(steps != null ? steps / stepGoal : 0, null, 'c')}
             <div class="spread"><small>${row.distance_km != null ? `${fmt(row.distance_km, 1)} km` : 'Distance —'}</small>${ink('c', row.active_minutes != null ? `${fmt(row.active_minutes)} active min` : 'No active minutes')}</div>
           </section>
@@ -2765,6 +2765,14 @@ function pageSources() {
       </div>
     </div>
     <div class="page-body">
+      <section class="card tight" id="appearance">
+        <h2 id="appearanceTitle">Appearance</h2>
+        <div class="seg" role="radiogroup" aria-labelledby="appearanceTitle">
+          <button type="button" role="radio" data-theme-pref="light">Light</button>
+          <button type="button" role="radio" data-theme-pref="dark">Dark</button>
+          <button type="button" role="radio" data-theme-pref="system">Device</button>
+        </div>
+      </section>
       <div class="split">
         <section class="card" id="covCard">
           <div class="spread"><h2>30-day coverage${info('30-day coverage')}</h2><small>${D.isSample ? 'Sample dataset' : `${realDays} recorded days`}</small></div>
@@ -2826,6 +2834,8 @@ function pageSources() {
 
   PS.paintAll($('#view'));
 
+  bindThemeControl($('#appearance .seg'));
+  syncThemeControls();
   $('#covCard').onclick = (e) => {
     const b = e.target.closest('[data-srcidx]');
     if (!b) return;
@@ -3018,7 +3028,7 @@ const ROUTES = {
 };
 
 const TAB_LABEL = { today: 'Today', trends: 'Trends', journal: 'Journal', coach: 'Coach', sources: 'Today' };
-const BRAND_SVG = `<svg viewBox="0 0 32 26" width="30" height="26" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" aria-hidden="true"><path d="M2 10C10 10 9 2 16 2S23 10 30 10"/><path d="M2 16C10 16 9 8 16 8S23 16 30 16"/><path d="M2 22C10 22 9 14 16 14S23 22 30 22"/></svg><span>Air Health</span>`;
+const BRAND_SVG = `<svg viewBox="0 0 32 32" width="26" height="26" fill="currentColor" aria-hidden="true"><path d="M2 4Q16 12 30 4C27 20 5 20 2 4Z"/><circle cx="16" cy="24" r="4"/></svg><span>Poise</span>`;
 
 let _wasKeyboard = false;
 document.addEventListener('keydown', () => { _wasKeyboard = true; }, true);
@@ -3038,7 +3048,7 @@ function render({ keepScroll = false, motion = true } = {}) {
     if (cfg.top) {
       brand.className = 'brand';
       brand.href = '#/today';
-      brand.setAttribute('aria-label', 'Air Health, Today');
+      brand.setAttribute('aria-label', 'Poise, Today');
       brand.innerHTML = BRAND_SVG;
     } else {
       const parentTab = cfg.tab === 'sources' ? 'today' : cfg.tab;
@@ -3103,7 +3113,7 @@ for (const breakpoint of [360, 760]) {
     render({ motion: false });
   } catch (err) {
     if (err.message !== 'auth') {
-      $('#view').innerHTML = `<div class="empty-state"><p>Could not load Air Health (${esc(err.message)}).</p><button type="button" class="btn compact" style="margin-top:12px" onclick="location.reload()">Retry</button></div>`;
+      $('#view').innerHTML = `<div class="empty-state"><p>Could not load Poise (${esc(err.message)}).</p><button type="button" class="btn compact" style="margin-top:12px" onclick="location.reload()">Retry</button></div>`;
     }
   }
 })();

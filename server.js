@@ -65,6 +65,7 @@ app.post('/api/logout', (req, res) => { res.set('Set-Cookie', 'fa_session=; Http
 app.get('/vendor/chart.umd.min.js', (req, res) => res.sendFile('node_modules/chart.js/dist/chart.umd.min.js', { root: __dirname }));
 app.get(['/login', '/login.html'], (req, res) => res.sendFile('public/login.html', { root: __dirname }));
 app.get('/styles.css', (req, res) => res.sendFile('public/styles.css', { root: __dirname }));
+app.get('/favicon.svg', (req, res) => res.sendFile('public/favicon.svg', { root: __dirname }));
 app.use('/fonts', express.static(path.join(__dirname, 'public', 'fonts'), { maxAge: '30d', immutable: true }));
 
 // Everything below requires a session.
@@ -153,7 +154,7 @@ app.get('/api/export.json', (req, res) => {
     exercises: ds.exercises || [],
     tags: ds.tags || {},
   };
-  res.set('Content-Disposition', `attachment; filename="air-health-${ds.isSample ? 'sample' : 'data'}.json"`);
+  res.set('Content-Disposition', `attachment; filename="poise-${ds.isSample ? 'sample' : 'data'}.json"`);
   res.json(payload);
 });
 app.get('/api/export.csv', (req, res) => {
@@ -180,7 +181,7 @@ app.get('/api/export.csv', (req, res) => {
     lines.push(vals.join(','));
   }
   res.set('Content-Type', 'text/csv; charset=utf-8');
-  res.set('Content-Disposition', `attachment; filename="air-health-${a.isSample ? 'sample' : 'data'}.csv"`);
+  res.set('Content-Disposition', `attachment; filename="poise-${a.isSample ? 'sample' : 'data'}.csv"`);
   res.send(lines.join('\n') + '\n');
 });
 app.post('/api/source', (req, res) => { store.setActive(req.body?.active); res.json(store.status()); });
@@ -349,4 +350,4 @@ app.use((err, req, res, next) => {
 
 app.get(/^\/(?!api\/).*/, (req, res) => res.sendFile('public/index.html', { root: __dirname }));
 
-app.listen(PORT, HOST, () => console.log(`Fitbit Air dashboard on http://${HOST}:${PORT} (coach: ${coach.status().configured ? 'configured' : 'not configured'})`));
+app.listen(PORT, HOST, () => console.log(`Poise dashboard on http://${HOST}:${PORT} (coach: ${coach.status().configured ? 'configured' : 'not configured'})`));

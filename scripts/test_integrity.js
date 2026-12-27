@@ -388,6 +388,10 @@ async function testServerIsolation() {
     const started = await startServerWithRetry();
     srv = started.srv;
     const base = started.base;
+    const icon = await fetch(`${base}/favicon.svg`, { redirect: 'error' });
+    assert.equal(icon.status, 200);
+    assert.match(icon.headers.get('content-type'), /^image\/svg\+xml/);
+    assert.match(await icon.text(), /<svg\b/);
     const loginRes = await fetch(`${base}/api/login`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -396,6 +400,14 @@ async function testServerIsolation() {
     assert.equal(loginRes.status, 200);
     const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
     const hdr = { cookie, 'content-type': 'application/json' };
+    async function checkExports(dataset) {
+      const json = await fetch(`${base}/api/export.json`, { headers: { cookie } });
+      const csv = await fetch(`${base}/api/export.csv`, { headers: { cookie } });
+      assert.equal(json.headers.get('content-disposition'), `attachment; filename="poise-${dataset}.json"`);
+      assert.equal(csv.headers.get('content-disposition'), `attachment; filename="poise-${dataset}.csv"`);
+      assert.match(await csv.text(), /^date,/);
+      return json.json();
+    }
 
     // Save personal profile settings while in sample mode.
     await fetch(`${base}/api/settings`, {
@@ -412,7 +424,7 @@ async function testServerIsolation() {
     assert.equal(sampleDash.settings.age, null);
     assert.equal(sampleDash.settings.sex, '');
     assert.ok(!JSON.stringify(sampleDash).includes('PrivateUser'), 'sample dashboard leaked displayName');
-    const sampleExp = await (await fetch(`${base}/api/export.json`, { headers: { cookie } })).json();
+    const sampleExp = await checkExports('sample');
     assert.equal(sampleExp.settings.displayName, 'there');
     assert.equal(sampleExp.settings.age, null);
 
@@ -464,6 +476,7 @@ async function testServerIsolation() {
     // Switch to real mode: Coach request with matching dataset & clearGen but missing accountKey must return 409.
     const swRes = await fetch(`${base}/api/source`, { method: 'POST', headers: hdr, body: JSON.stringify({ active: 'real' }) });
     assert.equal(swRes.status, 200);
+    await checkExports('data');
     const missingAcctCoach = await fetch(`${base}/api/coach`, {
       method: 'POST',
       headers: hdr,
