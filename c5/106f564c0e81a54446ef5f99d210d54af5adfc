@@ -1,0 +1,19 @@
+public/styles.css
+  s_6cc66888837862::t_cf6b5c95c75a8e 1106-1109,1111-1112,1201-1203
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "c5106f564c0e81a54446ef5f99d210d54af5adfc",
+  "prompts": {},
+  "sessions": {
+    "s_6cc66888837862": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2b893-1a14-7141-9536-471b3d86ef0d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Vansh Aggarwal <vanshaggarwal2004@gmail.com>"
+    }
+  }
+}
