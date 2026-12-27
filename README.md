@@ -1,18 +1,28 @@
-<p align="left">
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/poise-logo-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/poise-logo-light.svg">
-    <img src="docs/poise-logo-light.svg" alt="Poise" width="44" height="44">
+    <img src="docs/poise-logo-light.svg" width="72" height="72" alt="Poise logo" />
   </picture>
 </p>
 
-# Poise
+<h1 align="center">Poise</h1>
 
-**Local-first** dashboard for Fitbit Air / Google Health: sleep & recovery, steps & activity, heart rate (including through-the-day HR), plus an optional AI coach.
+<p align="center">Local-first health dashboard for Fitbit Air &amp; Google Health.</p>
 
-Your metrics stay on **the machine you run**. There is no Poise cloud for health data — only optional Coach calls you configure yourself (SuperGrok or an API key).
+<p align="center">
+  <a href="#quick-start"><strong>Quick start</strong></a> ·
+  <a href="#data-sources">Data sources</a> ·
+  <a href="#coach">Coach</a> ·
+  <a href="#privacy">Privacy</a> ·
+  <a href="#screenshots">Screenshots</a>
+</p>
 
-![Today (sample data)](docs/screenshots/desktop-today.png)
+<p align="center">
+  <img src="docs/screenshots/desktop-today.png" width="100%" alt="Poise Today view showing Recovery, Sleep, Strain rings, intraday heart rate, and overnight vitals (sample data)" />
+</p>
+
+Poise runs on **the machine you own** and brings sleep, recovery, overnight vitals, intraday heart rate, strain, and an optional AI coach into one calm interface. There is no Poise cloud for health data — only optional Coach calls you configure yourself (SuperGrok or an API key).
 
 ## Why self-host
 
