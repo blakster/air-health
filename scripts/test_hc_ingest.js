@@ -118,11 +118,22 @@ const rec = (t, id, s, e, v, o = FB, lm = 1000, extra = {}) => ({ t, id, lm, o, 
   assert.ok(d6.sleep_stages && d6.sleep_stages.length, 'deleted SleepSession keeps stage epochs');
   assert.strictEqual(store.active().sleep.filter((x) => x.date === '2026-10-06' && x.logId === 'hc:sl1').length, 1);
 
-  // 4d. A short stub session (<30 min) must not replace last-good overnight sleep.
+  // 4d. A short stub session (<60 min) must not replace last-good overnight sleep.
   hc.ingest({ kind: 'changes', records: [rec('SleepSession', 'sl-stub', '2026-10-06T12:00:00Z', '2026-10-06T12:10:00Z', { title: 'nap', stages: [] })] });
   d6 = store.active().days['2026-10-06'];
   assert.strictEqual(d6.sleep_minutes, 400, 'stub nap does not wipe overnight sleep');
   assert.strictEqual(d6.bedtime, '2026-10-05T23:30');
+
+  // 4d-ii. On a fresh untracked day (band uncharged), a <60m stub, awake-only session, or phone Bedtime/Clock record must NOT persist sleep.
+  hc.ingest({ kind: 'changes', records: [
+    rec('Steps', 'st-uncharged', '2026-10-07T04:00:00Z', '2026-10-07T04:05:00Z', { count: 400 }),
+    rec('SleepSession', 'sl-short-dead', '2026-10-06T19:00:00Z', '2026-10-06T19:25:00Z', { stages: [[T('2026-10-06T19:00:00Z'), T('2026-10-06T19:20:00Z'), 'LIGHT'], [T('2026-10-06T19:20:00Z'), T('2026-10-06T19:25:00Z'), 'AWAKE']] }),
+    rec('SleepSession', 'sl-phone-bedtime', '2026-10-06T18:00:00Z', '2026-10-07T01:30:00Z', { stages: [] }, 'com.google.android.deskclock'),
+  ] });
+  const d7 = store.active().days['2026-10-07'];
+  assert.strictEqual(d7.steps, 400);
+  assert.strictEqual(d7.sleep_minutes, undefined, 'short dead-band stub & phone bedtime app must not create sleep_minutes on an untracked day');
+  assert.strictEqual(d7.sleep_wake, undefined, 'stub sleep must not leave stray sleep_wake on an untracked day');
 
   // 4e. A later real sleep session replaces last-good (drop the stub first so minutes are not summed).
   hc.ingest({ kind: 'changes', records: [rec('SleepSession', 'sl2', '2026-10-05T18:30:00Z', '2026-10-06T01:30:00Z', { title: null, stages: [
@@ -136,6 +147,17 @@ const rec = (t, id, s, e, v, o = FB, lm = 1000, extra = {}) => ({ t, id, lm, o, 
   assert.ok(d6.sleep_stages && d6.sleep_stages.length);
   assert.strictEqual(store.active().sleep.filter((x) => x.logId === 'hc:sl2').length, 1);
   assert.strictEqual(store.active().sleep.filter((x) => x.logId === 'hc:sl1').length, 0, 'replaced session dropped');
+
+  // 4e-ii. A secondary daytime nap alongside main overnight sleep is tracked separately in nap_minutes (not added to sleep_minutes).
+  hc.ingest({ kind: 'changes', records: [
+    rec('SleepSession', 'sl-nap-afternoon', '2026-10-06T09:00:00Z', '2026-10-06T09:35:00Z', { title: 'Nap', stages: [] }),
+  ] });
+  d6 = store.active().days['2026-10-06'];
+  assert.strictEqual(d6.sleep_minutes, 420, 'daytime nap must not inflate overnight main sleep_minutes');
+  assert.strictEqual(d6.nap_minutes, 35, 'daytime nap tracked separately in nap_minutes');
+  assert.strictEqual(d6.naps.length, 1);
+  // Clean up afternoon nap so downstream session-count assertions stay unchanged.
+  hc.ingest({ kind: 'changes', records: [], deleted: ['sl-nap-afternoon'] });
 
   // 5. Day with only Google Fit + HC aggregate -> aggregate (HC's own de-duplicated total), not a sum.
   hc.ingest({ kind: 'backfill', records: [rec('Steps', 'g3', '2026-10-04T05:00:00Z', '2026-10-04T05:01:00Z', { count: 500 }, FIT), rec('Steps', 'g4', '2026-10-04T05:00:00Z', '2026-10-04T05:01:00Z', { count: 450 }, 'com.sec.android.app.shealth')],
@@ -191,8 +213,96 @@ const rec = (t, id, s, e, v, o = FB, lm = 1000, extra = {}) => ({ t, id, lm, o, 
   assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.resync, true);
   assert.strictEqual((await j('/api/hc/status?ack=resync', { headers: { authorization: `Bearer ${token}` } })).body.resync, true);
   assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.resync, false, 'acknowledged once by the sync engine');
+  // Sleep recovery ack requires matching timestamp `at`; missing or mismatched `at` must NOT clear pending request.
+  await j('/api/hc/resync', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sleep: true, days: 3 }) });
+  const sr1 = (await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.sleepResync;
+  assert.ok(sr1 && sr1.days === 3 && sr1.at, 'sleepResync armed with timestamp');
+  await j('/api/hc/status?ack=sleepResync', { headers: { authorization: `Bearer ${token}` } });
+  assert.ok((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.sleepResync, 'missing at must not clear sleepResync');
+  await j('/api/hc/status?ack=sleepResync&at=1', { headers: { authorization: `Bearer ${token}` } });
+  assert.ok((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.sleepResync, 'mismatched at must not clear sleepResync');
+  await j(`/api/hc/status?ack=sleepResync&at=${sr1.at}`, { headers: { authorization: `Bearer ${token}` } });
+  assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.sleepResync, null, 'exact matching at clears sleepResync');
+
+  // Crash-safe deferred apply: ingest(deferApply: true) persists pendingApply, and flushPendingApply() replays stranded HR into store + intraday.
+  const strandedDay = '2026-10-08';
+  const stranded = hc.ingest({
+    kind: 'changes',
+    records: [rec('HeartRate', 'hrStrand', `${strandedDay}T03:00:00Z`, `${strandedDay}T03:05:00Z`, { hr: [[T(`${strandedDay}T03:00:00Z`), 74], [T(`${strandedDay}T03:02:00Z`), 78]] })],
+    aggregates: [{ date: strandedDay, steps: 4200, distance_m: 3100, kcal_total: 1800, kcal_active: 320, origins: [FB] }],
+  }, { deferApply: true });
+  assert.strictEqual(stranded._changed, true);
+  assert.ok(hc.summary().pendingApplyCount >= 1, 'pendingApply persisted before ACK');
+  // Re-ingesting identical aggregate values must be a no-op (_changed === false).
+  const dupAgg = hc.ingest({
+    kind: 'changes',
+    records: [],
+    aggregates: [{ date: strandedDay, steps: 4200, distance_m: 3100, kcal_total: 1800, kcal_active: 320, origins: [FB] }],
+  }, { deferApply: true });
+  assert.strictEqual(dupAgg._changed, false, 'identical aggregate values must skip rewrite');
+  await hc.flushPendingApply();
+  assert.strictEqual(hc.summary().pendingApplyCount, 0, 'flushPendingApply clears persisted pending list');
+  assert.ok(intraday.get(DATA, strandedDay) && intraday.get(DATA, strandedDay).samples === 2, 'flushPendingApply restored stranded intraday HR');
+  assert.strictEqual(store.active().days[strandedDay].steps, 4200, 'flushPendingApply restored stranded day summary');
+
+  // Targeted HR recovery: POST /api/hc/resync { hr: true, days: 14 } arms hrResync with timestamp `at` and requires exact match to ack.
+  await j('/api/hc/resync', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hr: true, days: 14 }) });
+  const hr1 = (await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.hrResync;
+  assert.ok(hr1 && hr1.days === 14 && hr1.at, 'hrResync armed with timestamp');
+  await j('/api/hc/status?ack=hrResync', { headers: { authorization: `Bearer ${token}` } });
+  assert.ok((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.hrResync, 'missing at must not clear hrResync');
+  await j('/api/hc/status?ack=hrResync&at=1', { headers: { authorization: `Bearer ${token}` } });
+  assert.ok((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.hrResync, 'mismatched at must not clear hrResync');
+  await j(`/api/hc/status?ack=hrResync&at=${hr1.at}`, { headers: { authorization: `Bearer ${token}` } });
+  assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).body.hrResync, null, 'exact matching at clears hrResync');
+
+  // Replacement phone must NOT inherit previous phone's pending hrResync!
+  await j('/api/hc/resync', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hr: true, days: 14 }) });
+  assert.ok(hc.summary().hrResync, 'hrResync armed before replacement phone');
+  const pair2 = await j('/api/hc/pair', { method: 'POST', headers: { host: 'YOUR_TAILSCALE_IP:4870' } });
+  const claim2 = await j('/api/hc/claim', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: pair2.body.code, device: 'Pixel 2' }) });
+  assert.strictEqual(claim2.status, 200);
+  assert.strictEqual(hc.summary().hrResync, null, 'replacement phone must clear stale pending hrResync');
+  const token2 = claim2.body.token;
+  assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token2}` } })).body.paired, true);
+
+  // Crash before state write: raw day file exists while derivedCache/pendingApply missing -> replaying identical batch still repairs!
+  const crashDay = '2026-10-09';
+  const crashRec = rec('HeartRate', 'hrCrash', `${crashDay}T04:00:00Z`, `${crashDay}T04:05:00Z`, { hr: [[T(`${crashDay}T04:00:00Z`), 72]] });
+  const crashIng = hc.ingest({ kind: 'changes', records: [crashRec] }, { deferApply: true });
+  assert.strictEqual(crashIng._changed, true);
+  // Simulate crash: wipe pendingApply from state.json while leaving raw day file intact
+  const stPath = path.join(DATA, 'hc', 'state.json');
+  const stCrash = JSON.parse(fs.readFileSync(stPath, 'utf8'));
+  stCrash.pendingApply = null;
+  fs.writeFileSync(stPath, JSON.stringify(stCrash), { mode: 0o600 });
+  const replayCrash = hc.ingest({ kind: 'changes', records: [crashRec] }, { deferApply: true });
+  assert.strictEqual(replayCrash._changed, true, 'duplicate replay on stranded raw day must self-heal');
+  await hc.flushPendingApply();
+  assert.ok(intraday.get(DATA, crashDay) && intraday.get(DATA, crashDay).samples === 1, 'self-healed stranded HR day');
+  // Fallback HC-wins protection when derived.json is missing or partially rebuilt:
+  // persisted real.hcFields, hc: sleep overlap dedup, and raw HC intraday HR must ALL survive mergeReal!
+  const derivedFile = path.join(DATA, 'hc', 'derived.json');
+  const fullDerived = JSON.parse(fs.readFileSync(derivedFile, 'utf8'));
+  // Keep only an unrelated day in derived.json (partially rebuilt cache, omitting 2026-10-06 and 2026-10-03!)
+  fs.writeFileSync(derivedFile, JSON.stringify({ '2026-10-09': fullDerived['2026-10-09'] || { fields: [], sessions: [], hr: false } }), { mode: 0o600 });
+  const beforeSteps = store.active().days['2026-10-06'].steps;
+  const hcSleepBefore = store.active().sleep.filter((x) => String(x.logId || '').startsWith('hc:'));
+  assert.ok(hcSleepBefore.length >= 1, 'expected persisted hc: sleep session');
+  // Wipe intraday file for 2026-10-03 so we verify wrappedMerge restores it from raw HC day even with partial derived.json!
+  const hrFile03 = path.join(DATA, 'intraday', '2026-10-03.json');
+  if (fs.existsSync(hrFile03)) fs.unlinkSync(hrFile03);
+  store.mergeReal({
+    days: { '2026-10-06': { date: '2026-10-06', steps: 111, sleep_score: 88 } },
+    sleep: [{ logId: 'takeout-dup-1', date: hcSleepBefore[0].date, start: hcSleepBefore[0].start, end: hcSleepBefore[0].end, minutesAsleep: 400 }],
+  }, { source: 'google-health-api' });
+  assert.strictEqual(store.active().days['2026-10-06'].steps, beforeSteps, 'HC-owned steps must survive mergeReal with partial derived.json');
+  assert.strictEqual(store.active().days['2026-10-06'].sleep_score, 88, 'non-HC fields must still merge with partial derived.json');
+  assert.strictEqual(store.active().sleep.some((x) => x.logId === 'takeout-dup-1'), false, 'overlapping non-HC sleep must still be filtered when derived.json is partially rebuilt');
+  assert.ok(intraday.get(DATA, '2026-10-03') && intraday.get(DATA, '2026-10-03').samples > 10000, 'HC intraday HR must still be restored from raw days when derived.json is partial');
+
   assert.strictEqual((await fetch(base + '/download/AirHealthSync.apk')).status, fs.existsSync(path.join(__dirname, '..', 'dist', 'AirHealthSync.apk')) ? 200 : 404);
-  await j('/api/hc/unpair', { method: 'POST' }); assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token}` } })).status, 401, 'unpair revokes the token');
+  await j('/api/hc/unpair', { method: 'POST' }); assert.strictEqual((await j('/api/hc/status', { headers: { authorization: `Bearer ${token2}` } })).status, 401, 'unpair revokes the active paired token2');
   srv.close();
 
   // 9. "Delete uploaded data" removes the phone copy too.

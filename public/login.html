@@ -1,15 +1,68 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Air Health · Unlock</title>
-<meta name="theme-color" content="#12140f">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,460;7..72,620&family=Schibsted+Grotesk:wght@430;560;680&display=swap" rel="stylesheet">
-<script>(function(){var k='air-theme',v=localStorage.getItem(k),p=(v==='light'||v==='dark')?v:null,t=p||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);var m=document.querySelector('meta[name="theme-color"]');if(m)m.content=t==='light'?'#f3efe4':'#12140f';})();</script>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<title>Air Health · Unlock</title>
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#101b2b">
+<script>(function(){var k='air-theme',v=localStorage.getItem(k),p=(v==='light'||v==='dark')?v:null,t=p||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);document.querySelectorAll('meta[name="theme-color"]').forEach(function(m){m.content=t==='light'?'#ffffff':'#101b2b';});})();</script>
 <link rel="stylesheet" href="/styles.css">
-<style>body{display:grid;place-items:center;min-height:100dvh;padding:20px}.box{width:min(380px,100%);padding:28px 26px 22px;border-radius:var(--r-hero);box-shadow:var(--shadow-hero)}
-.box h1{font:460 1.6rem/1.15 var(--serif);margin:18px 0 6px;letter-spacing:-.03em}.box p{margin:0 0 18px;color:var(--text-2)}
-.box input{width:100%;margin:6px 0 14px;letter-spacing:.08em}.box .btn{width:100%;min-height:44px}#e{min-height:1.5em;margin:12px 0 0;color:var(--neg);font-size:.875rem}</style></head>
-<body><form class="card box" id="f"><span class="brand" style="margin:0"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M7.5 12.5c1.4-2.6 3-2.6 4.5 0s3.1 2.6 4.5 0" stroke-linecap="round"/></svg>Air Health</span>
-<h1>Welcome back</h1><p>This dashboard is private. Enter your passcode to unlock it.</p>
-<label for="p">Passcode</label><input id="p" type="password" autocomplete="current-password" autofocus>
-<button class="btn">Unlock</button><p id="e" role="alert"></p></form>
-<script>document.getElementById('f').onsubmit=async e=>{e.preventDefault();const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({passcode:document.getElementById('p').value})});if(r.ok)location.href='/';else document.getElementById('e').textContent=(await r.json()).error||'Unable to unlock. Try again.'}</script></body></html>
+<style>
+  body { display: grid; place-items: center; min-height: 100dvh; padding: 24px; background: var(--bg); }
+  .unlock-box {
+    width: min(390px, 100%);
+    padding: 32px 28px 26px;
+    border: 1px solid var(--hair);
+    border-radius: 20px;
+    background: var(--card);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .unlock-box h1 { font-size: 34px; line-height: 1.1; margin-top: 6px; }
+  .unlock-box p { color: var(--mut); font-size: 14px; }
+  .unlock-box label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--mut); margin-top: 4px; }
+  .unlock-box input {
+    width: 100%; height: 46px; padding: 0 14px; border-radius: 12px;
+    border: 1px solid var(--hair); background: var(--tone); color: var(--ink);
+    font-size: 16px; letter-spacing: .08em;
+  }
+  .unlock-box input:focus-visible { outline: 2px solid var(--b); outline-offset: 2px; border-color: var(--b); }
+  .unlock-box .btn { width: 100%; justify-content: center; margin-top: 4px; }
+  #e { min-height: 1.4em; color: var(--c); font-size: 13px; }
+</style>
+</head>
+<body>
+<form class="unlock-box" id="f">
+  <span class="brand" style="pointer-events:none">
+    <svg viewBox="0 0 32 26" width="28" height="24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" aria-hidden="true">
+      <path d="M2 10C10 10 9 2 16 2S23 10 30 10"/>
+      <path d="M2 16C10 16 9 8 16 8S23 16 30 16"/>
+      <path d="M2 22C10 22 9 14 16 14S23 22 30 22"/>
+    </svg>
+    <span>Air Health</span>
+  </span>
+  <h1>Welcome back</h1>
+  <p>This dashboard is private. Enter your passcode to unlock it.</p>
+  <label for="p">Passcode<input id="p" type="password" autocomplete="current-password" enterkeyhint="go" autofocus></label>
+  <button class="btn" type="submit">Unlock</button>
+  <p id="e" role="alert"></p>
+</form>
+<script>
+document.getElementById('f').onsubmit = async (e) => {
+  e.preventDefault();
+  const err = document.getElementById('e');
+  err.textContent = '';
+  const r = await fetch('/api/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ passcode: document.getElementById('p').value }),
+  });
+  if (r.ok) location.href = '/';
+  else err.textContent = (await r.json().catch(() => ({}))).error || 'Unable to unlock. Try again.';
+};
+</script>
+</body>
+</html>

@@ -45,8 +45,9 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
     companion object {
         const val BACKFILL_DAYS = 30L
         const val BACKFILL_DAYS_WITH_HISTORY = 365L
-        /** One local day per window: earlier first paint + "day N of M" progress. */
-        const val WINDOW_DAYS = 1L
+        /** Newest day first for instant Today visibility, then 7-day windows (3-7x faster backfill, chunked by Batcher). */
+        const val FIRST_WINDOW_DAYS = 1L
+        const val WINDOW_DAYS = 7L
         const val CHANGES_FLUSH = 8000
         /** Cap concurrent HC reads so we don't overwhelm the binder. */
         const val READ_PARALLELISM = 4
@@ -92,11 +93,21 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
         val st = api.status(token, ackResync = true)
         if (st.optBoolean("resync", false)) state.resetSync()
         // Sleep-only recovery: re-read recent SleepSession (+ overnight companions) without wiping the changes token / full history.
+        // Acknowledge only after sleepRecover actually uploads records, matched to this request's timestamp.
         val sleepObj = st.optJSONObject("sleepResync")
         val sleepDays = sleepObj?.optInt("days", 0) ?: 0
+        val sleepAt = sleepObj?.optLong("at", 0L)?.takeIf { it > 0L }
         if (sleepDays > 0) {
-            api.status(token, ackSleepResync = true) // consume so we do not loop
-            sleepRecover(client, api, token, types, sleepDays.coerceIn(1, 14))
+            val uploaded = sleepRecover(client, api, token, types, sleepDays.coerceIn(1, 14))
+            if (uploaded) api.status(token, ackSleepResync = true, sleepResyncAt = sleepAt)
+        }
+        // Targeted HeartRate-only recovery: re-read HeartRate records for recent days without wiping changesToken.
+        val hrObj = st.optJSONObject("hrResync")
+        val hrDays = hrObj?.optInt("days", 0) ?: 0
+        val hrAt = hrObj?.optLong("at", 0L)?.takeIf { it > 0L }
+        if (hrDays > 0) {
+            val uploaded = hrRecover(client, api, token, types, hrDays.coerceIn(1, 30))
+            if (uploaded) api.status(token, ackHrResync = true, hrResyncAt = hrAt)
         }
         val keySet = types.joinToString(",") { it.key }
         val history = HcTypes.HISTORY in granted && featureOn(client, HealthConnectFeatures.FEATURE_READ_HEALTH_DATA_HISTORY)
@@ -106,13 +117,13 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
         return SyncResult(true, sent, null)
     }
 
-    /** Recent nights only: SleepSession + overnight vitals. Does not reset the incremental changes token. */
-    private suspend fun sleepRecover(client: HealthConnectClient, api: Api, token: String, types: List<HcType>, days: Int) {
+    /** Recent nights only: SleepSession + overnight vitals. Returns true only when records were uploaded durably. */
+    private suspend fun sleepRecover(client: HealthConnectClient, api: Api, token: String, types: List<HcType>, days: Int): Boolean {
         val want = setOf("SleepSession", "HeartRateVariabilityRmssd", "RespiratoryRate", "OxygenSaturation", "SkinTemperature", "RestingHeartRate")
         val sleepTypes = types.filter { it.key in want }
         if (sleepTypes.none { it.key == "SleepSession" }) {
             progress("Sleep recovery skipped (no SleepSession permission)")
-            return
+            return false
         }
         val now = Instant.now()
         val from = now.minus(Duration.ofDays(days.toLong()))
@@ -120,9 +131,40 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
         val recs = readTypesParallel(client, sleepTypes, from, now)
         if (recs.isEmpty()) {
             progress("No sleep records in Health Connect for the last $days day(s)")
-            return
+            return false
         }
-        send(api, token, "sleep-recover", recs, emptyList(), emptyList())
+        val sleepOnly = recs.filter { it.type == "SleepSession" }
+        val companions = recs.filter { it.type != "SleepSession" }
+        val sleepPersisted = if (sleepOnly.isNotEmpty()) send(api, token, "sleep-recover", sleepOnly, emptyList(), emptyList()) else 0
+        if (companions.isNotEmpty()) send(api, token, "sleep-recover", companions, emptyList(), emptyList())
+        val hasSleep = sleepPersisted > 0
+        if (!hasSleep) progress("No SleepSession accepted yet; will retry next sync")
+        return hasSleep
+    }
+
+    /** Targeted HR recovery: re-reads HeartRate in newest-first 7-day chunks. Returns true only when server persisted HR records. */
+    private suspend fun hrRecover(client: HealthConnectClient, api: Api, token: String, types: List<HcType>, days: Int): Boolean {
+        val hrTypes = types.filter { it.key == "HeartRate" }
+        if (hrTypes.isEmpty()) {
+            progress("HR recovery skipped (no HeartRate permission)")
+            return false
+        }
+        val now = Instant.now()
+        val from = now.minus(Duration.ofDays(days.toLong()))
+        var cursor = now
+        var persistedAny = false
+        while (cursor.isAfter(from)) {
+            val winStart = maxOf(from, cursor.minus(Duration.ofDays(WINDOW_DAYS)))
+            progress("Recovering heart rate · ${fmtDay(winStart)}–${fmtDay(cursor)}")
+            val recs = readTypesParallel(client, hrTypes, winStart, cursor)
+            if (recs.any { it.type == "HeartRate" }) {
+                val persisted = send(api, token, "hr-recover", recs, emptyList(), emptyList())
+                if (persisted > 0) persistedAny = true
+            }
+            cursor = winStart
+        }
+        if (!persistedAny) progress("No HeartRate records accepted by dashboard for the last $days day(s)")
+        return persistedAny
     }
 
     private fun featureOn(client: HealthConnectClient, f: Int) =
@@ -144,8 +186,11 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
         // Resume point: the cursor only moves down after a window was fully sent. Data written after the backfill
         // started is covered by the changes token taken above.
         var cursor = Instant.ofEpochMilli(state.backfillCursor)
+        var firstWindow = (state.backfillCursor >= endMs)
         while (cursor.isAfter(from)) {
-            val winStart = maxOf(from, cursor.minus(Duration.ofDays(WINDOW_DAYS)))
+            val stepDays = if (firstWindow) FIRST_WINDOW_DAYS else WINDOW_DAYS
+            firstWindow = false
+            val winStart = maxOf(from, cursor.minus(Duration.ofDays(stepDays)))
             val remaining = (((cursor.toEpochMilli() - state.backfillFrom) / 86_400_000L).toInt()).coerceAtLeast(0)
             val dayNum = (totalDays - remaining + 1).coerceIn(1, totalDays)
             progress("Backfill day $dayNum of $totalDays · ${fmtDay(winStart)}")
@@ -240,15 +285,18 @@ class SyncEngine(private val ctx: Context, private val onProgress: suspend (Stri
         } catch (e: SecurityException) { throw e } catch (e: Exception) { emptyList() } // aggregates are optional
     }
 
-    private suspend fun send(api: Api, token: String, kind: String, recs: List<WireRecord>, deleted: List<String>, aggs: List<DayAggregate>) {
+    private suspend fun send(api: Api, token: String, kind: String, recs: List<WireRecord>, deleted: List<String>, aggs: List<DayAggregate>): Int {
         val chunks = Batcher.chunk(recs, deleted, aggs, zone)
+        var persisted = 0
         chunks.forEachIndexed { i, ch ->
             if (chunks.size > 1) progress("Sending ${ch.days.firstOrNull() ?: "changes"} (${i + 1} of ${chunks.size})")
             val p = Payload(kind, ch.days, ch.records, ch.deleted, ch.aggregates, zone.id, BuildConfig.VERSION_NAME, deviceLabel(), UUID.randomUUID().toString())
-            api.ingest(token, p.gzip())
+            val resp = api.ingest(token, p.gzip())
+            persisted += resp.optInt("accepted", 0) + resp.optInt("duplicates", 0)
             sent += ch.records.size + ch.deleted.size
             state.totalSent = state.totalSent + ch.records.size + ch.deleted.size
         }
+        return persisted
     }
 
     private fun fmtDay(i: Instant) = i.atZone(zone).toLocalDate().let { "${it.dayOfMonth} ${it.month.name.take(3).lowercase().replaceFirstChar { c -> c.uppercase() }}" }
