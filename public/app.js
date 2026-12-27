@@ -380,9 +380,14 @@ applyTheme();
   if (quick) quick.onclick = () => setThemePref(resolveTheme() === 'dark' ? 'light' : 'dark');
   const logout = $('#logout');
   if (logout) logout.onclick = async () => { clearAllChats(); await fetch('/api/logout', { method: 'POST' }); location.href = '/login'; };
-  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+  const syncSystemTheme = () => {
     if (themePref() === 'system') { applyTheme('system'); PS.paintAll(document); }
+  };
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncSystemTheme);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') syncSystemTheme();
   });
+  window.addEventListener('pageshow', syncSystemTheme);
 })();
 
 function updateStatusPill() {

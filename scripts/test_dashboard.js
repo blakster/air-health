@@ -287,7 +287,7 @@ async function test() {
           assert.equal(await appearance.isVisible(), width <= 760);
           if (width === 390) {
             await page.emulateMedia({ colorScheme: 'light' });
-            await page.click('#themeQuick');
+            await page.click('#themeCtl [data-theme-pref="dark"]');
             assert.ok(await appearance.getByRole('radio', { name: 'Dark' }).isChecked());
             await appearance.getByRole('radio', { name: 'Light' }).click();
             assert.equal(await page.getAttribute('html', 'data-theme'), 'light');

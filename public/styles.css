@@ -169,17 +169,16 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-family: "Newsreader", var(--serif);
-  font-weight: 550;
-  letter-spacing: -.025em;
-  font-size: 26px;
+  gap: 8px;
+  font-family: var(--sans);
+  font-weight: 700;
+  letter-spacing: -.04em;
+  font-size: 22px;
   color: var(--ink);
   flex-shrink: 0;
   white-space: nowrap;
 }
 .brand svg { color: var(--b); flex-shrink: 0; }
-.brand:not(.is-back) > span { text-box: trim-both cap alphabetic; }
 .brand.is-back {
   font-family: var(--sans);
   font-weight: 600;
@@ -1104,12 +1103,13 @@ td.num, th.num {
   body { font-size: 14px; }
   .topbar { border-bottom: 0; background: var(--bg); -webkit-backdrop-filter: none; backdrop-filter: none; }
   .topbar-inner { height: 56px; padding: 0 16px; }
-  .brand:not(.is-back) { font-size: 23px; gap: 5px; }
-  .brand:not(.is-back) svg { width: 23px; height: 23px; }
-  .theme-ctl, .lock-btn { display: none; }
+  .brand:not(.is-back) { font-size: 20px; gap: 6px; }
+  .brand:not(.is-back) svg { width: 22px; height: 22px; }
+  .lock-btn, .theme-quick { display: none; }
+  .theme-ctl button { width: 28px; height: 28px; }
   #appearance .seg button { height: 38px; }
-  .theme-quick { display: inline-flex; width: 36px; height: 36px; }
-  .status-btn { font-size: 12.5px; padding: 5px 8px; }
+  .top-actions { gap: 6px; }
+  .status-btn { font-size: 12.5px; padding: 5px 6px; gap: 6px; }
 
   /* Mobile bottom navigation bar (EXACT Poolside Rich 4-tab bar + safe area) */
   .primary-nav {
@@ -1198,7 +1198,9 @@ td.num, th.num {
   .impact-list .item, .impact-axis { gap: 6px; }
   .history-columns { gap: 4px; }
   .fitness-jump .row { gap: 6px; }
-  .topbar-inner { padding: 0 12px; }
+  .topbar-inner { padding: 0 12px; gap: 8px; }
+  .theme-ctl button { width: 26px; height: 26px; }
+  .status-btn { font-size: 11.5px; padding: 4px 5px; }
   main#view { padding: 0 12px calc(88px + env(safe-area-inset-bottom, 0px)); }
   .vital-row { grid-template-columns: 74px 66px minmax(0, 1fr); gap: 6px; }
   .vital-row .vital-spark { display: none; }
