@@ -332,20 +332,6 @@ function makeDay(date, overrides = {}) {
       assert.ok(!/HRV.*not in the data yet/i.test(ctxStepsOnly), 'Coach must not claim HRV is absent when HRV is present');
       assert.ok(!/readiness.*not in the data yet/i.test(ctxStepsOnly), 'Coach must not claim readiness is absent when readiness is present');
     }
-
-    // Malformed real.hcFields date entry must be rejected by store schema validation (not throw on apply).
-    const tmpHcVal = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-hcfields-'));
-    try {
-      fs.writeFileSync(path.join(tmpHcVal, 'store.json'), JSON.stringify({
-        version: 1, active: 'real',
-        real: { days: {}, sleep: [], exercises: [], imports: [], hcFields: { '2026-04-01': 'steps' } },
-      }));
-      execFileSync(process.execPath, ['-e', `
-        const assert = require('node:assert/strict');
-        const store = require('./lib/store');
-        assert.throws(() => store.load(), /hcFields\\[2026-04-01\\] must be an array of strings/);
-      `], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: tmpHcVal }, stdio: 'inherit' });
-    } finally { fs.rmSync(tmpHcVal, { recursive: true, force: true }); }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

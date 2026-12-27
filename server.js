@@ -67,7 +67,6 @@ app.get(['/login', '/login.html'], (req, res) => res.sendFile('public/login.html
 app.get('/styles.css', (req, res) => res.sendFile('public/styles.css', { root: __dirname }));
 app.use('/fonts', express.static(path.join(__dirname, 'public', 'fonts'), { maxAge: '30d', immutable: true }));
 
-app.use(require('./lib/sources/healthConnect').publicRouter()); // phone sync: pairing claim + token-auth ingest (no session)
 // Everything below requires a session.
 app.use((req, res, next) => {
   if (validToken(cookies(req).fa_session)) return next();
@@ -76,7 +75,6 @@ app.use((req, res, next) => {
 });
 app.use(express.static(path.join(__dirname, 'public'), { index: 'index.html' }));
 const googleHealthApi = require('./lib/sources/googleHealthApi');
-app.use(require('./lib/sources/healthConnect').privateRouter()); // phone sync: pairing, status, APK download
 app.use(googleHealthApi.privateRouter()); // Google Health API v4 OAuth + live sync
 
 function effectiveSettings(ds) {

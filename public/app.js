@@ -1,7 +1,7 @@
 /* Air Health — Poolside Rich Live Application
    Wired to real Air Health analytics (/api/dashboard), intraday HR (/api/intraday),
    serialized check-ins (/api/day-tag), AI Coach (/api/coach), Google Health API v4,
-   Android Health Connect (hc.js), and Fitbit Takeout uploads. */
+   and Fitbit Takeout uploads. */
 'use strict';
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -2518,7 +2518,7 @@ function pageCoach() {
 // ---------------- VIEW 16: DATA SOURCES & SETTINGS (#/sources, #/data, #/settings) ----------------
 function groupImports(list) {
   const out = [];
-  const srcName = (s) => (s === 'health-connect' ? 'Phone sync' : s === 'google-health-api' ? 'Google Health API' : 'Upload');
+  const srcName = (s) => (s === 'google-health-api' ? 'Google Health API' : s === 'health-connect' ? 'Legacy phone sync' : 'Upload');
   for (const item of (list || []).slice().reverse()) {
     const t = Date.parse(item.at) || 0;
     const src = item.source || 'upload';
@@ -2691,7 +2691,6 @@ function pageSources() {
   $('#fileIn').onchange = (e) => uploadFiles([...e.target.files].map((f) => ({ file: f, path: f.name })));
   $('#dirIn').onchange = (e) => uploadFiles([...e.target.files].map((f) => ({ file: f, path: f.webkitRelativePath || f.name })));
 
-  if (window.hcCard) window.hcCard($('#syncCardsGrid'));
   initGoogleHealthCard();
 }
 

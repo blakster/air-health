@@ -9,7 +9,7 @@ Your metrics stay on **the machine you run**. There is no Air Health cloud for h
 ## Why self-host
 
 - **Privacy** — store, passcode, OAuth tokens, and exports live under `data/` (gitignored)
-- **Your network** — phone sync talks only to the dashboard URL you set (usually Tailscale)
+- **Your network** — runs locally or over your private network (e.g. Tailscale)
 - **No account required** for the dashboard itself — one passcode on first run
 
 > Screenshots below use **sample** numbers, not anyone’s real health export.
@@ -37,39 +37,15 @@ Stack: Node 22 + Express, vanilla JS + Chart.js — no frontend build step. JSON
 
 ## Data sources
 
-### 1. Google Takeout
+### 1. Google Health API v4 (live sync)
+
+Connect your Google account directly on the **Data sources** page to pull sleep, vitals, workouts, steps, and intraday heart rate automatically every 15 minutes.
+
+### 2. Google Takeout
 
 1. Export Fitbit / Google Health from [Google Takeout](https://takeout.google.com/)
-2. Open **Data** in the dashboard → upload the zip(s), an extracted folder, or loose JSON/CSV
-3. Until you import, the UI shows clearly labelled **sample data** (~60 days)
-
-### 2. Phone sync (Health Connect)
-
-Use the companion app **Air Health Sync** so your phone can push Health Connect summaries to this dashboard.
-
-1. Install the release APK from [Releases](https://github.com/blakster/air-health/releases) (or build from `android/` — see [android/README.md](android/README.md))
-2. Put the phone and the dashboard host on the same private network — **Tailscale is the usual path** (`tailscale ip -4` on the host)
-3. In `.env`, set the URL the phone should use when the browser is on localhost:
-
-   ```bash
-   PUBLIC_SYNC_URL=http://YOUR_TAILSCALE_IP:4870
-   # or
-   TAILSCALE_URL=http://YOUR_TAILSCALE_IP:4870
-   ```
-
-4. **Data → Phone sync → Pair phone** — scan the QR or enter the one-time code
-5. In the Android app, set **Server URL** to `http://YOUR_TAILSCALE_IP:4870` (placeholder in the APK is exactly that string)
-
-Cleartext HTTP is allowed for Tailscale/LAN sync; WireGuard already encrypts the tailnet. The phone stores a device token in Android Keystore; the server keeps only a hash.
-
-### Sideload the APK
-
-1. Download `AirHealthSync-1.1.0.apk` from the [latest release](https://github.com/blakster/air-health/releases/latest)
-2. On Android: allow install from your browser/files app → open the APK
-3. Grant Health Connect permissions when prompted
-4. Open the app → set server URL → pair from the dashboard
-
-Background sync runs about every 15 minutes while the phone can reach the server (Tailscale connected). Health Connect keeps collecting on-device when Tailscale is off; the next successful session catches the dashboard up.
+2. Open **Data sources** in the dashboard → upload the zip(s), an extracted folder, or loose JSON/CSV
+3. Until you import or connect Google Health API, the UI shows clearly labelled **sample data** (~60 days)
 
 ## Coach
 
@@ -89,11 +65,10 @@ DISPLAY_NAME=Alex   # greeting + coach tone; default "there"
 ## Privacy
 
 | What | Where |
-|------|--------|
+|------|-------|
 | Metrics, imports, passcode | `data/` on your machine — **not** in git |
-| Phone ↔ dashboard | Only the URL you configure |
-| Coach providers | Only the prompt context the app builds (see in-app “What the coach sees”) |
-| Android companion | No analytics SDK |
+| Google Health API tokens | `data/google-health-auth.json` (mode `0600`) |
+| Coach providers | Only the prompt context the app builds (see in-app “What Coach sees”) |
 
 ## Screenshots
 
@@ -113,12 +88,10 @@ Light theme (sample):
 python3 scripts/make_synthetic_export.py /tmp/synthetic_takeout.zip
 node scripts/test_parser.js /tmp/synthetic_takeout.zip
 node scripts/test_coach_oauth.js
-node scripts/test_hc_ingest.js
+node scripts/test_google_health_api.js
+node scripts/test_dashboard.js
+node scripts/test_integrity.js
 ```
-
-## Android companion
-
-See [`android/README.md`](android/README.md). Release signing keystores and passwords are **not** in this repo (`android/keystore/` is gitignored); run `android/make-keystore.sh` once on your machine if you build releases yourself.
 
 ## License
 

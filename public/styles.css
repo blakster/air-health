@@ -32,25 +32,6 @@
   --ease-in-out: cubic-bezier(.77, 0, .175, 1);
   --serif: Georgia, "Newsreader", serif;
   --sans: "Avenir Next", "Instrument Sans", system-ui, -apple-system, Arial, sans-serif;
-
-  /* Compatibility aliases for public/hc.js & utility cards */
-  --sheet: var(--bg);
-  --sheet-2: var(--tone);
-  --surface: var(--card);
-  --raise: var(--tone);
-  --rule: var(--hair);
-  --line: var(--hair);
-  --hairline: var(--hair);
-  --text: var(--ink);
-  --text-2: var(--mut);
-  --text-3: var(--mut);
-  --r-ctl: 12px;
-  --pos: var(--a);
-  --neg: var(--c);
-  --sleep-ink: var(--b);
-  --recov-ink: var(--a);
-  --heart-ink: var(--c);
-  --steps-ink: var(--c);
   --theme-meta: #ffffff;
 }
 
@@ -767,7 +748,7 @@ canvas { display: block; max-width: 100%; }
 }
 .composer .disc:disabled { opacity: .35; }
 
-/* ---------- Utility / Sources / Settings / hc.js ---------- */
+/* ---------- Utility / Sources / Settings ---------- */
 .pill {
   display: inline-flex;
   align-items: center;
@@ -876,29 +857,6 @@ canvas { display: block; max-width: 100%; }
 .mini-disc summary::-webkit-details-marker { display: none; }
 .disc-chev { transition: transform 160ms var(--ease); }
 .mini-disc[open] .disc-chev { transform: rotate(180deg); }
-.sources { display: flex; flex-direction: column; }
-.sources .s {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 10px 0;
-  border-top: 1px solid var(--hair);
-  font-size: 14px;
-}
-.sources .s:first-child { border-top: 0; }
-.sources .s > span:first-child { min-width: 0; flex: 1; }
-.sources .s small { display: block; font-size: 12.5px; color: var(--mut); margin-top: 2px; }
-.card-title-ico { display: inline-flex; align-items: center; gap: 8px; }
-.svc-ico {
-  width: 24px; height: 24px; border-radius: 7px;
-  display: inline-grid; place-items: center;
-  background: var(--tone); color: var(--b);
-}
-.svc-ico svg { width: 15px; height: 15px; }
-.hc .row { flex-wrap: wrap; }
-.hc .btn { min-height: 38px; padding: 0 14px; font-size: 13.5px; justify-content: center; }
-.hc h2 { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .note { font-size: 13px; color: var(--mut); line-height: 1.45; }
 .calm { font-size: 14px; color: var(--mut); }
 .tablewrap { overflow-x: auto; overscroll-behavior-x: contain; }

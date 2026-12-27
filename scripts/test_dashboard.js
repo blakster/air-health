@@ -66,13 +66,11 @@ async function test() {
 
     let activeDashboard = sampleDash;
     const personalSettings = { stepGoal: 10000, sleepGoalMinutes: 450, displayName: 'Alex', age: 29, sex: 'male' };
-    const phone = { paired: true, origins: [], device: { name: 'Test phone', pairedAt: 1 } };
     const dates = sampleDash.rows.map((row) => row.date);
     const last = sampleDash.rows.at(-1);
     const previous = sampleDash.rows.at(-2);
     Object.assign(last, { recovery: null, sleep_minutes: null, steps: 6000, steps_hourly: Array(24).fill(250) });
 
-    let recoveryRequest;
     let failDayTag = false;
     let failStatus = false;
     let coachDelayMs = 0;
@@ -119,7 +117,6 @@ async function test() {
         if (coachDelayMs > 0) await new Promise((r) => setTimeout(r, coachDelayMs));
         return reply({ answer: '**Test response**' });
       }
-      if (name === '/api/hc/info') return reply(phone);
       if (name === '/api/day-tag') {
         tagPostCount++;
         tagInFlight++;
@@ -138,11 +135,7 @@ async function test() {
       if (name === '/api/google-health/status') {
         return reply({ available: true, clientConfigured: false, fromEnv: false, redirectUri: 'http://dashboard.test/oauth/callback', configured: false, connected: false, revoked: false, syncing: false });
       }
-      if (name === '/api/hc/resync') {
-        recoveryRequest = request.postDataJSON();
-        return reply({ ...phone, sleepResync: { days: 3 } });
-      }
-      if (name === '/' || /^\/(fonts|vendor)\//.test(name) || ['/styles.css', '/app.js', '/poolside.js', '/hc.js'].includes(name)) {
+      if (name === '/' || /^\/(fonts|vendor)\//.test(name) || ['/styles.css', '/app.js', '/poolside.js'].includes(name)) {
         return route.fulfill({ path: path.join(__dirname, '../public', name === '/' ? 'index.html' : name) });
       }
       return route.abort();
@@ -201,7 +194,7 @@ async function test() {
         await page.goto(`http://dashboard.test/#/${route}`);
         await page.waitForSelector('main h1');
         if (route === 'today') await page.waitForSelector('#throughMount canvas');
-        if (route === 'sources') await page.waitForSelector('#hcSleepResync');
+        if (route === 'sources') await page.waitForSelector('#ghCard h2');
 
         const layoutOk = await page.evaluate(() => {
           const overflow = document.documentElement.scrollWidth > innerWidth;
@@ -319,13 +312,6 @@ async function test() {
           assert.ok(!(await page.innerText('#msgs')).includes('Test response'));
           coachDelayMs = 0;
         }
-
-        // Health Connect sleep recovery button
-        if (route === 'sources' && width === 1600) {
-          await page.click('#hcSleepResync');
-          await page.waitForSelector('#hcSleepResync:has-text("requested")');
-          assert.deepEqual(recoveryRequest, { sleep: true, days: 3 });
-        }
       }
     }
 
@@ -337,9 +323,8 @@ async function test() {
       const name = url.pathname;
       if (name === '/api/dashboard') return route.fulfill({ json: sampleDash });
       if (name === '/api/status') return route.fulfill({ json: { status: sampleDash.status, coach: sampleDash.coach, sources: [], settings: personalSettings } });
-      if (name === '/api/hc/info') return route.fulfill({ json: phone });
       if (name === '/api/google-health/status') return route.fulfill({ json: { available: true, clientConfigured: false, connected: false } });
-      if (name === '/' || /^\/(fonts|vendor)\//.test(name) || ['/styles.css', '/app.js', '/poolside.js', '/hc.js'].includes(name)) {
+      if (name === '/' || /^\/(fonts|vendor)\//.test(name) || ['/styles.css', '/app.js', '/poolside.js'].includes(name)) {
         return route.fulfill({ path: path.join(__dirname, '../public', name === '/' ? 'index.html' : name) });
       }
       return route.abort();
@@ -351,7 +336,7 @@ async function test() {
     await coarseCtx.close();
 
     assert.deepEqual(errors, []);
-    console.log('OK: all 16 Poolside Rich routes verified across 1600/390/320px, coarse 16px inputs, check-in queue, Coach isolation & HC recovery');
+    console.log('OK: all 16 Poolside Rich routes verified across 1600/390/320px, coarse 16px inputs, check-in queue & Coach isolation');
   } finally {
     await browser.close();
   }
