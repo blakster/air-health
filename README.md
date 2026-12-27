@@ -28,8 +28,8 @@ Your metrics stay on **the machine you run**. There is no Poise cloud for health
 ## Quick start
 
 ```bash
-git clone https://github.com/blakster/air-health.git
-cd air-health
+git clone https://github.com/blakster/poise.git
+cd poise
 cp .env.example .env   # optional
 npm install
 ./start.sh             # http://localhost:4870  (override with PORT=…)
