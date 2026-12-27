@@ -80,6 +80,7 @@
 }
 
 *, *::before, *::after { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+[hidden] { display: none !important; }
 html {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -906,7 +907,38 @@ th, td { text-align: left; padding: 9px 10px; border-top: 1px solid var(--hair);
 th:first-child, td:first-child { padding-left: 0; }
 th:last-child, td:last-child { padding-right: 0; }
 th { color: var(--mut); font-weight: 600; border-top: 0; font-size: 12.5px; }
-td.num, th.num { text-align: right; }
+td.num, th.num {
+  font-size: 13.5px;
+  line-height: 1.35;
+  letter-spacing: 0;
+  font-weight: 500;
+  text-align: right;
+  color: var(--mut);
+}
+.sync-hist-list { margin-top: 6px; max-height: 280px; overflow-y: auto; overscroll-behavior: contain; }
+.sync-hist-list .item { padding: 8px 0; font-size: 13px; }
+.sync-hist-list .item small { text-align: right; }
+.zone-row {
+  display: grid;
+  grid-template-columns: 118px minmax(0, 1fr) 82px;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 0;
+  border-top: 1px solid var(--hair);
+}
+.zone-row > b:last-child { white-space: nowrap; }
+.items > .zone-row:first-child { border-top: 0; }
+.factor-row {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1fr) 38px 94px;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--hair);
+}
+.factor-row .gauge { min-width: 0; }
+.factor-row > b:last-child { text-align: right; white-space: nowrap; }
+.items > .factor-row:first-child { border-top: 0; }
 .empty-state { padding: 48px 0; text-align: center; color: var(--mut); }
 
 .wake-ctl {
@@ -1025,6 +1057,9 @@ td.num, th.num { text-align: right; }
   main#view { padding: 0 12px calc(88px + env(safe-area-inset-bottom, 0px)); }
   .vital-row { grid-template-columns: 74px 54px minmax(0, 1fr); gap: 6px; }
   .vital-row .vital-spark { display: none; }
+  .factor-row { grid-template-columns: 88px minmax(28px, 1fr) 32px 76px; gap: 6px; font-size: 13px; }
+  .factor-row > b:last-child { font-size: 12.5px; }
+  .zone-row { grid-template-columns: 92px minmax(0, 1fr) 74px; gap: 8px; }
   .habit-row { flex-direction: column; align-items: stretch; gap: 8px; }
   .habit-row .seg { width: 100%; }
   .dp-jump { font-size: 12.5px; padding: 0 8px; }

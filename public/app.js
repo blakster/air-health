@@ -605,8 +605,10 @@ function vitalsCardHtml(row, date) {
   const rowsHtml = vitalsList.map((v) => {
     const arr = rows7.map((r) => r[v.key]);
     const color = v.status === 'high' || v.status === 'low' ? 'c' : 'a';
-    const valStr = v.value != null ? `${v.key === 'spo2_avg' || v.key === 'resting_hr' || v.key === 'hrv' ? fmt(v.value, v.key === 'hrv' ? 0 : 0) : fmt(v.value, 1)} ${v.unit}` : '—';
-    const rngStr = v.low != null && v.high != null ? `${fmt(v.low, v.key === 'skin_temp_c' ? 1 : 0)} to ${fmt(v.high, v.key === 'skin_temp_c' ? 1 : 0)}` : (v.value != null ? 'Building baseline' : 'No reading');
+    const dec = v.key === 'resting_hr' ? 0 : 1;
+    const rngDec = v.key === 'skin_temp_c' ? 1 : 0;
+    const valStr = v.value != null ? `${fmt(v.value, dec)} ${v.unit}` : '—';
+    const rngStr = v.low != null && v.high != null ? `${fmt(v.low, rngDec)} to ${fmt(v.high, rngDec)}` : (v.value != null ? 'Building baseline' : 'No reading');
     const pos = v.pos != null ? clamp(0.1 + clamp(v.pos, -0.1, 1.1) * 0.8, 0.04, 0.96) : null;
     return `<div class="vital-row">
       <span>${esc(v.label)}</span>
@@ -646,10 +648,14 @@ function throughDayPlotHtml(id, height, date, intradayDay, sleepObj, workouts) {
   const spanV = Math.max(40, hiV - loV);
 
   // Sleep window on this calendar date (minutes 0..1440)
+  let sleepStartMin = 0;
   let sleepEndMin = null;
   if (sleepObj && sleepObj.wakeClock != null) {
     const wakeMin = ((sleepObj.wakeClock + 720) % 1440 + 1440) % 1440;
     if (wakeMin > 60 && wakeMin < 900) sleepEndMin = Math.min(wakeMin, maxMin);
+    if (sleepObj.bedClock != null && sleepObj.bedClock > 720) {
+      sleepStartMin = clamp(sleepObj.bedClock - 720, 0, Math.max(0, (sleepEndMin || maxMin) - 15));
+    }
   }
   const dayWks = (workouts || []).map((ex) => {
     const st = ex.start ? parseHHMM(ex.start.slice(11, 16)) : null;
@@ -675,10 +681,12 @@ function throughDayPlotHtml(id, height, date, intradayDay, sleepObj, workouts) {
     });
     read(`${clock12(cur.m)} · ${round(cur.v)} bpm`);
 
-    if (sleepEndMin != null) {
-      rect(l, 2, Math.max(20, X(sleepEndMin) - l), 15, 'sleep', 4);
-      tx('Sleep', l + 7, 10, 'left', 'b', 11);
-      rect(l, 24, Math.max(10, X(sleepEndMin) - l), b - 24, 'light');
+    if (sleepEndMin != null && sleepEndMin > sleepStartMin) {
+      const sx0 = X(sleepStartMin);
+      const sxW = Math.max(20, X(sleepEndMin) - sx0);
+      rect(sx0, 2, sxW, 15, 'sleep', 4);
+      if (sxW >= 34) tx('Sleep', sx0 + 7, 10, 'left', 'b', 11);
+      rect(sx0, 24, Math.max(10, X(sleepEndMin) - sx0), b - 24, 'light');
     }
     dayWks.forEach((wk) => {
       if (wk.start > maxMin) return;
@@ -702,15 +710,21 @@ function throughDayPlotHtml(id, height, date, intradayDay, sleepObj, workouts) {
     area(segPts, b, 'd');
     ln(segPts, 'd', isMob ? 1.45 : 1.75);
     pin(X(cur.m), Y(cur.v), 'd', 0, b);
-    const ticks = [0, round(maxMin * 0.33), round(maxMin * 0.66), maxMin];
-    ticks.forEach((m, idx) => tx(clock12(m).replace(':00 ', ' '), X(m), h - 7, idx === 0 ? 'left' : idx === 3 ? 'right' : 'center'));
+    const stdTicks = [0, 360, 720, 1080, 1380].filter((m) => m <= maxMin && X(maxMin) - X(m) >= 68);
+    const ticks = [...stdTicks, maxMin];
+    ticks.forEach((m, idx) => {
+      const lbl = m === maxMin && maxMin < 1380 && (maxMin % 60 !== 0)
+        ? clock12(m)
+        : (m === 1439 ? '11:59 pm' : clock12(m).replace(':00 ', ' '));
+      tx(lbl, X(m), h - 7, idx === 0 ? 'left' : idx === ticks.length - 1 ? 'right' : 'center');
+    });
   }, { max: pts.length - 1, initial: pts.length - 1, label: 'Heart rate through the day' });
 }
 
 function trendPlotHtml(k, rows, height, id = 'Trend', { dual = false, lagged = null, onClickDate = null, linkIds = null } = {}) {
   const fields = ['recovery', 'sleep_minutes', 'steps', 'strain', 'hrv'];
   const cols = ['a', 'b', 'c', 'c', 'a'];
-  const aArr = lagged ? lagged.map((d) => ({ date: d.date, v: d.x })) : rows.map((r) => ({ date: r.date, v: r[fields[k]] }));
+  const aArr = lagged ? lagged.map((d) => ({ xDate: d.xDate, date: d.date, v: d.x })) : rows.map((r) => ({ date: r.date, v: r[fields[k]] }));
   const bArr = lagged ? lagged.map((d) => ({ date: d.date, v: d.y })) : (dual ? rows.map((r) => ({ date: r.date, v: r.strain })) : null);
   const K = lagged ? 0 : 3;
   const m = aArr.length;
@@ -737,7 +751,7 @@ function trendPlotHtml(k, rows, height, id = 'Trend', { dual = false, lagged = n
     const curA = aArr[idx];
     const curB = bArr ? bArr[idx] : null;
     read(lagged
-      ? `${dShort(curA.date)} · ${displayMetric(curA.v, k)} → ${displayMetric(curB.v, K)}`
+      ? `${curA.xDate && curA.xDate !== curA.date ? `${dShort(curA.xDate)} → ${dShort(curA.date)}` : dShort(curA.date)} · ${displayMetric(curA.v, k)} → ${displayMetric(curB.v, K)}`
       : `${dShort(curA.date)} · ${displayMetric(curA.v, k)}${dual && curB ? ` / ${displayMetric(curB.v, K)}` : ''}`);
 
     for (let j = 0; j <= 2; j++) {
@@ -1035,7 +1049,10 @@ function pageSleep(stagesOnly = false) {
     return;
   }
 
-  const hasStages = sleepObj && Array.isArray(sleepObj.stages) && sleepObj.stages.length > 0;
+  const hasSleep = !!sleepObj;
+  const prevDateIso = (() => { const d = dd(date); d.setUTCDate(d.getUTCDate() - 1); return d.toISOString().slice(0, 10); })();
+  const needsPrevHr = !!(sleepObj && sleepObj.bedClock != null && sleepObj.bedClock < 720);
+
   $('#view').innerHTML = `
     <div class="page-title">
       <div class="page-title-left"><h1>Sleep</h1></div>
@@ -1052,7 +1069,7 @@ function pageSleep(stagesOnly = false) {
           <section class="card">
             <div class="spread"><h2>Overnight</h2>${goLink(dayHref('sleep-stages'), 'Stages')}</div>
             ${outEl('Overnight')}
-            <div id="sleepTimelineMount"><div class="empty-state" style="padding:36px 0">${hasStages ? 'Loading overnight heart rate…' : 'Stage timing unavailable for this night — see Stage breakdown.'}</div></div>
+            <div id="sleepTimelineMount"><div class="empty-state" style="padding:36px 0">${hasSleep ? 'Loading overnight timeline…' : `No sleep recorded for ${esc(dLong(date))}.`}</div></div>
           </section>
         </div>
         <div class="stack">
@@ -1070,67 +1087,143 @@ function pageSleep(stagesOnly = false) {
   bindDatePicker('sleep', date, latestDate, obs);
   PS.paintAll($('#view'));
 
-  if (hasStages) {
-    loadIntradayDay(date).then((iday) => {
+  if (hasSleep) {
+    Promise.all([
+      loadIntradayDay(date),
+      needsPrevHr ? loadIntradayDay(prevDateIso) : Promise.resolve(null),
+    ]).then(([iday, prevDay]) => {
       const mount = $('#sleepTimelineMount');
       if (!mount || !mount.isConnected) return;
-      mount.innerHTML = buildSleepCompositeHtml(sleepObj, iday);
+      mount.innerHTML = buildSleepCompositeHtml(sleepObj, iday, prevDay);
       PS.paintAll(mount);
     });
   }
 }
 
-function buildSleepCompositeHtml(sleepObj, intradayDay) {
-  const stageMap = { wake: 0, awake: 0, rem: 1, light: 2, deep: 3 };
+function buildSleepCompositeHtml(sleepObj, intradayDay, prevIntradayDay = null) {
+  const stageMap = { wake: 0, awake: 0, restless: 0, rem: 1, light: 2, asleep: 2, deep: 3 };
   const stageNames = ['Awake', 'REM', 'Light', 'Deep'];
   const stc = ['c', 'a', 'sky', 'b'];
-  const rawSegs = (sleepObj.stages || []).map((s) => ({
-    st: stageMap[String(s.stage || s.level || '').toLowerCase()] ?? 2,
-    start: Date.parse(s.start || s.startTime),
-    end: Date.parse(s.end || s.endTime),
-    sec: s.seconds || 0,
-  })).filter((s) => Number.isFinite(s.start) && (Number.isFinite(s.end) || s.sec > 0));
-  if (!rawSegs.length) return '<div class="empty-state" style="padding:32px 0">Stage timing unavailable.</div>';
-  rawSegs.forEach((s) => { if (!Number.isFinite(s.end)) s.end = s.start + s.sec * 1000; });
-  const t0 = rawSegs[0].start;
-  const t1 = Math.max(...rawSegs.map((s) => s.end));
-  const totalMin = Math.max(30, round((t1 - t0) / 60000));
-  const blocks = rawSegs.map((s) => ({ st: s.st, m0: (s.start - t0) / 60000, m1: (s.end - t0) / 60000 }));
-  const epochStage = (m) => {
-    for (const b of blocks) if (m >= b.m0 && m <= b.m1) return b.st;
-    return 2;
-  };
-  const bedStartClock = sleepObj.bedClock != null ? sleepObj.bedClock + 720 : 1380;
-  const hrArr = intradayDay && (Array.isArray(intradayDay.avg) ? intradayDay.avg : Array.isArray(intradayDay.hr) ? intradayDay.hr : null);
+
+  const rawList = Array.isArray(sleepObj.stages) ? sleepObj.stages : [];
+  let blocks = [];
+  let totalMin = 0;
+
+  // Format A (real Air Health / Google / Takeout compact): { t: 'deep'|'light'|'rem'|'wake', s: offsetMin, d: durMin }
+  const compact = rawList
+    .filter((x) => x && typeof x.s === 'number' && typeof x.d === 'number' && x.d > 0)
+    .map((x) => ({
+      st: stageMap[String(x.t || x.stage || x.level || '').toLowerCase()] ?? 2,
+      m0: x.s,
+      m1: x.s + x.d,
+    }))
+    .sort((a, b) => a.m0 - b.m0);
+
+  if (compact.length) {
+    blocks = compact;
+    totalMin = Math.max(30, round(Math.max(...blocks.map((b) => b.m1), sleepObj.timeInBed || sleepObj.minutesAsleep || 60)));
+  } else {
+    // Format B (ISO timestamps): { stage|level, start|startTime, end|endTime, seconds }
+    const tsSegs = rawList.map((s) => ({
+      st: stageMap[String(s.stage || s.level || s.t || '').toLowerCase()] ?? 2,
+      start: Date.parse(s.start || s.startTime),
+      end: Date.parse(s.end || s.endTime),
+      sec: s.seconds || 0,
+    })).filter((s) => Number.isFinite(s.start) && (Number.isFinite(s.end) || s.sec > 0));
+    if (tsSegs.length) {
+      tsSegs.forEach((s) => { if (!Number.isFinite(s.end)) s.end = s.start + s.sec * 1000; });
+      const t0 = tsSegs[0].start;
+      const t1 = Math.max(...tsSegs.map((s) => s.end));
+      totalMin = Math.max(30, round((t1 - t0) / 60000));
+      blocks = tsSegs.map((s) => ({ st: s.st, m0: (s.start - t0) / 60000, m1: (s.end - t0) / 60000 }));
+    }
+  }
+
+  // Fallback span when stages are absent so overnight HR can still render honestly
+  if (!totalMin) {
+    totalMin = Math.max(30, round(sleepObj.timeInBed || sleepObj.minutesAsleep || 0));
+  }
+
+  // bedClock is minutes since noon (720 = midnight); convert to minutes since prev-day 00:00 if < 720, else today 00:00
+  // Using absolute offset relative to sleep date 00:00: < 0 means previous calendar day, >= 0 means sleep date
+  const bedRelMin = sleepObj.bedClock != null ? sleepObj.bedClock - 720 : 0;
+  const curHrArr = intradayDay && (Array.isArray(intradayDay.avg) ? intradayDay.avg : Array.isArray(intradayDay.hr) ? intradayDay.hr : null);
+  const prevHrArr = prevIntradayDay && (Array.isArray(prevIntradayDay.avg) ? prevIntradayDay.avg : Array.isArray(prevIntradayDay.hr) ? prevIntradayDay.hr : null);
   const hrAt = (m) => {
-    if (!hrArr) return null;
-    const mod = ((round(bedStartClock + m) % 1440) + 1440) % 1440;
-    const s = hrArr[mod];
+    const rel = round(bedRelMin + m);
+    let s = null;
+    if (rel < 0 && prevHrArr) s = prevHrArr[1440 + rel];
+    else if (rel >= 0 && rel < 1440 && curHrArr) s = curHrArr[rel];
     return s == null ? null : (typeof s === 'number' ? s : s.avg);
   };
-  const hrVals = Array.from({ length: totalMin }, (_, m) => hrAt(m)).filter((v) => v != null);
-  const hrLo = hrVals.length ? Math.min(...hrVals) - 4 : 48;
-  const hrHi = hrVals.length ? Math.max(...hrVals) + 4 : 80;
 
-  return PS.plot('Overnight', 270, ({ w, h, ln, tx, rect, area, circle, pin, read, bounds }, i) => {
+  const hrVals = [];
+  for (let m = 0; m < totalMin; m++) {
+    const v = hrAt(m);
+    if (v != null && Number.isFinite(v)) hrVals.push(v);
+  }
+  const hrLo = hrVals.length ? Math.floor((Math.min(...hrVals) - 4) / 5) * 5 : 48;
+  const hrHi = hrVals.length ? Math.ceil((Math.max(...hrVals) + 4) / 5) * 5 : 80;
+
+  if (!blocks.length && hrVals.length < 4) {
+    return '<div class="empty-state" style="padding:32px 0">Stage timing and overnight heart rate unavailable for this night.</div>';
+  }
+
+  // HR-only honest overnight view when stage epochs are absent
+  if (!blocks.length) {
+    return PS.plot('Overnight', 190, ({ w, h, ln, tx, area, pin, read, bounds }, i) => {
+      const l = 36;
+      const r = w - 8;
+      const b = h - 24;
+      const t = 14;
+      const X = (m) => l + (r - l) * clamp(m / totalMin, 0, 1);
+      const P = (v) => t + (hrHi - v) * (b - t) / Math.max(10, hrHi - hrLo);
+      const mCur = clamp(i, 0, totalMin);
+      const bpmCur = hrAt(mCur);
+      bounds(l, r);
+      read(`${clock12(bedRelMin + mCur)} · ${bpmCur != null ? `${round(bpmCur)} bpm` : '—'}`);
+      for (const v of [hrLo, round((hrLo + hrHi) / 2), hrHi]) {
+        ln([[l, P(v)], [r, P(v)]], 'hair', 1, [3, 4]);
+        tx(v, 0, P(v));
+      }
+      const pts = [];
+      for (let m = 0; m <= totalMin; m += 2) {
+        const v = hrAt(m);
+        pts.push(v != null ? [X(m), P(v)] : null);
+      }
+      area(pts, b, 'd');
+      ln(pts, 'd', 1.6);
+      pin(X(mCur), bpmCur != null ? P(bpmCur) : NaN, 'd', t, b);
+      [0, round(totalMin / 3), round(totalMin * 2 / 3), totalMin].forEach((m, k) => {
+        tx(clock12(bedRelMin + m), X(m), h - 8, k === 0 ? 'left' : k === 3 ? 'right' : 'center');
+      });
+    }, { max: totalMin, initial: round(totalMin * 0.5), label: 'Overnight heart rate' }) + '<small>Overnight heart rate · stage timestamps unavailable for this night.</small>';
+  }
+
+  const epochStage = (m) => {
+    for (const bl of blocks) if (m >= bl.m0 && m <= bl.m1) return bl.st;
+    return blocks[blocks.length - 1].st;
+  };
+
+  return PS.plot('Overnight', 274, ({ w, h, ln, tx, rect, area, circle, pin, read, bounds }, i) => {
     const l = 50;
     const r = w - 8;
     const X = (m) => l + (r - l) * clamp(m / totalMin, 0, 1);
     const b = h - 24;
-    const T = hrVals.length ? h * 0.39 : 16;
+    const T = hrVals.length >= 4 ? h * 0.38 : 16;
     const H = (b - T) / 4;
     const Y = (s) => T + H * (s + 0.5);
-    const P = (v) => 8 + (hrHi - v) * (T - 18) / Math.max(10, hrHi - hrLo);
+    const P = (v) => 10 + (hrHi - v) * (T - 20) / Math.max(10, hrHi - hrLo);
     const mCur = clamp(i, 0, totalMin);
     const stCur = epochStage(mCur);
     const bpmCur = hrAt(mCur);
     bounds(l, r);
-    read(`${clock12(bedStartClock + mCur)} · ${stageNames[stCur]}${bpmCur != null ? ` · ${round(bpmCur)} bpm` : ''}`);
+    read(`${clock12(bedRelMin + mCur)} · ${stageNames[stCur]}${bpmCur != null ? ` · ${round(bpmCur)} bpm` : ''}`);
 
-    if (hrVals.length) {
+    if (hrVals.length >= 4) {
       tx('HR', 0, T / 2, 'left', 'd');
       const pts = [];
-      for (let m = 0; m < totalMin; m += 2) {
+      for (let m = 0; m <= totalMin; m += 2) {
         const v = hrAt(m);
         pts.push(v != null ? [X(m), P(v)] : null);
       }
@@ -1140,14 +1233,14 @@ function buildSleepCompositeHtml(sleepObj, intradayDay) {
     stageNames.forEach((name, s) => { tx(name, 0, Y(s)); ln([[l, Y(s)], [r, Y(s)]], 'hair', 1, [3, 4]); });
     let lastSt = blocks[0].st;
     blocks.forEach((bl, idx) => {
-      if (idx > 0) ln([[X(bl.m0), Y(lastSt)], [X(bl.m0), Y(bl.st)]], 'faint', 1.8);
+      if (idx > 0) ln([[X(bl.m0), Y(lastSt)], [X(bl.m0), Y(bl.st)]], 'faint', 1.6);
       rect(X(bl.m0), Y(bl.st) - H * 0.28, Math.max(2, X(bl.m1) - X(bl.m0)), H * 0.56, stc[bl.st], 3);
       lastSt = bl.st;
     });
     pin(X(mCur), Y(stCur), 'ink', 2, b);
-    if (bpmCur != null && hrVals.length) circle(X(mCur), P(bpmCur), 4, 'd');
+    if (bpmCur != null && hrVals.length >= 4) circle(X(mCur), P(bpmCur), 4, 'd');
     [0, round(totalMin / 3), round(totalMin * 2 / 3), totalMin].forEach((m, k) => {
-      tx(clock12(bedStartClock + m), X(m), h - 8, k === 0 ? 'left' : k === 3 ? 'right' : 'center');
+      tx(clock12(bedRelMin + m), X(m), h - 8, k === 0 ? 'left' : k === 3 ? 'right' : 'center');
     });
   }, { max: totalMin, initial: round(totalMin * 0.65), label: 'Overnight sleep stages and heart rate' });
 }
@@ -1163,7 +1256,11 @@ function pageMovement(defaultTab = null) {
   const strain = row.strain;
   const strainTarget = row.strain_target || { low: 10, high: 14 };
   const dayWks = (D.exercises || []).filter((ex) => ex.date === date);
-  const recentWk = dayWks[0] || (D.exercises && D.exercises.at(-1)) || null;
+  const latestOtherWk = !dayWks.length && D.exercises && D.exercises.length
+    ? [...D.exercises].reverse().find((ex) => ex.date <= date) || D.exercises.at(-1)
+    : null;
+  const lastActiveHr = hourly.reduce((acc, v, idx) => (v > 0 ? idx : acc), -1);
+  const initStepHr = lastActiveHr >= 0 ? lastActiveHr : 12;
   const isMob = window.innerWidth <= 760;
 
   const tabsHtml = `<div class="seg" id="moveSeg">${['Hourly steps', 'Pulse', 'Zones'].map((l, i) =>
@@ -1172,17 +1269,36 @@ function pageMovement(defaultTab = null) {
 
   let bodyPane = '';
   if (UI.moveTab === 0) {
-    bodyPane = `${outEl('Steps')}${PS.bars(hourly, 'Steps', 'c', 230, maxHrStep, (i) => `${clock12(i * 60)} · ${fmt(hourly[i])} steps`, ['12 am', '6 am', '12 pm', '6 pm', '11 pm'])}`;
+    bodyPane = `${outEl('Steps')}${PS.bars(hourly, 'Steps', 'c', 230, maxHrStep, (i) => `${clock12(i * 60)} · ${fmt(hourly[i])} steps`, ['12 am', '6 am', '12 pm', '6 pm', '11 pm'], { initial: initStepHr })}`;
   } else if (UI.moveTab === 1) {
     bodyPane = `${outEl('MovePulse')}<div id="movePulseMount"><div class="empty-state" style="padding:36px 0">Loading intraday pulse…</div></div>`;
   } else {
-    bodyPane = `<div id="moveZonesMount"><div class="items">
-      <div class="item"><b>Very active</b><b>${fmt(row.very_active_minutes ?? 0)} min</b></div>
-      <div class="item"><b>Fairly active</b><b>${fmt(row.fairly_active_minutes ?? 0)} min</b></div>
-      <div class="item"><b>Light activity</b><b>${fmt(row.light_minutes ?? 0)} min</b></div>
-      <div class="item"><b>Sedentary</b><b>${fmt(row.sedentary_minutes ?? 0)} min</b></div>
-    </div></div>`;
+    bodyPane = `<div id="moveZonesMount"><div class="empty-state" style="padding:32px 0">Loading heart rate zones…</div></div>`;
   }
+
+  const workoutsCardHtml = dayWks.length
+    ? `<section class="card">
+        <div class="spread"><h2>${dayWks.length === 1 ? esc(dayWks[0].name || dayWks[0].type || 'Workout') : `Workouts (${dayWks.length})`}</h2><small>${dShort(date)}</small></div>
+        ${dayWks.length === 1 ? `<div class="items">
+          <div class="item"><b>Start</b><b>${dayWks[0].start ? clock12(parseHHMM(dayWks[0].start.slice(11, 16))) : dShort(dayWks[0].date)}</b></div>
+          <div class="item"><b>Duration</b><b>${fmt(dayWks[0].duration_min)} min</b></div>
+          <div class="item"><b>Distance</b><b>${dayWks[0].distance_km != null ? `${fmt(dayWks[0].distance_km, 2)} km` : '—'}</b></div>
+          <div class="item"><b>Calories</b><b>${dayWks[0].calories != null ? `${fmt(dayWks[0].calories)} kcal` : '—'}</b></div>
+        </div>` : `<div class="items">${dayWks.map((wk) => `<div class="item">
+          <div class="v"><b>${esc(wk.name || wk.type || 'Workout')}</b><small>${wk.start ? clock12(parseHHMM(wk.start.slice(11, 16))) : ''}${wk.distance_km != null ? ` · ${fmt(wk.distance_km, 2)} km` : ''}</small></div>
+          <div class="v" style="text-align:right"><b>${fmt(wk.duration_min)} min</b><small>${wk.calories != null ? `${fmt(wk.calories)} kcal` : '—'}</small></div>
+        </div>`).join('')}</div>`}
+        ${ctaLink('#/trends', 'Explore trends')}
+      </section>`
+    : `<section class="card">
+        <div class="spread"><h2>Workouts</h2><small>${dShort(date)}</small></div>
+        <p class="calm">No workouts recorded on ${esc(dLong(date))}.</p>
+        ${latestOtherWk ? `<div class="items"><a class="item" href="#/movement?day=${esc(latestOtherWk.date)}">
+          <div class="v"><small>Latest recorded</small><b>${esc(latestOtherWk.name || latestOtherWk.type || 'Workout')} · ${fmt(latestOtherWk.duration_min)} min</b></div>
+          <span class="row"><small>${dShort(latestOtherWk.date)}</small>${ico('go', 14)}</span>
+        </a></div>` : ''}
+        ${ctaLink('#/trends', 'Explore trends')}
+      </section>`;
 
   $('#view').innerHTML = `
     <div class="page-title">
@@ -1218,16 +1334,7 @@ function pageMovement(defaultTab = null) {
               ${stat('Zone min', row.azm != null ? fmt(row.azm) : '—')}
             </div>
           </section>
-          <section class="card">
-            <h2>${recentWk ? esc(recentWk.name || recentWk.type || 'Workout') : 'Workouts'}</h2>
-            ${recentWk ? `<div class="items">
-              <div class="item"><b>Session</b><b>${dShort(recentWk.date)}${recentWk.start ? ` · ${recentWk.start.slice(11, 16)}` : ''}</b></div>
-              <div class="item"><b>Duration</b><b>${fmt(recentWk.duration_min)} min</b></div>
-              <div class="item"><b>Distance</b><b>${recentWk.distance_km != null ? `${fmt(recentWk.distance_km, 2)} km` : '—'}</b></div>
-              <div class="item"><b>Calories</b><b>${recentWk.calories != null ? `${fmt(recentWk.calories)} kcal` : '—'}</b></div>
-            </div>` : '<p class="calm">No recorded workouts on this day.</p>'}
-            ${ctaLink('#/trends', 'Explore trends')}
-          </section>
+          ${workoutsCardHtml}
         </div>
       </div>
     </div>`;
@@ -1249,28 +1356,49 @@ function pageMovement(defaultTab = null) {
           m.innerHTML = throughDayPlotHtml('MovePulse', 240, date, iday, sleepSessionFor(date), dayWks);
           PS.paintAll(m);
         }
-      } else if (UI.moveTab === 2 && iday && (Array.isArray(iday.avg) || Array.isArray(iday.hr)) && iday.zones) {
+      } else if (UI.moveTab === 2) {
         const m = $('#moveZonesMount');
         if (!m || !m.isConnected) return;
-        const zMap = Array.isArray(iday.zones)
-          ? Object.fromEntries(iday.zones.map((z) => [z.type, z.min]))
-          : iday.zones;
-        const arr = Array.isArray(iday.avg) ? iday.avg : iday.hr;
-        let below = 0, fat = 0, cardio = 0, peak = 0;
-        for (const s of arr) {
-          const v = s == null ? null : (typeof s === 'number' ? s : s.avg);
-          if (v == null) continue;
-          if (zMap.PEAK && v >= zMap.PEAK) peak++;
-          else if (zMap.VIGOROUS && v >= zMap.VIGOROUS) cardio++;
-          else if (zMap.MODERATE && v >= zMap.MODERATE) fat++;
-          else below++;
+        const arr = iday && (Array.isArray(iday.avg) ? iday.avg : Array.isArray(iday.hr) ? iday.hr : null);
+        if (arr && iday.zones) {
+          const zList = Array.isArray(iday.zones) ? iday.zones : [];
+          const zMap = zList.length ? Object.fromEntries(zList.map((z) => [z.type, z])) : iday.zones;
+          const th = (k) => (zMap[k] && typeof zMap[k] === 'object' ? zMap[k].min : zMap[k]);
+          let below = 0, fat = 0, cardio = 0, peak = 0;
+          for (const s of arr) {
+            const v = s == null ? null : (typeof s === 'number' ? s : s.avg);
+            if (v == null) continue;
+            if (th('PEAK') && v >= th('PEAK')) peak++;
+            else if (th('VIGOROUS') && v >= th('VIGOROUS')) cardio++;
+            else if (th('MODERATE') && v >= th('MODERATE')) fat++;
+            else below++;
+          }
+          const total = Math.max(1, below + fat + cardio + peak);
+          const zRows = [
+            ['Peak', th('PEAK') ? `${th('PEAK')}+ bpm` : '', peak, 'c'],
+            ['Cardio', th('VIGOROUS') && th('PEAK') ? `${th('VIGOROUS')}–${th('PEAK') - 1} bpm` : '', cardio, 'c'],
+            ['Fat burn', th('MODERATE') && th('VIGOROUS') ? `${th('MODERATE')}–${th('VIGOROUS') - 1} bpm` : '', fat, 'a'],
+            ['Below zone', th('MODERATE') ? `<${th('MODERATE')} bpm` : '', below, 'b'],
+          ];
+          m.innerHTML = `<div class="items">${zRows.map(([lbl, rng, mins, col]) => `<div class="zone-row">
+            <div class="v"><b>${lbl}</b><small>${esc(rng)}</small></div>
+            ${PS.gauge(mins / total, col, 0, mins / total, false)}
+            <b style="text-align:right">${fmt(mins)} min</b>
+          </div>`).join('')}</div><small>Computed from ${fmt(total)} minute-average HR samples.</small>`;
+        } else {
+          const actRows = [
+            ['Very active', row.very_active_minutes ?? 0, 'c'],
+            ['Fairly active', row.fairly_active_minutes ?? 0, 'a'],
+            ['Light activity', row.light_minutes ?? 0, 'b'],
+            ['Sedentary', row.sedentary_minutes ?? 0, 'mut'],
+          ];
+          const actTotal = Math.max(1, sum(actRows.map((x) => x[1])));
+          m.innerHTML = `<div class="items">${actRows.map(([lbl, mins, col]) => `<div class="zone-row">
+            <b>${lbl}</b>
+            ${PS.gauge(mins / actTotal, col, 0, mins / actTotal, false)}
+            <b style="text-align:right">${fmt(mins)} min</b>
+          </div>`).join('')}</div><small>Activity intensity breakdown (intraday HR zones unavailable).</small>`;
         }
-        m.innerHTML = `<div class="items">
-          <div class="item"><b>Below zone</b><b>${fmt(below)} min</b></div>
-          <div class="item"><b>Fat burn</b><b>${fmt(fat)} min</b></div>
-          <div class="item"><b>Cardio</b><b>${fmt(cardio)} min</b></div>
-          <div class="item"><b>Peak</b><b>${fmt(peak)} min</b></div>
-        </div><small>Computed from minute-average HR samples.</small>`;
       }
     });
   }
@@ -1303,12 +1431,15 @@ function pageRecovery() {
     <div class="spread"><h2>${recRow && recRow.recovery_src === 'readiness' ? 'Supporting signals' : 'Model weights'}</h2><small>${dShort(recRow ? recRow.date : date)}</small></div>
     <div class="items">${factors.length ? factors.map((f) => {
       const share = f.used ? round((f.weight / totalUsedW) * 100) : 0;
-      const valTxt = f.value != null ? `${f.value} ${f.unit || ''}`.trim() : 'No reading';
-      return `<div class="item">
-        <span style="width:110px;flex-shrink:0">${esc(f.label)}</span>
+      const lbl = f.key === 'skin_temp_c' ? 'Skin temp (vs base)' : f.label;
+      const valTxt = f.value != null
+        ? (f.key === 'skin_temp_c' && recRow && recRow.skin_temp_c != null ? `${fmt(recRow.skin_temp_c, 1)} °C (${f.value}°)` : `${f.value} ${f.unit || ''}`.trim())
+        : 'No reading';
+      return `<div class="factor-row">
+        <span>${esc(lbl)}</span>
         ${PS.gauge(share / 100, f.z != null && f.z < -0.5 ? 'c' : 'a', 0, share / 100, false)}
-        <span style="width:42px;text-align:right;color:var(--mut)">${share}%</span>
-        <b style="width:76px;text-align:right">${esc(valTxt)}</b>
+        <span style="text-align:right;color:var(--mut)">${share}%</span>
+        <b>${esc(valTxt)}</b>
       </div>`;
     }).join('') : '<p class="calm">No factor breakdown available for this day.</p>'}</div>
   </section>`;
@@ -1365,6 +1496,19 @@ function pageTrends(isHistory = false) {
 
   const spanText = rows.length ? `${dShort(rows[0].date)} to ${dShort(rows.at(-1).date)}` : 'No data';
 
+  const historyLogHtml = isHistory ? `<section class="card">
+    <div class="spread"><h2>Recent days</h2><small>Tap for detail</small></div>
+    <div class="items">${rows.slice(-10).reverse().map((r) => `<a class="item" href="#/today?day=${esc(r.date)}">
+      <b>${dShort(r.date)}</b>
+      <span class="row" style="gap:14px">
+        <small>${r.recovery != null ? `${round(r.recovery)} pts` : '—'}</small>
+        <small>${hm(r.sleep_minutes)}</small>
+        <small>${r.steps != null ? fmt(r.steps) : '—'}</small>
+        ${ico('go', 14)}
+      </span>
+    </a>`).join('')}</div>
+  </section>` : '';
+
   $('#view').innerHTML = `
     <div class="page-title">
       <div class="page-title-left"><h1>${isHistory ? 'History' : 'Trends'}</h1></div>
@@ -1383,10 +1527,10 @@ function pageTrends(isHistory = false) {
           ${rows.length >= 90 ? `<div class="legend">${key('faint', 'Daily readings')}${key(cols[k], 'Calendar months')}</div>` : ''}
         </section>
         <div class="stack">
-          <section class="card">
+          ${isHistory ? historyLogHtml : `<section class="card">
             <div class="spread"><h2>Explore</h2><small>${esc(spanText)}</small></div>
             <div class="items">${exploreLinks.map(([href, label, q]) => `<a class="item" href="${href}"><b>${esc(label)}</b><span class="row"><b>${esc(q)}</b>${ico('go', 14)}</span></a>`).join('')}</div>
-          </section>
+          </section>`}
           <section class="card">
             <h2>Period averages</h2>
             <div class="items">${avgsHtml}</div>
@@ -1435,14 +1579,14 @@ function pageYourNights() {
   });
 
   const validNights = nightsData.filter((x) => x.start != null && x.end != null);
-  const minT = Math.min(-120, ...(validNights.map((x) => x.start)));
-  const maxT = Math.max(540, ...(validNights.map((x) => x.end)));
+  const minT = Math.floor(Math.min(-120, ...(validNights.map((x) => x.start))) / 60) * 60;
+  const maxT = Math.ceil((Math.max(540, ...(validNights.map((x) => x.end))) + 30) / 60) * 60;
   const spanT = Math.max(480, maxT - minT);
   const stc = ['c', 'a', 'sky', 'b'];
 
-  const capsuleChart = nightsData.length ? PS.plot('Nights', 320, ({ c, w, h, ln, rect, tx, bounds, read }, i) => {
+  const capsuleChart = nightsData.length ? PS.plot('Nights', 332, ({ c, w, h, ln, rect, tx, bounds, read }, i) => {
     const top = 16;
-    const b = h - 66;
+    const b = h - 72;
     const X = (j) => 44 + (w - 48) * (j + 0.5) / Math.max(1, nightsData.length);
     const Y = (t) => top + (b - top) * clamp((t - minT) / spanT, 0, 1);
     const d = Math.min(28, Math.max(8, (w - 48) / Math.max(1, nightsData.length) * 0.6));
@@ -1453,16 +1597,16 @@ function pageYourNights() {
       ? `${dShort(cur.date)} · ${clock12(cur.start)} to ${clock12(cur.end)} · ${hm(cur.asleep)}${cur.nap ? ` · +${cur.nap}m nap` : ''}`
       : `${dShort(cur.date)} · No sleep tracked${cur.nap ? ` · +${cur.nap}m nap` : ''}`);
 
-    for (const t of [-120, 0, 180, 360, 540]) {
+    const tickLabels = { [-180]: '9pm', [-120]: '10pm', 0: '12am', 180: '3am', 360: '6am', 540: '9am', 660: '11am', 720: '12pm' };
+    for (const t of [-180, -120, 0, 180, 360, 540, 660, 720]) {
       if (t < minT || t > maxT) continue;
-      const lbl = { [-120]: '10pm', 0: '12am', 180: '3am', 360: '6am', 540: '9am' }[t];
-      tx(lbl, 0, Y(t));
+      tx(tickLabels[t], 0, Y(t));
       ln([[42, Y(t)], [w, Y(t)]], 'hair', 1, [3, 4]);
     }
     if (u != null && v != null) rect(42, Y(toMid(u)), w - 42, Math.max(4, Y(toMid(v)) - Y(toMid(u))), 'sleep', 3);
     if (l != null && r != null) rect(42, Y(toMid(l)), w - 42, Math.max(4, Y(toMid(r)) - Y(toMid(l))), 'sleep', 3);
-    tx('Naps', 0, b + 28);
-    ln([[42, b + 28], [w, b + 28]], 'hair');
+    tx('Naps', 0, b + 32);
+    ln([[42, b + 32], [w, b + 32]], 'hair');
 
     ln(nightsData.map((a, j) => (a.start != null ? [X(j), Y(a.start)] : null)), 'mut', 1.3);
     ln(nightsData.map((a, j) => (a.end != null ? [X(j), Y(a.end)] : null)), 'mut', 1.3);
@@ -1489,7 +1633,7 @@ function pageYourNights() {
           c.restore();
         }
       }
-      if (a.nap > 0) rect(x - d / 2, b + 28 - clamp(a.nap * 0.22, 4, 14), d, clamp(a.nap * 0.44, 8, 26), 'a', 5);
+      if (a.nap > 0) rect(x - d / 2, b + 32 - clamp(a.nap * 0.22, 4, 14), d, clamp(a.nap * 0.44, 8, 26), 'a', 5);
       if (nightsData.length <= 16 || j % 3 === 0 || j === nightsData.length - 1) {
         tx(String(dd(a.date).getUTCDate()), x, h - 8, 'center', idx === j ? 'ink' : 'mut');
       }
@@ -1531,7 +1675,7 @@ function pageYourNights() {
             <div class="items">
               <div class="item"><b>Average asleep</b><b>${hm(avgAsleep)}</b></div>
               <div class="item"><b>Nap credits</b><b>${fmt(napSum)} min</b></div>
-              <div class="item"><b>Nights with naps</b><b>${napDays} of ${nightsData.length}</b></div>
+              <div class="item"><b>Days with naps</b><b>${napDays} of ${nightsData.length}</b></div>
             </div>
             ${ctaLink('#/planner', 'Plan tonight')}
           </section>
@@ -1901,17 +2045,17 @@ function pageJournal() {
     </div>`;
   }).join('');
 
-  const recentCounts = habits.slice(0, 4).map((h) => {
+  const recentCounts = habits.map((h) => {
     const logged = rows30.filter((r) => {
       const hb = normalizeHabits(r.tag && r.tag.habits);
       return hb[h.id] === true || hb[h.id] === false;
     }).length;
-    return `<div class="item">
+    return { h, logged };
+  }).sort((a, b) => b.logged - a.logged).slice(0, 5).map(({ h, logged }) => `<div class="item">
       <span style="width:116px;flex-shrink:0">${esc(h.label)}</span>
       ${PS.gauge(logged / Math.max(1, rows30.length), 'a', 0, logged / Math.max(1, rows30.length), false)}
       <small style="width:74px;text-align:right">${logged} logged</small>
-    </div>`;
-  }).join('');
+    </div>`).join('');
 
   $('#view').innerHTML = `
     <div class="page-title">
@@ -2127,7 +2271,7 @@ function pagePatterns() {
           ${detailHtml}
           <section class="card">
             <h2>Still collecting</h2>
-            <div class="items">${collecting.slice(0, 5).map((c) => `<div class="item"><b>${esc(c.label)}</b><small>${c.y}/4 Yes · ${c.n}/4 No</small></div>`).join('') || '<p class="calm">All tracked habits have enough samples.</p>'}</div>
+            <div class="items">${collecting.map((c) => `<div class="item"><b>${esc(c.label)}</b><small>${c.y}/4 Yes · ${c.n}/4 No</small></div>`).join('') || '<p class="calm">All tracked habits have enough samples.</p>'}</div>
             <small>At least 4 Yes and 4 No entries required.</small>
           </section>
           ${ctaLink('#/journal', 'Daily check-in')}
@@ -2404,14 +2548,21 @@ function pageSources() {
       }, { label: `${label} 30-day coverage` })}
     </button>`;
 
+  const activeSrcNames = (D.sources || []).filter((s) => s.configured && s.kind === 'live').map((s) => s.label.replace(/\s*\(.*\)/, ''));
+  const liveLabel = activeSrcNames.length ? activeSrcNames.join(' · ') : 'Local uploads & sample';
+  const covCounts = [
+    rows30.filter((r) => r.sleep_minutes != null || r.hrv != null).length,
+    rows30.filter((r) => r.steps != null).length,
+    rows30.filter((r) => r.hr_avg != null).length,
+  ];
   const srcDetails = [
-    ['Sleep, vitals & exercise', 'Google Health API v4 · 15-min cloud sync'],
-    ['Steps, distance & sleep', 'Android Health Connect · phone companion'],
-    ['Historical archive', 'Fitbit / Google Takeout · .zip, .json, .csv'],
-  ][UI.sourceIdx] || ['Data source', ''];
+    ['Sleep & vitals', `${covCounts[0]}/30 days · ${liveLabel}`],
+    ['Steps & movement', `${covCounts[1]}/30 days · ${liveLabel}`],
+    ['Intraday heart rate', `${covCounts[2]}/30 days · ${liveLabel}`],
+  ][UI.sourceIdx] || ['Data source', liveLabel];
 
   const importsHtml = grouped.length
-    ? `<div class="tablewrap"><table><tbody>${grouped.slice(0, 12).map((g) => `<tr><td>${esc(fmtIstShort(g.at))}</td><td class="num">${esc(g.label)} · ${plural(g.maxDays, 'day')}</td></tr>`).join('')}</tbody></table></div>`
+    ? `<div class="items sync-hist-list">${grouped.slice(0, 12).map((g) => `<div class="item"><span>${esc(fmtIstShort(g.at))}</span><small>${esc(g.label)} · ${plural(g.maxDays, 'day')}</small></div>`).join('')}</div>`
     : '<p class="calm">No imports yet.</p>';
 
   $('#view').innerHTML = `
