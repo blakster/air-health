@@ -2,9 +2,11 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/poise-logo-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/poise-logo-light.svg">
-    <img src="docs/poise-logo-light.svg" alt="Poise" height="56">
+    <img src="docs/poise-logo-light.svg" alt="Poise" width="44" height="44">
   </picture>
 </p>
+
+# Poise
 
 **Local-first** dashboard for Fitbit Air / Google Health: sleep & recovery, steps & activity, heart rate (including through-the-day HR), plus an optional AI coach.
 
