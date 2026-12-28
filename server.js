@@ -2,7 +2,6 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const os = require('os');
 
 // Load .env (simple KEY=VALUE) without printing anything.
 (function loadEnv() {
@@ -212,52 +211,138 @@ app.get('/api/intraday/:date', (req, res) => {
 /**
  * Keep the latest successfully imported raw export in data/takeout-raw/ (dir 0700, files 0600) so it can be
  * re-parsed later without asking for a new upload. The previous copy is replaced only after the new one is staged.
+ * Uses async rename() on the same filesystem (falling back to async copyFile on EXDEV) and async cleanup of the
+ * previous RAW_DIR so multi-hundred-MB uploads complete without stalling the event loop.
  */
 const RAW_DIR = path.join(store.DATA_DIR, 'takeout-raw');
-function retainRaw(list) {
-  const stage = `${RAW_DIR}.new-${process.pid}-${Date.now()}`;
-  fs.mkdirSync(stage, { recursive: true, mode: 0o700 });
+const upDir = path.join(store.DATA_DIR, '.tmp-uploads');
+fs.mkdirSync(upDir, { recursive: true, mode: 0o700 });
+
+const STALE_TMP_MS = 60 * 60 * 1000; // 1 hour
+async function cleanupStaleUploads() {
+  const cutoff = Date.now() - STALE_TMP_MS;
+  try {
+    const entries = await fs.promises.readdir(upDir, { withFileTypes: true });
+    for (const e of entries) {
+      const p = path.join(upDir, e.name);
+      try {
+        const st = await fs.promises.lstat(p);
+        if (st.mtimeMs < cutoff) await fs.promises.rm(p, { recursive: true, force: true });
+      } catch {}
+    }
+  } catch {}
+  try {
+    const entries = await fs.promises.readdir(store.DATA_DIR, { withFileTypes: true });
+    for (const e of entries) {
+      if (!/^takeout-raw\.(new|old)-/.test(e.name)) continue;
+      const p = path.join(store.DATA_DIR, e.name);
+      try {
+        const st = await fs.promises.lstat(p);
+        if (st.mtimeMs < cutoff) await fs.promises.rm(p, { recursive: true, force: true });
+      } catch {}
+    }
+  } catch {}
+}
+cleanupStaleUploads().catch(() => {});
+const staleCleanupTimer = setInterval(() => { cleanupStaleUploads().catch(() => {}); }, STALE_TMP_MS);
+if (staleCleanupTimer.unref) staleCleanupTimer.unref();
+
+async function moveOrCopyFile(src, dst) {
+  try {
+    await fs.promises.rename(src, dst);
+  } catch (e) {
+    if (e && e.code === 'EXDEV') {
+      await fs.promises.copyFile(src, dst);
+    } else {
+      throw e;
+    }
+  }
+}
+
+async function retainRaw(list) {
+  const tag = `${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const stage = `${RAW_DIR}.new-${tag}`;
+  const oldDir = `${RAW_DIR}.old-${tag}`;
+  await fs.promises.mkdir(stage, { recursive: true, mode: 0o700 });
+  const madeDirs = new Set([stage]);
   try {
     for (const f of list) {
       const rel = String(f.relPath || path.basename(f.path)).replace(/\\/g, '/').split('/').filter((x) => x && x !== '.' && x !== '..').join('/') || path.basename(f.path);
       const dst = path.join(stage, rel);
       if (!dst.startsWith(stage + path.sep)) continue;
-      fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 });
-      fs.copyFileSync(f.path, dst);
-      fs.chmodSync(dst, 0o600);
+      const dir = path.dirname(dst);
+      if (!madeDirs.has(dir)) {
+        await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+        madeDirs.add(dir);
+      }
+      await moveOrCopyFile(f.path, dst);
+      await fs.promises.chmod(dst, 0o600);
     }
-    fs.writeFileSync(path.join(stage, '.retained.json'), JSON.stringify({ at: new Date().toISOString(), files: list.length }), { mode: 0o600 });
-    fs.rmSync(RAW_DIR, { recursive: true, force: true });
-    fs.renameSync(stage, RAW_DIR);
-    fs.chmodSync(RAW_DIR, 0o700);
-  } catch (e) { fs.rmSync(stage, { recursive: true, force: true }); throw e; }
+    await fs.promises.writeFile(path.join(stage, '.retained.json'), JSON.stringify({ at: new Date().toISOString(), files: list.length }), { mode: 0o600 });
+    let movedOld = false;
+    try {
+      await fs.promises.rename(RAW_DIR, oldDir);
+      movedOld = true;
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT') throw e;
+    }
+    try {
+      await fs.promises.rename(stage, RAW_DIR);
+      await fs.promises.chmod(RAW_DIR, 0o700);
+    } catch (e) {
+      if (movedOld) { try { await fs.promises.rename(oldDir, RAW_DIR); } catch {} }
+      throw e;
+    }
+    if (movedOld) {
+      fs.promises.rm(oldDir, { recursive: true, force: true }).catch(() => {});
+    }
+  } catch (e) {
+    await fs.promises.rm(stage, { recursive: true, force: true }).catch(() => {});
+    throw e;
+  }
 }
 
-const upDir = path.join(os.tmpdir(), 'fitbit-air-uploads');
-fs.mkdirSync(upDir, { recursive: true });
 const upload = multer({ dest: upDir, limits: { fileSize: 4 * 1024 ** 3, files: 20000 } });
-app.post('/api/upload', (req, _res, next) => { req._uploadClearGen = store.getClearGeneration(); next(); }, upload.array('files'), async (req, res) => {
+const uploadFilesMiddleware = upload.array('files');
+function handleUploadMiddleware(req, res, next) {
+  uploadFilesMiddleware(req, res, (err) => {
+    if (!err) return next();
+    const partial = req.files || [];
+    for (const f of partial) fs.promises.rm(f.path, { force: true }).catch(() => {});
+    if (res.headersSent || res.writableEnded || req.aborted || res.destroyed) return;
+    const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+    res.status(status).json({ error: err.message || 'Upload failed' });
+  });
+}
+
+app.post('/api/upload', (req, _res, next) => { req._uploadClearGen = store.getClearGeneration(); next(); }, handleUploadMiddleware, async (req, res) => {
   const files = req.files || [];
   let rel = req.body?.paths; if (typeof rel === 'string') rel = [rel];
   try {
     if (!files.length) return res.status(400).json({ error: 'No files received' });
     const list = files.map((f, i) => ({ path: f.path, relPath: (rel && rel[i]) || f.originalname }));
     const parsed = await sources.sources['takeout-upload'].importFiles(list, { intradayUtc: process.env.INTRADAY_UTC !== 'false' });
+    if (req.aborted || res.destroyed) return;
     if (req._uploadClearGen !== store.getClearGeneration()) {
       return res.status(409).json({ error: 'Data was cleared while this upload was processing. Upload again to import.', code: 'UPLOAD_STALE' });
     }
     const n = Object.keys(parsed.days).length;
-    if (parsed.manifest) { try { fs.writeFileSync(path.join(store.DATA_DIR, 'last-import-manifest.json'), JSON.stringify({ at: new Date().toISOString(), report: { ...parsed.report, skipped: undefined }, files: parsed.manifest }, null, 1), { mode: 0o600 }); } catch {} delete parsed.manifest; }
+    if (parsed.manifest) {
+      try {
+        await fs.promises.writeFile(path.join(store.DATA_DIR, 'last-import-manifest.json'), JSON.stringify({ at: new Date().toISOString(), report: { ...parsed.report, skipped: undefined }, files: parsed.manifest }, null, 1), { mode: 0o600 });
+      } catch {}
+      delete parsed.manifest;
+    }
     if (n && parsed.intraday) { try { parsed.report.intradaySaved = intraday.save(store.DATA_DIR, parsed.intraday); } catch (e) { console.warn('intraday save failed:', e.message); } }
     delete parsed.intraday;
-    if (n) { try { retainRaw(list); } catch (e) { console.warn('could not keep raw export:', e.message); } }
+    if (n) { try { await retainRaw(list); } catch (e) { console.warn('could not keep raw export:', e.message); } }
     if (n) store.mergeReal(parsed, { source: 'takeout-upload', files: files.length, days: n, range: parsed.report.dateRange, byType: parsed.report.byType });
-    res.json({ ok: n > 0, report: parsed.report, status: store.status() });
+    if (!res.headersSent && !res.writableEnded) res.json({ ok: n > 0, report: parsed.report, status: store.status() });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    if (!res.headersSent && !res.writableEnded) res.status(500).json({ error: e.message });
   } finally {
-    // multer temp copies only; the retained copy lives in data/takeout-raw/
-    for (const f of files) fs.rm(f.path, { force: true }, () => {});
+    // Clean any remaining multer temp copies (renamed files are already moved; force:true ignores ENOENT)
+    await Promise.allSettled(files.map((f) => fs.promises.rm(f.path, { force: true })));
   }
 });
 
