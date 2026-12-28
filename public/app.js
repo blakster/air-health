@@ -137,6 +137,41 @@ function mdHtml(text) {
   return esc(s).replace(/\n/g, '<br>');
 }
 
+let _coachMdPromise = null;
+function loadVendorScript(src) {
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector(`script[src="${src}"]`);
+    if (existing) {
+      if (existing.dataset.loaded === '1') return resolve();
+      if (existing.dataset.failed === '1') {
+        existing.remove();
+      } else {
+        existing.addEventListener('load', () => resolve(), { once: true });
+        existing.addEventListener('error', () => reject(new Error('load failed: ' + src)), { once: true });
+        return;
+      }
+    }
+    const s = document.createElement('script');
+    s.src = src;
+    s.async = true;
+    s.onload = () => { s.dataset.loaded = '1'; resolve(); };
+    s.onerror = () => { s.dataset.failed = '1'; s.remove(); reject(new Error('load failed: ' + src)); };
+    document.head.appendChild(s);
+  });
+}
+
+function ensureCoachMarkdown() {
+  if (window.marked && window.DOMPurify) return Promise.resolve(true);
+  if (!_coachMdPromise) {
+    _coachMdPromise = Promise.all([
+      loadVendorScript('/vendor/marked.min.js'),
+      loadVendorScript('/vendor/purify.min.js'),
+    ]).then(() => !!(window.marked && window.DOMPurify))
+      .catch(() => { _coachMdPromise = null; return false; });
+  }
+  return _coachMdPromise;
+}
+
 // ---------------- SVG Icons (Poolside Rich crisp 1.75px strokes) ----------------
 const ICONS = {
   go: 'M9 5l7 7-7 7',
@@ -159,7 +194,24 @@ const stat = (label, value, about = '') => `<div class="v stat"><small class="su
 const outEl = (id) => `<b class="readout-live" data-out="${esc(id)}"></b>`;
 
 // ---------------- API & Data Loading ----------------
+const IH_MAX_CACHE = 24;
 const IH = { dates: null, cache: new Map(), last: null };
+
+function ihCacheGet(date) {
+  const v = IH.cache.get(date);
+  IH.cache.delete(date);
+  IH.cache.set(date, v);
+  return v;
+}
+
+function ihCacheSet(date, val) {
+  if (IH.cache.has(date)) IH.cache.delete(date);
+  IH.cache.set(date, val);
+  while (IH.cache.size > IH_MAX_CACHE) {
+    const oldest = IH.cache.keys().next().value;
+    IH.cache.delete(oldest);
+  }
+}
 
 async function api(url, opts = {}) {
   const headers = opts.body && !(opts.body instanceof FormData) ? { 'content-type': 'application/json', ...(opts.headers || {}) } : (opts.headers || {});
@@ -171,6 +223,7 @@ async function api(url, opts = {}) {
 async function load() {
   const r = await api('/api/dashboard');
   D = await r.json();
+  buildDataIndex(D);
   IH.dates = null;
   IH.cache.clear();
   syncChatStore();
@@ -189,15 +242,14 @@ async function ensureIntradayDates() {
 
 async function loadIntradayDay(date) {
   if (!date) return null;
-  if (IH.cache.has(date)) return IH.cache.get(date);
+  if (IH.cache.has(date)) return ihCacheGet(date);
   try {
     const r = await api(`/api/intraday/${encodeURIComponent(date)}`);
-    if (!r.ok) { IH.cache.set(date, null); return null; }
+    if (!r.ok) { ihCacheSet(date, null); return null; }
     const j = await r.json();
-    IH.cache.set(date, j);
+    ihCacheSet(date, j);
     return j;
   } catch {
-    IH.cache.set(date, null);
     return null;
   }
 }
@@ -205,8 +257,125 @@ async function loadIntradayDay(date) {
 // ---------------- Data Selectors & Real Computations ----------------
 const OBSERVED_KEYS = ['sleep_minutes', 'steps', 'recovery', 'resting_hr', 'hrv', 'calories', 'active_minutes', 'strain', 'spo2_avg', 'breathing_rate', 'hr_avg'];
 function rowHasData(r) { return !!(r && OBSERVED_KEYS.some((k) => r[k] != null)); }
-function observedRows() { return (D && D.rows ? D.rows.filter(rowHasData) : []); }
-function rowOn(date) { return (D && D.rows ? D.rows.find((r) => r.date === date) : null) || null; }
+
+let IDX = null;
+let _idxSource = null;
+
+function quartilesTyped(vals) {
+  const n = vals.length;
+  if (!n) return [null, null];
+  const f = Float64Array.from(vals);
+  f.sort();
+  return [f[round((n - 1) * 0.25)], f[round((n - 1) * 0.75)]];
+}
+
+function buildDataIndex(data) {
+  const rows = (data && Array.isArray(data.rows)) ? data.rows : [];
+  const sleep = (data && Array.isArray(data.sleep)) ? data.sleep : [];
+  const exercises = (data && Array.isArray(data.exercises)) ? data.exercises : [];
+
+  const rowByDate = new Map();
+  const rowIdxByDate = new Map();
+  const obs = [];
+  const obsDates = [];
+  const obsIdxByDate = new Map();
+  const obsDateSet = new Set();
+  const bedVals = [];
+  const wakeVals = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r) continue;
+    if (!rowByDate.has(r.date)) {
+      rowByDate.set(r.date, r);
+      rowIdxByDate.set(r.date, i);
+    }
+    if (rowHasData(r)) {
+      const oi = obs.length;
+      obs.push(r);
+      obsDates.push(r.date);
+      obsIdxByDate.set(r.date, oi);
+      obsDateSet.add(r.date);
+    }
+    if (r.bed_clock != null && Number.isFinite(r.bed_clock)) bedVals.push(r.bed_clock);
+    if (r.wake_clock != null && Number.isFinite(r.wake_clock)) wakeVals.push(r.wake_clock);
+  }
+
+  const sleepByDate = new Map();
+  for (let i = 0; i < sleep.length; i++) {
+    const s = sleep[i];
+    if (s && s.main !== false && !sleepByDate.has(s.date)) {
+      sleepByDate.set(s.date, s);
+    }
+  }
+
+  const exByDate = new Map();
+  for (let i = 0; i < exercises.length; i++) {
+    const ex = exercises[i];
+    if (!ex) continue;
+    let arr = exByDate.get(ex.date);
+    if (!arr) { arr = []; exByDate.set(ex.date, arr); }
+    arr.push(ex);
+  }
+
+  // Last 30 non-sick staged nights (scan backwards, O(30) instead of O(N))
+  const staged = [];
+  for (let i = rows.length - 1; i >= 0 && staged.length < 30; i--) {
+    const r = rows[i];
+    if (r && r.sleep_deep != null && r.sleep_rem != null && r.sleep_light != null && !(r.tag && r.tag.sick)) {
+      staged.push(r);
+    }
+  }
+  let stageBrackets = null;
+  if (staged.length >= 4) {
+    stageBrackets = {
+      wake: quartilesTyped(staged.map((r) => r.sleep_wake || 0)),
+      rem: quartilesTyped(staged.map((r) => r.sleep_rem)),
+      light: quartilesTyped(staged.map((r) => r.sleep_light)),
+      deep: quartilesTyped(staged.map((r) => r.sleep_deep)),
+      n: staged.length,
+    };
+  }
+
+  _idxSource = data;
+  IDX = {
+    rowByDate,
+    rowIdxByDate,
+    sleepByDate,
+    exByDate,
+    observedRows: obs,
+    observedDates: obsDates,
+    observedIdxByDate: obsIdxByDate,
+    observedDateSet: obsDateSet,
+    bedQ: quartilesTyped(bedVals),
+    wakeQ: quartilesTyped(wakeVals),
+    stageBrackets,
+  };
+  return IDX;
+}
+
+function ensureIndex() {
+  if (!IDX || _idxSource !== D) return buildDataIndex(D);
+  return IDX;
+}
+
+function observedRows() { return ensureIndex().observedRows; }
+function rowOn(date) { return ensureIndex().rowByDate.get(date) || null; }
+
+function rowsUpTo(date, count) {
+  const rows = (D && D.rows) || [];
+  if (!rows.length) return [];
+  const idx = ensureIndex().rowIdxByDate.get(date);
+  if (idx != null) return rows.slice(Math.max(0, idx - count + 1), idx + 1);
+  // Fallback if date not in rows: binary search for last row with r.date <= date
+  let lo = 0; let hi = rows.length - 1; let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (rows[mid].date <= date) { best = mid; lo = mid + 1; }
+    else hi = mid - 1;
+  }
+  return best < 0 ? [] : rows.slice(Math.max(0, best - count + 1), best + 1);
+}
 
 function resolveDateParam() {
   const qs = new URLSearchParams(location.hash.split('?')[1] || '');
@@ -220,7 +389,12 @@ function resolveDateParam() {
 
 function latestWith(field, upToDate) {
   const rows = (D && D.rows) || [];
-  for (let i = rows.length - 1; i >= 0; i--) {
+  let start = rows.length - 1;
+  if (upToDate) {
+    const idx = ensureIndex().rowIdxByDate.get(upToDate);
+    if (idx != null) start = idx;
+  }
+  for (let i = start; i >= 0; i--) {
     const r = rows[i];
     if (upToDate && r.date > upToDate) continue;
     if (r[field] != null) return r;
@@ -229,10 +403,10 @@ function latestWith(field, upToDate) {
 }
 
 function sleepSessionFor(date) {
-  const r = rowOn(date);
+  const idx = ensureIndex();
+  const r = idx.rowByDate.get(date) || null;
   if (r && r.sleep_minutes == null) return null;
-  const list = (D && Array.isArray(D.sleep)) ? D.sleep : [];
-  const main = list.find((s) => s.date === date && s.main !== false);
+  const main = idx.sleepByDate.get(date);
   if (main) {
     return {
       ...main,
@@ -277,7 +451,7 @@ function recoveryBandLabel(band, val) {
 
 function seriesFor(metricIdx, count, endDate = null, offset = 0) {
   const rows = (D && D.rows) || [];
-  const endIdx = endDate ? rows.findIndex((r) => r.date === endDate) : rows.length - 1;
+  const endIdx = endDate ? (ensureIndex().rowIdxByDate.get(endDate) ?? -1) : rows.length - 1;
   const stop = (endIdx >= 0 ? endIdx : rows.length - 1) - offset;
   const slice = count > 0 ? rows.slice(Math.max(0, stop - count + 1), Math.max(0, stop + 1)) : rows.slice(0, stop + 1);
   const keyMap = ['recovery', 'sleep_minutes', 'steps', 'strain', 'hrv'];
@@ -505,12 +679,9 @@ document.addEventListener('click', (event) => {
   window.addEventListener('scroll', position, true);
 });
 
-function mountCalendarPopover(hostEl, triggerBtn, { selectedDate, availableDates, latestDate, onSelect }) {
-  if (!hostEl || !triggerBtn || !availableDates.length) return;
-  const availSet = new Set(availableDates);
-  const sorted = [...availSet].sort();
-  const minYM = sorted[0].slice(0, 7);
-  const maxYM = sorted[sorted.length - 1].slice(0, 7);
+function mountCalendarPopover(hostEl, triggerBtn, { selectedDate, availableDates, availableSet = null, sortedDates = null, latestDate, onSelect }) {
+  const hasAny = (sortedDates && sortedDates.length) || (availableDates && availableDates.length);
+  if (!hostEl || !triggerBtn || !hasAny) return;
   const pop = document.createElement('div');
   pop.className = 'ui-pop cal-pop';
   pop.setAttribute('role', 'dialog');
@@ -518,10 +689,29 @@ function mountCalendarPopover(hostEl, triggerBtn, { selectedDate, availableDates
   pop.hidden = true;
   hostEl.appendChild(pop);
 
+  // Lazy initialization on first popover open (avoids sorting 3,650 dates on every page mount)
+  let availSet = null;
+  let sorted = null;
+  let minYM = '';
+  let maxYM = '';
+  const ensureCalendarData = () => {
+    if (sorted) return;
+    if (availableSet && sortedDates) {
+      availSet = availableSet;
+      sorted = sortedDates;
+    } else {
+      availSet = new Set(availableDates);
+      sorted = [...availSet].sort();
+    }
+    minYM = sorted[0].slice(0, 7);
+    maxYM = sorted[sorted.length - 1].slice(0, 7);
+  };
+
   let viewY = dd(selectedDate).getUTCFullYear();
   let viewM = dd(selectedDate).getUTCMonth();
 
   const draw = () => {
+    ensureCalendarData();
     const ym = `${viewY}-${String(viewM + 1).padStart(2, '0')}`;
     const firstDow = (new Date(Date.UTC(viewY, viewM, 1)).getUTCDay() + 6) % 7;
     const daysInMonth = new Date(Date.UTC(viewY, viewM + 1, 0)).getUTCDate();
@@ -636,8 +826,10 @@ function mountTimePopover(hostEl, btnEl, inputEl, { onPick }) {
 }
 
 function datePickerHtml(baseRoute, date, latestDate, obs) {
-  const dates = obs.map((r) => r.date);
-  const idx = dates.indexOf(date);
+  const index = ensureIndex();
+  const useIndex = obs === index.observedRows;
+  const dates = useIndex ? index.observedDates : obs.map((r) => r.date);
+  const idx = useIndex ? (index.observedIdxByDate.get(date) ?? -1) : dates.indexOf(date);
   const prev = idx > 0 ? dates[idx - 1] : null;
   const next = idx >= 0 && idx < dates.length - 1 ? dates[idx + 1] : null;
   const hrefFor = (d) => (d === latestDate ? `#/${baseRoute}` : `#/${baseRoute}?day=${d}`);
@@ -655,9 +847,13 @@ function bindDatePicker(baseRoute, date, latestDate, obs) {
   const host = $('#daypick');
   const btn = $('#dayJumpBtn');
   if (host && btn && obs.length) {
+    const index = ensureIndex();
+    const useIndex = obs === index.observedRows;
     mountCalendarPopover(host, btn, {
       selectedDate: date,
-      availableDates: obs.map((r) => r.date),
+      availableDates: useIndex ? index.observedDates : obs.map((r) => r.date),
+      availableSet: useIndex ? index.observedDateSet : null,
+      sortedDates: useIndex ? index.observedDates : null,
       latestDate,
       onSelect: (picked) => { location.hash = picked === latestDate ? `#/${baseRoute}` : `#/${baseRoute}?day=${picked}`; },
     });
@@ -687,7 +883,7 @@ function bindRangeSeg() {
 // ---------------- Shared Poolside Rich Components ----------------
 function vitalsCardHtml(row, date) {
   const hmData = row.health_monitor;
-  const rows7 = (D.rows || []).filter((r) => r.date <= date).slice(-7);
+  const rows7 = rowsUpTo(date, 7);
   const vitalsList = (hmData && Array.isArray(hmData.vitals) && hmData.vitals.length) ? hmData.vitals : [
     { key: 'hrv', label: 'HRV', unit: 'ms', value: row.hrv, low: null, high: null, status: row.hrv != null ? 'in_range' : 'missing', pos: 0.5 },
     { key: 'resting_hr', label: 'Resting HR', unit: 'bpm', value: row.resting_hr, low: null, high: null, status: row.resting_hr != null ? 'in_range' : 'missing', pos: 0.5 },
@@ -725,11 +921,17 @@ function vitalsCardHtml(row, date) {
 function throughDayPlotHtml(id, height, date, intradayDay, sleepObj, workouts) {
   const samples = intradayDay && (Array.isArray(intradayDay.avg) ? intradayDay.avg : Array.isArray(intradayDay.hr) ? intradayDay.hr : null);
   const pts = [];
+  let minV = Infinity;
+  let maxV = -Infinity;
   if (samples) {
     for (let m = 0; m < samples.length; m++) {
       const s = samples[m];
       const v = s == null ? null : (typeof s === 'number' ? s : s.avg);
-      if (v != null && Number.isFinite(v)) pts.push({ m, v });
+      if (v != null && Number.isFinite(v)) {
+        pts.push({ m, v });
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
     }
   }
   if (pts.length < 4) {
@@ -739,10 +941,8 @@ function throughDayPlotHtml(id, height, date, intradayDay, sleepObj, workouts) {
     </div>`;
   }
   let maxMin = Math.max(pts[pts.length - 1].m, 60);
-  const byMin = new Map(pts.map((p) => [p.m, p.v]));
-  const mins = pts.map((p) => p.m);
-  const loV = Math.max(35, Math.floor((Math.min(...pts.map((p) => p.v)) - 6) / 10) * 10);
-  const hiV = Math.min(210, Math.ceil((Math.max(...pts.map((p) => p.v)) + 8) / 10) * 10);
+  const loV = Math.max(35, Math.floor((minV - 6) / 10) * 10);
+  const hiV = Math.min(210, Math.ceil((maxV + 8) / 10) * 10);
   const spanV = Math.max(40, hiV - loV);
 
   // Sleep window on this calendar date (minutes 0..1440)
@@ -762,148 +962,222 @@ function throughDayPlotHtml(id, height, date, intradayDay, sleepObj, workouts) {
   }).filter(Boolean).sort((a, b) => a.start - b.start);
 
   for (const wk of dayWks) maxMin = Math.max(maxMin, wk.end);
-  return PS.plot(id, height, ({ c, w, h, ln, rect, tx, area, pin, bounds, read, isMob }, i) => {
-    const b = h - 24;
-    const l = 6;
-    const r = w - 34;
-    const X = (m) => l + (r - l) * (m / maxMin);
-    const Y = (v) => b - clamp((v - loV) / spanV, 0, 1) * (b - 30);
-    const cur = pts[clamp(i, 0, pts.length - 1)];
-    bounds(l, r, (px) => {
-      const targetMin = clamp((px - l) / Math.max(1, r - l), 0, 1) * maxMin;
-      let best = 0; let bestD = Infinity;
-      for (let k = 0; k < pts.length; k++) {
-        const d = Math.abs(pts[k].m - targetMin);
-        if (d < bestD) { bestD = d; best = k; }
-      }
-      return best;
-    });
-    read(`${clock12(cur.m)} · ${round(cur.v)} bpm`);
 
-    let lastLabelRightX = l;
-    if (sleepEndMin != null && sleepEndMin > sleepStartMin) {
-      const sx0 = X(sleepStartMin);
-      const sxW = Math.max(20, X(sleepEndMin) - sx0);
-      rect(sx0, 2, sxW, 15, 'sleep', 4);
-      lastLabelRightX = sx0 + sxW;
-      if (sxW >= 42 && !dayWks.some((wk) => X(wk.start) < sx0 + 42 && X(wk.end) >= sx0)) tx('Sleep', sx0 + 7, 10, 'left', 'b', 11);
-      rect(sx0, 24, Math.max(10, X(sleepEndMin) - sx0), b - 24, 'light');
-    }
-    c.font = '500 11px "Avenir Next","Instrument Sans",system-ui,sans-serif';
-    dayWks.forEach((wk, j) => {
-      const x0 = X(wk.start);
-      const edge = Math.max(x0 + 4, X(wk.end));
-      rect(x0, 2, edge - x0, 15, 'c', 4);
-      const start = edge + 6;
-      const next = dayWks[j + 1];
-      const limit = next ? X(next.start) - 6 : r - 4;
-      const label = wk.name.length > 12 ? wk.name.slice(0, 11) + '…' : wk.name;
-      const end = start + c.measureText(label).width;
-      if (start >= lastLabelRightX + 6 && end <= limit) {
-        tx(label, start, 10, 'left', 'c', 11);
-        lastLabelRightX = Math.max(end, start + 40);
+  // O(1) nearest-sample index lookup table by minute (replaces O(1440) scan on every pointermove)
+  const tableLen = Math.ceil(maxMin) + 1;
+  const nearestIdxByMin = new Int16Array(tableLen);
+  let pIdx = 0;
+  for (let m = 0; m < tableLen; m++) {
+    while (pIdx + 1 < pts.length && Math.abs(pts[pIdx + 1].m - m) <= Math.abs(pts[pIdx].m - m)) pIdx++;
+    nearestIdxByMin[m] = pIdx;
+  }
+
+  return PS.plot(id, height, {
+    base({ c, w, h, ln, rect, tx, area, bounds, isMob }) {
+      const b = h - 24;
+      const l = 6;
+      const r = w - 34;
+      const X = (m) => l + (r - l) * (m / maxMin);
+      const Y = (v) => b - clamp((v - loV) / spanV, 0, 1) * (b - 30);
+      bounds(l, r, (px) => {
+        const targetMin = clamp((px - l) / Math.max(1, r - l), 0, 1) * maxMin;
+        return nearestIdxByMin[clamp(round(targetMin), 0, tableLen - 1)];
+      });
+
+      let lastLabelRightX = l;
+      if (sleepEndMin != null && sleepEndMin > sleepStartMin) {
+        const sx0 = X(sleepStartMin);
+        const sxW = Math.max(20, X(sleepEndMin) - sx0);
+        rect(sx0, 2, sxW, 15, 'sleep', 4);
+        lastLabelRightX = sx0 + sxW;
+        if (sxW >= 42 && !dayWks.some((wk) => X(wk.start) < sx0 + 42 && X(wk.end) >= sx0)) tx('Sleep', sx0 + 7, 10, 'left', 'b', 11);
+        rect(sx0, 24, Math.max(10, X(sleepEndMin) - sx0), b - 24, 'light');
       }
-    });
-    for (const v of [loV, round((loV + hiV) / 2), hiV]) {
-      ln([[l, Y(v)], [r, Y(v)]], 'hair', 1, [3, 4]);
-      tx(v, w, Y(v), 'right');
-    }
-    // Preserve real gaps (> 12 min missing)
-    const segPts = [];
-    let prevM = null;
-    for (const p of pts) {
-      if (prevM != null && p.m - prevM > 12) segPts.push(null);
-      segPts.push([X(p.m), Y(p.v)]);
-      prevM = p.m;
-    }
-    area(segPts, b, 'd');
-    ln(segPts, 'd', isMob ? 1.45 : 1.75);
-    pin(X(cur.m), Y(cur.v), 'd', 21, b);
-    const stdTicks = [0, 360, 720, 1080, 1380].filter((m) => m <= maxMin && X(maxMin) - X(m) >= 68);
-    const ticks = [...stdTicks, maxMin];
-    ticks.forEach((m, idx) => {
-      const lbl = m === maxMin && maxMin < 1380 && (maxMin % 60 !== 0)
-        ? clock12(m)
-        : (m === 1439 ? '11:59 pm' : clock12(m).replace(':00 ', ' '));
-      tx(lbl, X(m), h - 7, idx === 0 ? 'left' : idx === ticks.length - 1 ? 'right' : 'center');
-    });
+      c.font = '500 11px "Avenir Next","Instrument Sans",system-ui,sans-serif';
+      dayWks.forEach((wk, j) => {
+        const x0 = X(wk.start);
+        const edge = Math.max(x0 + 4, X(wk.end));
+        rect(x0, 2, edge - x0, 15, 'c', 4);
+        const start = edge + 6;
+        const next = dayWks[j + 1];
+        const limit = next ? X(next.start) - 6 : r - 4;
+        const label = wk.name.length > 12 ? wk.name.slice(0, 11) + '…' : wk.name;
+        const end = start + c.measureText(label).width;
+        if (start >= lastLabelRightX + 6 && end <= limit) {
+          tx(label, start, 10, 'left', 'c', 11);
+          lastLabelRightX = Math.max(end, start + 40);
+        }
+      });
+      for (const v of [loV, round((loV + hiV) / 2), hiV]) {
+        ln([[l, Y(v)], [r, Y(v)]], 'hair', 1, [3, 4]);
+        tx(v, w, Y(v), 'right');
+      }
+      // Preserve real gaps (> 12 min missing)
+      const segPts = [];
+      let prevM = null;
+      for (let k = 0; k < pts.length; k++) {
+        const p = pts[k];
+        if (prevM != null && p.m - prevM > 12) segPts.push(null);
+        segPts.push([X(p.m), Y(p.v)]);
+        prevM = p.m;
+      }
+      area(segPts, b, 'd');
+      ln(segPts, 'd', isMob ? 1.45 : 1.75);
+      const stdTicks = [0, 360, 720, 1080, 1380].filter((m) => m <= maxMin && X(maxMin) - X(m) >= 68);
+      const ticks = [...stdTicks, maxMin];
+      ticks.forEach((m, idx) => {
+        const lbl = m === maxMin && maxMin < 1380 && (maxMin % 60 !== 0)
+          ? clock12(m)
+          : (m === 1439 ? '11:59 pm' : clock12(m).replace(':00 ', ' '));
+        tx(lbl, X(m), h - 7, idx === 0 ? 'left' : idx === ticks.length - 1 ? 'right' : 'center');
+      });
+      return { X, Y, b };
+    },
+    overlay({ pin, read }, i, st) {
+      const cur = pts[clamp(i, 0, pts.length - 1)];
+      read(`${clock12(cur.m)} · ${round(cur.v)} bpm`);
+      pin(st.X(cur.m), st.Y(cur.v), 'd', 21, st.b);
+    },
   }, { max: pts.length - 1, initial: pts.length - 1, label: 'Heart rate through the day' });
 }
 
 function trendPlotHtml(k, rows, height, id = 'Trend', { dual = false, lagged = null, onClickDate = null, linkIds = null } = {}) {
   const fields = ['recovery', 'sleep_minutes', 'steps', 'strain', 'hrv'];
   const cols = ['a', 'b', 'c', 'c', 'a'];
-  const aArr = lagged ? lagged.map((d) => ({ xDate: d.xDate, date: d.date, v: d.x })) : rows.map((r) => ({ date: r.date, v: r[fields[k]] }));
-  const bArr = lagged ? lagged.map((d) => ({ date: d.date, v: d.y })) : (dual ? rows.map((r) => ({ date: r.date, v: r.strain })) : null);
+  const field = fields[k];
+  const m = lagged ? lagged.length : rows.length;
+  const aArr = new Array(m);
+  const bArr = (lagged || dual) ? new Array(m) : null;
+  let validCount = 0;
+  let maxA = -Infinity;
+  let hasUnder240 = false;
+  for (let j = 0; j < m; j++) {
+    if (lagged) {
+      const d = lagged[j];
+      const v = d.x;
+      aArr[j] = { xDate: d.xDate, date: d.date, v };
+      bArr[j] = { date: d.date, v: d.y };
+      if (v != null) {
+        validCount++;
+        if (v > maxA) maxA = v;
+        if (v < 240) hasUnder240 = true;
+      }
+    } else {
+      const r = rows[j];
+      const v = r[field];
+      aArr[j] = { date: r.date, v };
+      if (bArr) bArr[j] = { date: r.date, v: r.strain };
+      if (v != null) {
+        validCount++;
+        if (v > maxA) maxA = v;
+        if (v < 240) hasUnder240 = true;
+      }
+    }
+  }
   const K = lagged ? 0 : 3;
-  const m = aArr.length;
-  const validA = aArr.filter((d) => d.v != null);
-  if (!m || !validA.length) return `<div class="empty-state" style="padding:32px 0">No readings in this window.</div>`;
+  if (!m || !validCount) return `<div class="empty-state" style="padding:32px 0">No readings in this window.</div>`;
 
-  const hiMap = [100, Math.max(720, Math.ceil(Math.max(...validA.map((d) => d.v)) / 240) * 240), Math.max(12000, Math.ceil(Math.max(...validA.map((d) => d.v)) / 2000) * 2000), 21, Math.max(90, Math.ceil(Math.max(...validA.map((d) => d.v)) / 10) * 10)];
-  const loMap = [0, validA.some((d) => d.v < 240) ? 0 : 240, 0, 0, 20];
+  const hiMap = [100, Math.max(720, Math.ceil(maxA / 240) * 240), Math.max(12000, Math.ceil(maxA / 2000) * 2000), 21, Math.max(90, Math.ceil(maxA / 10) * 10)];
+  const loMap = [0, hasUnder240 ? 0 : 240, 0, 0, 20];
   const isLong = m >= 90 && !dual;
 
-  return PS.plot(id, height, ({ w, h, ln, bar, area, tx, read, bounds, pin, circle }, i) => {
-    const left = dual ? 34 : 6;
-    const right = w - (k === 1 ? 44 : 38);
-    const bottom = h - 25;
-    const top = 13;
-    const X = (j) => (m === 1 ? (left + right) / 2 : (k === 2 && !dual && !isLong ? left + (right - left) * (j + 0.5) / m : left + (right - left) * j / (m - 1)));
-    const Y = (v, s = k) => {
-      if (v == null) return NaN;
-      return bottom - clamp((v - loMap[s]) / Math.max(1, hiMap[s] - loMap[s]), 0, 1) * (bottom - top);
-    };
-    const tickFmt = (v, s) => (s === 3 ? v : s === 1 ? `${round(v / 60)}h` : s === 2 && v ? `${(v / 1000).toFixed(v % 1000 ? 1 : 0)}k` : round(v));
-    const idx = clamp(i, 0, m - 1);
-    bounds(X(0), X(m - 1));
-    const curA = aArr[idx];
-    const curB = bArr ? bArr[idx] : null;
-    read(lagged
-      ? `${curA.xDate && curA.xDate !== curA.date ? `${dShort(curA.xDate)} → ${dShort(curA.date)}` : dShort(curA.date)} · ${displayMetric(curA.v, k)} → ${displayMetric(curB.v, K)}`
-      : `${dShort(curA.date)} · ${displayMetric(curA.v, k)}${dual && curB ? ` / ${displayMetric(curB.v, K)}` : ''}`);
-
-    for (let j = 0; j <= 2; j++) {
-      const y = bottom - (bottom - top) * j / 2;
-      ln([[left, y], [right, y]], 'hair', 1, [3, 4]);
-      tx(tickFmt(loMap[k] + j * (hiMap[k] - loMap[k]) / 2, k), w, y, 'right', cols[k]);
-      if (dual) tx(tickFmt(loMap[K] + j * (hiMap[K] - loMap[K]) / 2, K), 0, y, 'left', cols[K]);
-    }
-    const pts = aArr.map((d, j) => (d.v != null ? [X(j), Y(d.v)] : null));
-    const color = cols[k];
-
-    if (isLong) {
-      ln(pts, 'faint', 1.25);
-      // Calendar-month step average segments (Pulse 6M / Poolside Rich style)
-      const stepPts = [];
-      for (let j = 0; j < m;) {
-        const ym = aArr[j].date.slice(0, 7);
-        let end = j + 1;
-        while (end < m && aArr[end].date.slice(0, 7) === ym) end++;
-        const avgM = mean(aArr.slice(j, end).map((d) => d.v));
-        if (avgM != null) {
-          const y = Y(avgM);
-          stepPts.push([X(j), y], [X(end - 1), y]);
-        }
-        j = end;
+  // Hoist 120-month calendar aggregates once outside draw()
+  let monthlySegs = null;
+  if (isLong) {
+    monthlySegs = [];
+    for (let j = 0; j < m;) {
+      const ym = aArr[j].date.slice(0, 7);
+      let end = j + 1;
+      let total = 0;
+      let cnt = 0;
+      if (aArr[j].v != null && Number.isFinite(aArr[j].v)) { total += aArr[j].v; cnt++; }
+      while (end < m && aArr[end].date.slice(0, 7) === ym) {
+        const v = aArr[end].v;
+        if (v != null && Number.isFinite(v)) { total += v; cnt++; }
+        end++;
       }
-      area(stepPts, bottom, color);
-      ln(stepPts, color, 2.6);
-    } else if (k === 2 && !dual) {
-      const bw = Math.max(2, (right - left) * 0.66 / Math.max(1, m));
-      pts.forEach((p) => { if (p) bar(p[0] - bw / 2, p[1], bw, bottom - p[1], color); });
-    } else {
-      area(pts, bottom, color);
-      ln(pts, color, 2.1);
+      if (cnt > 0) monthlySegs.push([j, end - 1, total / cnt]);
+      j = end;
     }
-    if (dual && bArr) {
-      const bPts = bArr.map((d, j) => (d.v != null ? [X(j), Y(d.v, K)] : null));
-      ln(bPts, cols[K], m > 60 ? 1.3 : 2);
-      if (curB && curB.v != null) circle(X(idx), Y(curB.v, K), 4, cols[K]);
-    }
-    pin(X(idx), curA.v != null ? Y(curA.v) : NaN, color, 5, bottom);
-    const xIdxs = m === 1 ? [0] : [0, Math.floor(m / 2), m - 1];
-    xIdxs.forEach((j, s) => tx(dShort(aArr[j].date), s === 0 ? left : s === xIdxs.length - 1 ? right : (left + right) / 2, h - 8, s === 0 ? 'left' : s === xIdxs.length - 1 ? 'right' : 'center'));
+  }
+
+  const color = cols[k];
+  const tickFmt = (v, s) => (s === 3 ? v : s === 1 ? `${round(v / 60)}h` : s === 2 && v ? `${(v / 1000).toFixed(v % 1000 ? 1 : 0)}k` : round(v));
+
+  return PS.plot(id, height, {
+    base({ w, h, ln, bar, area, tx, bounds }) {
+      const left = dual ? 34 : 6;
+      const right = w - (k === 1 ? 44 : 38);
+      const bottom = h - 25;
+      const top = 13;
+      const spanX = right - left;
+      const spanY = bottom - top;
+      const isBarMode = k === 2 && !dual && !isLong;
+      const X = (j) => (m === 1 ? (left + right) / 2 : (isBarMode ? left + spanX * (j + 0.5) / m : left + spanX * j / (m - 1)));
+      const Y = (v, s = k) => {
+        if (v == null) return NaN;
+        return bottom - clamp((v - loMap[s]) / Math.max(1, hiMap[s] - loMap[s]), 0, 1) * spanY;
+      };
+      bounds(X(0), X(m - 1));
+
+      for (let j = 0; j <= 2; j++) {
+        const y = bottom - spanY * j / 2;
+        ln([[left, y], [right, y]], 'hair', 1, [3, 4]);
+        tx(tickFmt(loMap[k] + j * (hiMap[k] - loMap[k]) / 2, k), w, y, 'right', cols[k]);
+        if (dual) tx(tickFmt(loMap[K] + j * (hiMap[K] - loMap[K]) / 2, K), 0, y, 'left', cols[K]);
+      }
+
+      const pts = new Array(m);
+      for (let j = 0; j < m; j++) {
+        const v = aArr[j].v;
+        pts[j] = v != null ? [X(j), Y(v)] : null;
+      }
+
+      if (isLong) {
+        ln(pts, 'faint', 1.25);
+        const stepPts = new Array(monthlySegs.length * 2);
+        for (let s = 0; s < monthlySegs.length; s++) {
+          const seg = monthlySegs[s];
+          const y = Y(seg[2]);
+          stepPts[s * 2] = [X(seg[0]), y];
+          stepPts[s * 2 + 1] = [X(seg[1]), y];
+        }
+        area(stepPts, bottom, color);
+        ln(stepPts, color, 2.6);
+      } else if (k === 2 && !dual) {
+        const bw = Math.max(2, spanX * 0.66 / Math.max(1, m));
+        for (let j = 0; j < m; j++) {
+          const p = pts[j];
+          if (p) bar(p[0] - bw / 2, p[1], bw, bottom - p[1], color);
+        }
+      } else {
+        area(pts, bottom, color);
+        ln(pts, color, 2.1);
+      }
+
+      if (dual && bArr) {
+        const bPts = new Array(m);
+        for (let j = 0; j < m; j++) {
+          const v = bArr[j].v;
+          bPts[j] = v != null ? [X(j), Y(v, K)] : null;
+        }
+        ln(bPts, cols[K], m > 60 ? 1.3 : 2);
+      }
+
+      const xIdxs = m === 1 ? [0] : [0, Math.floor(m / 2), m - 1];
+      xIdxs.forEach((j, s) => tx(dShort(aArr[j].date), s === 0 ? left : s === xIdxs.length - 1 ? right : (left + right) / 2, h - 8, s === 0 ? 'left' : s === xIdxs.length - 1 ? 'right' : 'center'));
+      return { X, Y, bottom };
+    },
+    overlay({ read, pin, circle }, i, st) {
+      const idx = clamp(i, 0, m - 1);
+      const curA = aArr[idx];
+      const curB = bArr ? bArr[idx] : null;
+      read(lagged
+        ? `${curA.xDate && curA.xDate !== curA.date ? `${dShort(curA.xDate)} → ${dShort(curA.date)}` : dShort(curA.date)} · ${displayMetric(curA.v, k)} → ${displayMetric(curB.v, K)}`
+        : `${dShort(curA.date)} · ${displayMetric(curA.v, k)}${dual && curB ? ` / ${displayMetric(curB.v, K)}` : ''}`);
+      if (dual && curB && curB.v != null) circle(st.X(idx), st.Y(curB.v, K), 4, cols[K]);
+      pin(st.X(idx), curA.v != null ? st.Y(curA.v) : NaN, color, 5, st.bottom);
+    },
   }, {
     max: Math.max(0, m - 1),
     initial: Math.max(0, m - 1),
@@ -970,7 +1244,7 @@ function pageToday() {
     }
   }
 
-  const dayWks = (D.exercises || []).filter((ex) => ex.date === date);
+  const dayWks = ensureIndex().exByDate.get(date) || [];
   const wkName = dayWks.length === 1 ? dayWks[0].name || dayWks[0].type || 'Workout' : plural(dayWks.length, 'workout');
   const wkMinutes = dayWks.reduce((total, wk) => total + (+wk.duration_min || 0), 0);
   const wkFoot = dayWks.length
@@ -1052,16 +1326,7 @@ function pageToday() {
 
 // ---------------- VIEW 2 & 3: SLEEP & SLEEP STAGES (#/sleep, #/sleep-stages) ----------------
 function personalStageBrackets() {
-  const rows = (D && D.rows) || [];
-  const staged = rows.filter((r) => r.sleep_deep != null && r.sleep_rem != null && r.sleep_light != null && !(r.tag && r.tag.sick)).slice(-30);
-  if (staged.length < 4) return null;
-  return {
-    wake: [pctVal(staged.map((r) => r.sleep_wake || 0), 0.25), pctVal(staged.map((r) => r.sleep_wake || 0), 0.75)],
-    rem: [pctVal(staged.map((r) => r.sleep_rem), 0.25), pctVal(staged.map((r) => r.sleep_rem), 0.75)],
-    light: [pctVal(staged.map((r) => r.sleep_light), 0.25), pctVal(staged.map((r) => r.sleep_light), 0.75)],
-    deep: [pctVal(staged.map((r) => r.sleep_deep), 0.25), pctVal(staged.map((r) => r.sleep_deep), 0.75)],
-    n: staged.length,
-  };
+  return ensureIndex().stageBrackets;
 }
 
 function stageBreakdownCardHtml(sleepObj, wide = false) {
@@ -1129,7 +1394,7 @@ function pageSleep(stagesOnly = false) {
   const dayHref = (r) => (isLatest ? `#/${r}` : `#/${r}?day=${date}`);
 
   if (stagesOnly) {
-    const last7 = (D.rows || []).filter((r) => r.date <= date).slice(-7);
+    const last7 = rowsUpTo(date, 7);
     $('#view').innerHTML = `
       <div class="page-title">
         <div class="page-title-left"><h1>Sleep stages</h1></div>
@@ -1270,90 +1535,116 @@ function buildSleepCompositeHtml(sleepObj, intradayDay, prevIntradayDay = null) 
   };
 
   const hrVals = [];
+  let hrMin = Infinity;
+  let hrMax = -Infinity;
   for (let m = 0; m < totalMin; m++) {
     const v = hrAt(m);
-    if (v != null && Number.isFinite(v)) hrVals.push(v);
+    if (v != null && Number.isFinite(v)) {
+      hrVals.push(v);
+      if (v < hrMin) hrMin = v;
+      if (v > hrMax) hrMax = v;
+    }
   }
-  const hrLo = hrVals.length ? Math.floor((Math.min(...hrVals) - 4) / 5) * 5 : 48;
-  const hrHi = hrVals.length ? Math.ceil((Math.max(...hrVals) + 4) / 5) * 5 : 80;
+  const hrLo = hrVals.length ? Math.floor((hrMin - 4) / 5) * 5 : 48;
+  const hrHi = hrVals.length ? Math.ceil((hrMax + 4) / 5) * 5 : 80;
 
   if (!blocks.length && hrVals.length < 4) {
     return '<div class="empty-state" style="padding:32px 0">Stage timing and overnight heart rate unavailable for this night.</div>';
   }
 
+  // Pre-sample 2-min HR trace once outside draw
+  const hrTrace = [];
+  if (hrVals.length >= 4) {
+    for (let m = 0; m <= totalMin; m += 2) {
+      hrTrace.push([m, hrAt(m)]);
+    }
+  }
+
   // HR-only honest overnight view when stage epochs are absent
   if (!blocks.length) {
-    return PS.plot('Overnight', 190, ({ w, h, ln, tx, area, pin, read, bounds }, i) => {
-      const l = 36;
-      const r = w - 8;
-      const b = h - 24;
-      const t = 14;
-      const X = (m) => l + (r - l) * clamp(m / totalMin, 0, 1);
-      const P = (v) => t + (hrHi - v) * (b - t) / Math.max(10, hrHi - hrLo);
-      const mCur = clamp(i, 0, totalMin);
-      const bpmCur = hrAt(mCur);
-      bounds(l, r);
-      read(`${clock12(bedRelMin + mCur)} · ${bpmCur != null ? `${round(bpmCur)} bpm` : '—'}`);
-      for (const v of [hrLo, round((hrLo + hrHi) / 2), hrHi]) {
-        ln([[l, P(v)], [r, P(v)]], 'hair', 1, [3, 4]);
-        tx(v, 0, P(v));
-      }
-      const pts = [];
-      for (let m = 0; m <= totalMin; m += 2) {
-        const v = hrAt(m);
-        pts.push(v != null ? [X(m), P(v)] : null);
-      }
-      area(pts, b, 'd');
-      ln(pts, 'd', 1.6);
-      pin(X(mCur), bpmCur != null ? P(bpmCur) : NaN, 'd', t, b);
-      [0, round(totalMin / 3), round(totalMin * 2 / 3), totalMin].forEach((m, k) => {
-        tx(clock12(bedRelMin + m), X(m), h - 8, k === 0 ? 'left' : k === 3 ? 'right' : 'center');
-      });
+    return PS.plot('Overnight', 190, {
+      base({ w, h, ln, tx, area, bounds }) {
+        const l = 36;
+        const r = w - 8;
+        const b = h - 24;
+        const t = 14;
+        const X = (m) => l + (r - l) * clamp(m / totalMin, 0, 1);
+        const P = (v) => t + (hrHi - v) * (b - t) / Math.max(10, hrHi - hrLo);
+        bounds(l, r);
+        for (const v of [hrLo, round((hrLo + hrHi) / 2), hrHi]) {
+          ln([[l, P(v)], [r, P(v)]], 'hair', 1, [3, 4]);
+          tx(v, 0, P(v));
+        }
+        const pts = hrTrace.map(([m, v]) => (v != null ? [X(m), P(v)] : null));
+        area(pts, b, 'd');
+        ln(pts, 'd', 1.6);
+        [0, round(totalMin / 3), round(totalMin * 2 / 3), totalMin].forEach((m, k) => {
+          tx(clock12(bedRelMin + m), X(m), h - 8, k === 0 ? 'left' : k === 3 ? 'right' : 'center');
+        });
+        return { X, P, t, b };
+      },
+      overlay({ pin, read }, i, st) {
+        const mCur = clamp(i, 0, totalMin);
+        const bpmCur = hrAt(mCur);
+        read(`${clock12(bedRelMin + mCur)} · ${bpmCur != null ? `${round(bpmCur)} bpm` : '—'}`);
+        pin(st.X(mCur), bpmCur != null ? st.P(bpmCur) : NaN, 'd', st.t, st.b);
+      },
     }, { max: totalMin, initial: round(totalMin * 0.5), label: 'Overnight heart rate' }) + '<small>Overnight heart rate · stage timestamps unavailable for this night.</small>';
   }
 
+  // Binary search over sorted blocks (O(log B) instead of linear scan)
   const epochStage = (m) => {
-    for (const bl of blocks) if (m >= bl.m0 && m <= bl.m1) return bl.st;
+    let lo = 0;
+    let hi = blocks.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const bl = blocks[mid];
+      if (m < bl.m0) hi = mid - 1;
+      else if (m > bl.m1) lo = mid + 1;
+      else return bl.st;
+    }
     return blocks[blocks.length - 1].st;
   };
 
-  return PS.plot('Overnight', 274, ({ w, h, ln, tx, rect, area, circle, pin, read, bounds }, i) => {
-    const l = 50;
-    const r = w - 8;
-    const X = (m) => l + (r - l) * clamp(m / totalMin, 0, 1);
-    const b = h - 24;
-    const T = hrVals.length >= 4 ? h * 0.38 : 16;
-    const H = (b - T) / 4;
-    const Y = (s) => T + H * (s + 0.5);
-    const P = (v) => 10 + (hrHi - v) * (T - 20) / Math.max(10, hrHi - hrLo);
-    const mCur = clamp(i, 0, totalMin);
-    const stCur = epochStage(mCur);
-    const bpmCur = hrAt(mCur);
-    bounds(l, r);
-    read(`${clock12(bedRelMin + mCur)} · ${stageNames[stCur]}${bpmCur != null ? ` · ${round(bpmCur)} bpm` : ''}`);
+  return PS.plot('Overnight', 274, {
+    base({ w, h, ln, tx, rect, area, bounds }) {
+      const l = 50;
+      const r = w - 8;
+      const X = (m) => l + (r - l) * clamp(m / totalMin, 0, 1);
+      const b = h - 24;
+      const T = hrVals.length >= 4 ? h * 0.38 : 16;
+      const H = (b - T) / 4;
+      const Y = (s) => T + H * (s + 0.5);
+      const P = (v) => 10 + (hrHi - v) * (T - 20) / Math.max(10, hrHi - hrLo);
+      bounds(l, r);
 
-    if (hrVals.length >= 4) {
-      tx('HR', 0, T / 2, 'left', 'd');
-      const pts = [];
-      for (let m = 0; m <= totalMin; m += 2) {
-        const v = hrAt(m);
-        pts.push(v != null ? [X(m), P(v)] : null);
+      if (hrVals.length >= 4) {
+        tx('HR', 0, T / 2, 'left', 'd');
+        const pts = hrTrace.map(([m, v]) => (v != null ? [X(m), P(v)] : null));
+        area(pts, T - 6, 'd');
+        ln(pts, 'd', 1.45);
       }
-      area(pts, T - 6, 'd');
-      ln(pts, 'd', 1.45);
-    }
-    stageNames.forEach((name, s) => { tx(name, 0, Y(s)); ln([[l, Y(s)], [r, Y(s)]], 'hair', 1, [3, 4]); });
-    let lastSt = blocks[0].st;
-    blocks.forEach((bl, idx) => {
-      if (idx > 0) ln([[X(bl.m0), Y(lastSt)], [X(bl.m0), Y(bl.st)]], 'faint', 1.6);
-      rect(X(bl.m0), Y(bl.st) - H * 0.28, Math.max(2, X(bl.m1) - X(bl.m0)), H * 0.56, stc[bl.st], 3);
-      lastSt = bl.st;
-    });
-    pin(X(mCur), Y(stCur), 'ink', 2, b);
-    if (bpmCur != null && hrVals.length >= 4) circle(X(mCur), P(bpmCur), 4, 'd');
-    [0, round(totalMin / 3), round(totalMin * 2 / 3), totalMin].forEach((m, k) => {
-      tx(clock12(bedRelMin + m), X(m), h - 8, k === 0 ? 'left' : k === 3 ? 'right' : 'center');
-    });
+      stageNames.forEach((name, s) => { tx(name, 0, Y(s)); ln([[l, Y(s)], [r, Y(s)]], 'hair', 1, [3, 4]); });
+      let lastSt = blocks[0].st;
+      for (let idx = 0; idx < blocks.length; idx++) {
+        const bl = blocks[idx];
+        if (idx > 0) ln([[X(bl.m0), Y(lastSt)], [X(bl.m0), Y(bl.st)]], 'faint', 1.6);
+        rect(X(bl.m0), Y(bl.st) - H * 0.28, Math.max(2, X(bl.m1) - X(bl.m0)), H * 0.56, stc[bl.st], 3);
+        lastSt = bl.st;
+      }
+      [0, round(totalMin / 3), round(totalMin * 2 / 3), totalMin].forEach((m, k) => {
+        tx(clock12(bedRelMin + m), X(m), h - 8, k === 0 ? 'left' : k === 3 ? 'right' : 'center');
+      });
+      return { X, Y, P, b };
+    },
+    overlay({ circle, pin, read }, i, st) {
+      const mCur = clamp(i, 0, totalMin);
+      const stCur = epochStage(mCur);
+      const bpmCur = hrAt(mCur);
+      read(`${clock12(bedRelMin + mCur)} · ${stageNames[stCur]}${bpmCur != null ? ` · ${round(bpmCur)} bpm` : ''}`);
+      pin(st.X(mCur), st.Y(stCur), 'ink', 2, st.b);
+      if (bpmCur != null && hrVals.length >= 4) circle(st.X(mCur), st.P(bpmCur), 4, 'd');
+    },
   }, { max: totalMin, initial: round(totalMin * 0.65), label: 'Overnight sleep stages and heart rate' });
 }
 
@@ -1368,10 +1659,14 @@ function pageMovement(defaultTab = null) {
   const maxHrStep = Math.max(1000, Math.ceil(Math.max(...hourly) / 500) * 500);
   const strain = row.strain;
   const strainTarget = row.strain_target || { low: 10, high: 14 };
-  const dayWks = (D.exercises || []).filter((ex) => ex.date === date);
-  const latestOtherWk = !dayWks.length && D.exercises && D.exercises.length
-    ? [...D.exercises].reverse().find((ex) => ex.date <= date) || D.exercises.at(-1)
-    : null;
+  const dayWks = ensureIndex().exByDate.get(date) || [];
+  let latestOtherWk = null;
+  if (!dayWks.length && D.exercises && D.exercises.length) {
+    for (let i = D.exercises.length - 1; i >= 0; i--) {
+      if (D.exercises[i].date <= date) { latestOtherWk = D.exercises[i]; break; }
+    }
+    if (!latestOtherWk) latestOtherWk = D.exercises[D.exercises.length - 1];
+  }
   const lastActiveHr = hourly.reduce((acc, v, idx) => (v > 0 ? idx : acc), -1);
   const initStepHr = lastActiveHr >= 0 ? lastActiveHr : 12;
   const isMob = window.innerWidth <= 760;
@@ -1669,12 +1964,9 @@ function pageTrends(isHistory = false) {
 function pageYourNights() {
   const n = UI.nightsSpan;
   const rows = (D.rows || []).slice(-n);
-  const bedAll = (D.rows || []).map((r) => r.bed_clock).filter((v) => v != null);
-  const wakeAll = (D.rows || []).map((r) => r.wake_clock).filter((v) => v != null);
-  const u = pctVal(bedAll, 0.25);
-  const v = pctVal(bedAll, 0.75);
-  const l = pctVal(wakeAll, 0.25);
-  const r = pctVal(wakeAll, 0.75);
+  const index = ensureIndex();
+  const [u, v] = index.bedQ;
+  const [l, r] = index.wakeQ;
 
   // Convert bed_clock/wake_clock (minutes from noon, midnight = 720) to offset from midnight
   const toMid = (c) => (c == null ? null : c - 720);
@@ -1692,66 +1984,92 @@ function pageYourNights() {
     return { date: row.date, start, end, asleep: row.sleep_minutes, nap: row.nap_minutes || 0, blocks };
   });
 
-  const validNights = nightsData.filter((x) => x.start != null && x.end != null);
-  const minT = Math.floor(Math.min(-180, ...validNights.map((x) => x.start)) / 60) * 60;
-  const maxT = Math.ceil(Math.max(720, ...validNights.map((x) => x.end)) / 60) * 60;
+  let minStart = -180;
+  let maxEnd = 720;
+  for (let i = 0; i < nightsData.length; i++) {
+    const x = nightsData[i];
+    if (x.start != null && x.end != null) {
+      if (x.start < minStart) minStart = x.start;
+      if (x.end > maxEnd) maxEnd = x.end;
+    }
+  }
+  const minT = Math.floor(minStart / 60) * 60;
+  const maxT = Math.ceil(maxEnd / 60) * 60;
   const spanT = Math.max(480, maxT - minT);
   const stc = ['c', 'a', 'sky', 'b'];
 
-  const capsuleChart = nightsData.length ? PS.plot('Nights', 332, ({ c, w, h, ln, rect, tx, bounds, read }, i) => {
-    const top = 16;
-    const b = h - 72;
-    const X = (j) => 44 + (w - 48) * (j + 0.5) / Math.max(1, nightsData.length);
-    const Y = (t) => top + (b - top) * clamp((t - minT) / spanT, 0, 1);
-    const d = Math.min(28, Math.max(8, (w - 48) / Math.max(1, nightsData.length) * 0.6));
-    const idx = clamp(i, 0, nightsData.length - 1);
-    const cur = nightsData[idx];
-    bounds(X(0), X(Math.max(0, nightsData.length - 1)));
-    read(cur.start != null
-      ? `${dShort(cur.date)} · ${clock12(cur.start)} to ${clock12(cur.end)} · ${hm(cur.asleep)}${cur.nap ? ` · +${cur.nap}m nap` : ''}`
-      : `${dShort(cur.date)} · No sleep tracked${cur.nap ? ` · +${cur.nap}m nap` : ''}`);
-
-    const tickLabels = { [-180]: '9pm', 0: '12am', 180: '3am', 360: '6am', 540: '9am', 720: '12pm' };
-    for (const t of [-180, 0, 180, 360, 540, 720]) {
-      if (t < minT || t > maxT) continue;
-      tx(tickLabels[t], 0, Y(t));
-      ln([[42, Y(t)], [w, Y(t)]], 'hair', 1, [3, 4]);
+  const drawCapsule = (c, rect, x, y0, ch, d, blocks) => {
+    rect(x - d / 2, y0, d, ch, 'sky', d / 2);
+    if (blocks.length) {
+      c.save();
+      c.beginPath();
+      if (c.roundRect) c.roundRect(x - d / 2, y0, d, ch, d / 2);
+      else c.rect(x - d / 2, y0, d, ch);
+      c.clip();
+      let offsetY = 0;
+      for (const [st, frac] of blocks) {
+        const bh = ch * frac;
+        rect(x - d / 2, y0 + offsetY, d, bh + 0.5, stc[st]);
+        offsetY += bh;
+      }
+      c.restore();
     }
-    if (u != null && v != null) rect(42, Y(toMid(u)), w - 42, Math.max(4, Y(toMid(v)) - Y(toMid(u))), 'sleep', 3);
-    if (l != null && r != null) rect(42, Y(toMid(l)), w - 42, Math.max(4, Y(toMid(r)) - Y(toMid(l))), 'sleep', 3);
-    tx('Naps', 0, b + 32);
-    ln([[42, b + 32], [w, b + 32]], 'hair');
+  };
 
-    ln(nightsData.map((a, j) => (a.start != null ? [X(j), Y(a.start)] : null)), 'mut', 1.3);
-    ln(nightsData.map((a, j) => (a.end != null ? [X(j), Y(a.end)] : null)), 'mut', 1.3);
+  const capsuleChart = nightsData.length ? PS.plot('Nights', 332, {
+    base({ c, w, h, ln, rect, tx, bounds }) {
+      const top = 16;
+      const b = h - 72;
+      const X = (j) => 44 + (w - 48) * (j + 0.5) / Math.max(1, nightsData.length);
+      const Y = (t) => top + (b - top) * clamp((t - minT) / spanT, 0, 1);
+      const d = Math.min(28, Math.max(8, (w - 48) / Math.max(1, nightsData.length) * 0.6));
+      bounds(X(0), X(Math.max(0, nightsData.length - 1)));
 
-    nightsData.forEach((a, j) => {
-      const x = X(j);
-      if (a.start != null && a.end != null) {
-        const y0 = Y(a.start);
-        const ch = Math.max(12, Y(a.end) - y0);
-        if (idx === j) rect(x - d / 2 - 3, y0 - 3, d + 6, ch + 6, 'ink', d / 2 + 3);
-        rect(x - d / 2, y0, d, ch, 'sky', d / 2);
-        if (a.blocks.length) {
-          c.save();
-          c.beginPath();
-          if (c.roundRect) c.roundRect(x - d / 2, y0, d, ch, d / 2);
-          else c.rect(x - d / 2, y0, d, ch);
-          c.clip();
-          let offsetY = 0;
-          for (const [st, frac] of a.blocks) {
-            const bh = ch * frac;
-            rect(x - d / 2, y0 + offsetY, d, bh + 0.5, stc[st]);
-            offsetY += bh;
-          }
-          c.restore();
+      const tickLabels = { [-180]: '9pm', 0: '12am', 180: '3am', 360: '6am', 540: '9am', 720: '12pm' };
+      for (const t of [-180, 0, 180, 360, 540, 720]) {
+        if (t < minT || t > maxT) continue;
+        tx(tickLabels[t], 0, Y(t));
+        ln([[42, Y(t)], [w, Y(t)]], 'hair', 1, [3, 4]);
+      }
+      if (u != null && v != null) rect(42, Y(toMid(u)), w - 42, Math.max(4, Y(toMid(v)) - Y(toMid(u))), 'sleep', 3);
+      if (l != null && r != null) rect(42, Y(toMid(l)), w - 42, Math.max(4, Y(toMid(r)) - Y(toMid(l))), 'sleep', 3);
+      tx('Naps', 0, b + 32);
+      ln([[42, b + 32], [w, b + 32]], 'hair');
+
+      ln(nightsData.map((a, j) => (a.start != null ? [X(j), Y(a.start)] : null)), 'mut', 1.3);
+      ln(nightsData.map((a, j) => (a.end != null ? [X(j), Y(a.end)] : null)), 'mut', 1.3);
+
+      nightsData.forEach((a, j) => {
+        const x = X(j);
+        if (a.start != null && a.end != null) {
+          const y0 = Y(a.start);
+          const ch = Math.max(12, Y(a.end) - y0);
+          drawCapsule(c, rect, x, y0, ch, d, a.blocks);
         }
+        if (a.nap > 0) rect(x - d / 2, b + 32 - clamp(a.nap * 0.22, 4, 14), d, clamp(a.nap * 0.44, 8, 26), 'a', 5);
+        if (nightsData.length <= 16 || j % 3 === 0 || j === nightsData.length - 1) {
+          tx(String(dd(a.date).getUTCDate()), x, h - 8, 'center', 'mut');
+        }
+      });
+      return { X, Y, d, h };
+    },
+    overlay({ c, rect, tx, read }, i, st) {
+      const idx = clamp(i, 0, nightsData.length - 1);
+      const cur = nightsData[idx];
+      read(cur.start != null
+        ? `${dShort(cur.date)} · ${clock12(cur.start)} to ${clock12(cur.end)} · ${hm(cur.asleep)}${cur.nap ? ` · +${cur.nap}m nap` : ''}`
+        : `${dShort(cur.date)} · No sleep tracked${cur.nap ? ` · +${cur.nap}m nap` : ''}`);
+      const x = st.X(idx);
+      if (cur.start != null && cur.end != null) {
+        const y0 = st.Y(cur.start);
+        const ch = Math.max(12, st.Y(cur.end) - y0);
+        rect(x - st.d / 2 - 3, y0 - 3, st.d + 6, ch + 6, 'ink', st.d / 2 + 3);
+        drawCapsule(c, rect, x, y0, ch, st.d, cur.blocks);
       }
-      if (a.nap > 0) rect(x - d / 2, b + 32 - clamp(a.nap * 0.22, 4, 14), d, clamp(a.nap * 0.44, 8, 26), 'a', 5);
-      if (nightsData.length <= 16 || j % 3 === 0 || j === nightsData.length - 1) {
-        tx(String(dd(a.date).getUTCDate()), x, h - 8, 'center', idx === j ? 'ink' : 'mut');
+      if (nightsData.length <= 16 || idx % 3 === 0 || idx === nightsData.length - 1) {
+        tx(String(dd(cur.date).getUTCDate()), x, st.h - 8, 'center', 'ink');
       }
-    });
+    },
   }, {
     max: Math.max(0, nightsData.length - 1),
     initial: Math.max(0, nightsData.length - 1),
@@ -1976,32 +2294,98 @@ function pageCompare() {
     if (xx > 0 && yy > 0) { rVal = cov / Math.sqrt(xx * yy); slope = cov / xx; }
   }
 
-  const scatterHtml = m >= 3 ? PS.plot('Pairs', 250, ({ w, h, ln, circle, tx, bounds, read }, i) => {
-    const l = 34;
-    const b = h - 26;
-    const xs = pairs.map((p) => p.x);
-    const lo = Math.min(...xs);
-    const hi = Math.max(...xs);
-    const span = hi - lo || 1;
-    const X = (x) => l + 8 + (w - l - 20) * (x - lo) / span;
-    const Y = (y) => b - (b - 10) * clamp(y / 100, 0, 1);
-    const pts = pairs.map((p) => [X(p.x), Y(p.y)]);
-    const idx = clamp(i, 0, m - 1);
-    bounds(l, w, (px, py) => {
-      let best = 0; let bestD = Infinity;
-      pts.forEach(([a, bb], j) => { const d = (a - px) ** 2 + (bb - py) ** 2; if (d < bestD) { bestD = d; best = j; } });
-      return best;
-    });
-    read(`${dShort(pairs[idx].xDate)} · ${displayMetric(pairs[idx].x, metricIdx)} → ${dShort(pairs[idx].date)} · ${round(pairs[idx].y)} pts`);
-    for (const v of [0, 50, 100]) { ln([[l, Y(v)], [w, Y(v)]], 'hair', 1, [2, 4]); tx(v, 0, Y(v)); }
-    tx(displayMetric(lo, metricIdx), l, h - 9, 'left');
-    tx(displayMetric(hi, metricIdx), w, h - 9, 'right');
-    if (m >= 14 && rVal != null) {
-      ln([[X(lo), Y(clamp(my + (lo - mx) * slope, 0, 100))], [X(hi), Y(clamp(my + (hi - mx) * slope, 0, 100))]], 'a', 2);
-    }
-    pts.forEach(([px, py]) => circle(px, py, m > 60 ? 2.8 : 4.2, col));
-    circle(pts[idx][0], pts[idx][1], 7, 'ink');
-    circle(pts[idx][0], pts[idx][1], 4, 'card');
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (let j = 0; j < m; j++) {
+    const xv = pairs[j].x;
+    if (xv < lo) lo = xv;
+    if (xv > hi) hi = xv;
+  }
+  const span = (hi - lo) || 1;
+  const dotR = m > 60 ? 2.8 : 4.2;
+
+  const scatterHtml = m >= 3 ? PS.plot('Pairs', 250, {
+    base({ w, h, ln, circles, tx, bounds }) {
+      const l = 34;
+      const b = h - 26;
+      const xScale = (w - l - 20) / span;
+      const yScale = (b - 10) / 100;
+      const X = (x) => l + 8 + (x - lo) * xScale;
+      const Y = (y) => b - clamp(y, 0, 100) * yScale;
+      const xsArr = new Float32Array(m);
+      const ysArr = new Float32Array(m);
+      for (let j = 0; j < m; j++) {
+        xsArr[j] = X(pairs[j].x);
+        ysArr[j] = Y(pairs[j].y);
+      }
+
+      // Build lightweight 16x12 spatial grid once for O(1) nearest-dot hit-testing on scrub
+      const GX = 16;
+      const GY = 12;
+      const cells = Array.from({ length: GX * GY }, () => []);
+      const invW = GX / Math.max(1, w);
+      const invH = GY / Math.max(1, h);
+      for (let j = 0; j < m; j++) {
+        const cx = clamp(Math.floor(xsArr[j] * invW), 0, GX - 1);
+        const cy = clamp(Math.floor(ysArr[j] * invH), 0, GY - 1);
+        cells[cy * GX + cx].push(j);
+      }
+
+      const cellW = Math.max(1, w) / GX;
+      const cellH = Math.max(1, h) / GY;
+      const minCell = Math.min(cellW, cellH);
+
+      bounds(l, w, (px, py) => {
+        const cx0 = clamp(Math.floor(px * invW), 0, GX - 1);
+        const cy0 = clamp(Math.floor(py * invH), 0, GY - 1);
+        let best = 0;
+        let bestD = Infinity;
+        for (let rad = 0; rad <= 3; rad++) {
+          const xMin = Math.max(0, cx0 - rad);
+          const xMax = Math.min(GX - 1, cx0 + rad);
+          const yMin = Math.max(0, cy0 - rad);
+          const yMax = Math.min(GY - 1, cy0 + rad);
+          for (let cy = yMin; cy <= yMax; cy++) {
+            for (let cx = xMin; cx <= xMax; cx++) {
+              if (rad > 0 && cx > xMin && cx < xMax && cy > yMin && cy < yMax) continue;
+              const bucket = cells[cy * GX + cx];
+              for (let k = 0; k < bucket.length; k++) {
+                const j = bucket[k];
+                const dx = xsArr[j] - px;
+                const dy = ysArr[j] - py;
+                const d = dx * dx + dy * dy;
+                if (d < bestD) { bestD = d; best = j; }
+              }
+            }
+          }
+          // Guaranteed exact once closest point is strictly within the searched ring radius
+          if (bestD <= (rad * minCell) * (rad * minCell)) return best;
+        }
+        if (bestD < Infinity) return best;
+        for (let j = 0; j < m; j++) {
+          const dx = xsArr[j] - px;
+          const dy = ysArr[j] - py;
+          const d = dx * dx + dy * dy;
+          if (d < bestD) { bestD = d; best = j; }
+        }
+        return best;
+      });
+
+      for (const v of [0, 50, 100]) { ln([[l, Y(v)], [w, Y(v)]], 'hair', 1, [2, 4]); tx(v, 0, Y(v)); }
+      tx(displayMetric(lo, metricIdx), l, h - 9, 'left');
+      tx(displayMetric(hi, metricIdx), w, h - 9, 'right');
+      if (m >= 14 && rVal != null) {
+        ln([[X(lo), Y(clamp(my + (lo - mx) * slope, 0, 100))], [X(hi), Y(clamp(my + (hi - mx) * slope, 0, 100))]], 'a', 2);
+      }
+      circles(xsArr, ysArr, dotR, col);
+      return { xsArr, ysArr };
+    },
+    overlay({ circle, read }, i, st) {
+      const idx = clamp(i, 0, m - 1);
+      read(`${dShort(pairs[idx].xDate)} · ${displayMetric(pairs[idx].x, metricIdx)} → ${dShort(pairs[idx].date)} · ${round(pairs[idx].y)} pts`);
+      circle(st.xsArr[idx], st.ysArr[idx], 7, 'ink');
+      circle(st.xsArr[idx], st.ysArr[idx], 4, 'card');
+    },
   }, { max: m - 1, initial: m - 1, label: 'Metric comparison scatter', linkIds: ['Paired'], onClick: (i) => { const p = pairs[clamp(i, 0, m - 1)]; if (p) location.hash = `#/today?day=${p.date}`; } })
     : `<div class="empty-state" style="padding:36px 0">${m} paired days — need at least 3 to plot.</div>`;
 
@@ -2632,6 +3016,9 @@ function pageCoach() {
 
   renderSetup();
   paintChat();
+  ensureCoachMarkdown().then((ok) => {
+    if (ok && box && box.isConnected) paintChat();
+  });
   PS.paintAll($('#view'));
 
   const evBtn = $('#evToggle');
@@ -2664,6 +3051,7 @@ function pageCoach() {
       syncChatStore();
       const sendKey = chatStorageKey;
       const sendEpoch = chatEpoch;
+      const mdReady = ensureCoachMarkdown();
       UI.coachEvidenceMetric = inferEvidenceMetric(text);
       chat.push({ role: 'user', content: text.trim() });
       paintChat();
@@ -2687,6 +3075,9 @@ function pageCoach() {
         chat.push({ role: 'sys', content: 'Unable to reach the server.' });
       }
       paintChat();
+      mdReady.then((ok) => {
+        if (ok && box && box.isConnected && chatStorageKey === sendKey && chatEpoch === sendEpoch) paintChat();
+      });
     };
     $('#composer').onsubmit = (e) => { e.preventDefault(); send(q.value); };
     q.onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(q.value); } };
