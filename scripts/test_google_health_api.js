@@ -142,7 +142,16 @@ async function run() {
   assert.equal(hrDay.intraday.avg[8 * 60 + 30], 72);
   assert.equal(hrDay.summary.hr_max, 74);
 
-  // Hourly steps: max across sources (never double-counted)
+  // Hourly steps rollup: buckets server-deduplicated 3600s countSum windows into local hours
+  const hourlyRollup = gh.mapStepsHourlyRollup([
+    { startTime: '2026-09-12T02:30:00Z', endTime: '2026-09-12T03:30:00Z', steps: { countSum: '420' } }, // 08:00 IST
+    { startTime: '2026-09-12T03:30:00Z', endTime: '2026-09-12T04:30:00Z', steps: { countSum: '185' } }, // 09:00 IST
+  ], 'Asia/Kolkata');
+  assert.equal(hourlyRollup['2026-09-12'][8], 420);
+  assert.equal(hourlyRollup['2026-09-12'][9], 185);
+  assert.equal(hourlyRollup['2026-09-12'].reduce((a, b) => a + b, 0), 605);
+
+  // Legacy raw hourly steps helper: max across sources (never double-counted)
   const hourly = gh.mapStepsHourly([
     { dataSource: { platform: 'FITBIT' }, steps: { interval: { startTime: '2026-09-12T03:00:00Z', endTime: '2026-09-12T03:01:00Z' }, count: '110' } },
     { dataSource: { platform: 'HEALTH_CONNECT' }, steps: { interval: { startTime: '2026-09-12T03:00:00Z', endTime: '2026-09-12T03:01:00Z' }, count: '95' } },
@@ -159,6 +168,7 @@ async function run() {
     let revokeCalled = false;
     let pairedRetryAuth = null;
     const calls = [];
+    const callBodies = [];
     const KNOWN_LIST_TYPES = new Set([
       'daily-resting-heart-rate', 'daily-heart-rate-variability', 'daily-oxygen-saturation',
       'daily-respiratory-rate', 'daily-sleep-temperature-derivations', 'daily-vo2-max',
@@ -171,6 +181,7 @@ async function run() {
     const mockFetch = async (url, opts = {}) => {
       const u = String(url);
       calls.push(u);
+      callBodies.push(opts.body || null);
       if (u === 'https://oauth2.googleapis.com/token') {
         const body = opts.body.toString();
         if (body.includes('grant_type=authorization_code')) {
@@ -221,7 +232,7 @@ async function run() {
           dataPoints: [{ dataSource: { platform: 'FITBIT' }, heartRate: { sampleTime: { physicalTime: '2026-09-12T03:00:00Z' }, beatsPerMinute: 68 } }],
         });
       }
-      const mRollup = u.match(/\/dataTypes\/([^/]+)\/dataPoints:dailyRollUp$/);
+      const mRollup = u.match(/\/dataTypes\/([^/]+)\/dataPoints:(?:dailyRollUp|rollUp)$/);
       if (mRollup && KNOWN_ROLLUP_TYPES.has(mRollup[1])) return jsonRes({ rollupDataPoints: [] });
       const mList = u.match(/\/dataTypes\/([^/]+)\/dataPoints\?/);
       if (mList && KNOWN_LIST_TYPES.has(mList[1])) return jsonRes({ dataPoints: [] });
@@ -280,6 +291,14 @@ async function run() {
     assert.equal(savedIntraday['2026-09-12'].avg[8 * 60 + 30], 68);
     assert.ok(!JSON.stringify(conn.info()).includes('tok-refreshed'), 'tokens must never leak in info()');
     assert.equal(boundAccount.sub, 'sub-user-1');
+
+    const recentStart = calls.length;
+    assert.equal((await conn.sync({ days: 7, intradayDays: 0 })).ok, true);
+    const recentStepIdxs = calls.slice(recentStart).map((u, idx) => (u.includes('/dataTypes/steps/dataPoints:rollUp') ? recentStart + idx : -1)).filter((i) => i >= 0);
+    assert.equal(recentStepIdxs.length, 1);
+    const recentStepBody = JSON.parse(callBodies[recentStepIdxs[0]]);
+    assert.equal(recentStepBody.windowSize, '3600s');
+    assert.equal(recentStepBody.range.startTime, '2026-09-05T18:30:00.000Z');
 
     // Account switch while another user's real data exists must be rejected (no silent merge)
     const { state: st2 } = conn.authUrl({ reqOrigin: 'https://example.ts.net', forceConsent: true });
@@ -840,6 +859,7 @@ async function run() {
       const savedDays = new Set();
       const fetchedHrDays = [];
       let mergedDays = {};
+      const hourlyWindows = [];
       let stepsRollupCalls = 0;
       let stepsRollupPaged = false;
       const rollupCounts = { distance: 0, 'active-zone-minutes': 0, 'sedentary-period': 0 };
@@ -850,6 +870,14 @@ async function run() {
           const u = String(url);
           for (const rk of Object.keys(rollupCounts)) {
             if (u.includes(`/dataTypes/${rk}/dataPoints:dailyRollUp`)) rollupCounts[rk]++;
+          }
+          if (u.includes('/dataTypes/steps/dataPoints:rollUp')) {
+            const body = JSON.parse(opts.body);
+            assert.equal(body.windowSize, '3600s');
+            hourlyWindows.push([body.range.startTime, body.range.endTime]);
+            return jsonRes({
+              rollupDataPoints: [{ startTime: body.range.startTime, endTime: new Date(Date.parse(body.range.startTime) + 3600000).toISOString(), steps: { countSum: '42' } }],
+            });
           }
           if (u.includes('/dataTypes/steps/dataPoints:dailyRollUp')) {
             stepsRollupCalls++;
@@ -894,6 +922,9 @@ async function run() {
       // Full 90d sync with progressive background HR: Phase 1 returns fast with newest 14d HR, Phase 2 completes remaining 76d!
       const r90 = await connPerf.sync({ days: 90, intradayDays: 90 });
       assert.equal(r90.ok, true);
+      assert.equal(hourlyWindows.length, 1, '90-day hourly steps rollUp must fit in 1×90d window');
+      assert.equal(hourlyWindows[0][0], '2026-06-14T18:30:00.000Z', '90 inclusive days from local midnight');
+      assert.equal(mergedDays['2026-06-15'].steps_hourly[0], 42);
       assert.equal(stepsRollupCalls, 2, '90-day steps rollup must use 1×90d chunk (+1 paginated page), not 7×14d chunks');
       assert.equal(rollupCounts.distance, 1, '90-day distance rollup must use 1×90d chunk');
       assert.equal(rollupCounts['active-zone-minutes'], 1, '90-day active-zone-minutes rollup must use 1×90d chunk');
@@ -918,6 +949,7 @@ async function run() {
         const startMs = m ? Date.parse(m[1]) : 0;
         return startMs ? new Date(startMs + (5.5 * 3600 + 60) * 1000).toISOString().slice(0, 10) : '';
       };
+      const autoStepStarts = [];
       const connAuto = gh.createConnector({
         dataDir: tmp,
         tz: 'Asia/Kolkata',
@@ -925,6 +957,10 @@ async function run() {
           autoReqCount++;
           const u = String(url);
           autoSkippedUrls.push(u);
+          if (u.includes('/dataTypes/steps/dataPoints:rollUp')) {
+            const st = JSON.parse(opts.body).range.startTime;
+            autoStepStarts.push(new Date(Date.parse(st) + (5.5 * 3600 + 60) * 1000).toISOString().slice(0, 10));
+          }
           if (u.includes('/dataTypes/heart-rate/dataPoints?')) {
             if (extractHrDay(u) === '2026-09-08') emptyDayAttempts++;
             return jsonRes({ dataPoints: [] });
@@ -944,6 +980,7 @@ async function run() {
       });
       const rAuto = await connAuto.sync({ days: 7, auto: true });
       assert.equal(rAuto.ok, true);
+      assert.deepEqual(autoStepStarts, ['2026-09-11'], 'routine hourly refresh starts yesterday');
       assert.equal(emptyDayAttempts, 2, 'in-range empty historical day 2026-09-08 retried on attempt 2');
       assert.ok(autoReqCount <= 11, `expected routine 15m auto-sync <= 11 requests (down from 21+), got ${autoReqCount}`);
       assert.ok(!autoSkippedUrls.some((u) => u.includes('/daily-resting-heart-rate/')), 'fresh overnight RHR skipped on 15m auto tick');

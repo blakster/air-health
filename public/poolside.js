@@ -1,4 +1,4 @@
-/* Air Health · Poolside Rich Canvas Instrument Engine
+/* Poise · Poolside Rich Canvas Instrument Engine
    Zero-dependency HiDPI Canvas primitives + pointer & keyboard [role="slider"] scrubbing. */
 (function () {
   const clamp = (x, l = 0, h = 1) => Math.max(l, Math.min(h, x));
@@ -20,10 +20,10 @@
       mut: g('mut') || '#536375',
       hair: g('hair') || '#dbe4ed',
       tone: g('tone') || '#f0f5fa',
-      a: g('a') || '#10836f',
+      a: g('a') || '#0d7563',
       b: g('b') || '#1959e6',
       c: g('c-canvas') || g('c') || '#e05b43',
-      cText: g('c') || '#c94731',
+      cText: g('c') || '#ba3f2a',
       d: g('d') || '#1959e6',
       gold: g('gold') || '#9b5e10',
       faint: g('faint') || '#b9cadd',
@@ -185,6 +185,9 @@
   function paintAll(container = document) {
     const list = container.querySelectorAll('canvas[data-pj]');
     list.forEach(paintCanvas);
+    if (document.fonts?.status === 'loading') {
+      document.fonts.ready.then(() => list.forEach(paintCanvas));
+    }
     if (!_ro && typeof ResizeObserver !== 'undefined') {
       let raf = 0;
       _ro = new ResizeObserver(() => {
@@ -197,7 +200,7 @@
     }
     if (_ro) {
       _ro.disconnect();
-      list.forEach((cv) => _ro.observe(cv));
+      document.querySelectorAll('canvas[data-pj]').forEach((cv) => _ro.observe(cv));
     }
   }
 
@@ -272,11 +275,21 @@
   }
 
   // ---------- Signature Poolside Rich Primitives ----------
+  // Center visible glyphs as well as their line box. Side bearings vary with font and digits.
+  function centerNumeral(c) {
+    const digits = c.canvas.closest('.ring').querySelector('.num span');
+    const style = getComputedStyle(digits);
+    c.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    const m = c.measureText(digits.textContent);
+    const dx = (m.width + m.actualBoundingBoxLeft - m.actualBoundingBoxRight) / 2;
+    if (Number.isFinite(dx)) digits.style.transform = `translateX(${dx}px)`;
+  }
+
   function ring(score, txt, label, k, size, target = null) {
-    const big = size > 110;
     const valid = score != null && Number.isFinite(score);
     const frac = valid ? clamp(score, 0, 1) : 0;
-    const html = plot('ring-' + label, size, ({ w, c, C, hatch, circle, ln }) => {
+    const html = plot(`ring-${k}-${_plots.length}`, size, ({ w, c, C, hatch, circle, ln }) => {
+      centerNumeral(c);
       const r = w / 2;
       const z = r * 0.755;
       const s = r * 0.205;
@@ -315,21 +328,22 @@
         for (const f of [tLo, tHi]) ln([pt(r * 0.84, f), pt(r * 0.99, f)], 'ink', 2);
       }
     }, { width: size + 'px', label: `${label} ${txt}` });
-    return `<div class="ring${big ? ' big' : ''}">${html}<div class="v"><div class="num">${txt}</div><small>${label}</small></div></div>`;
+    return `<div class="ring" style="--ring-sz:${size}px">${html}<div class="v"><div class="num" data-len="${String(txt).length}"><span>${txt}</span></div><small>${label}</small></div></div>`;
   }
 
   function spark(arr, k = 'a', width = 78, height = 30) {
+    const cssWidth = typeof width === 'number' ? width + 'px' : width;
     const clean = (arr || []).filter((v) => v != null && Number.isFinite(v));
-    if (clean.length < 2) return `<div class="plot" style="width:${width}px;height:${height}px;flex:none"></div>`;
+    if (clean.length < 2) return `<div class="plot" style="width:${cssWidth};height:${height}px;flex:none"></div>`;
     return plot('spark', height, ({ w, h, ln, circle }) => {
       const mi = Math.min(...clean);
       const ma = Math.max(...clean);
       const span = ma - mi || 1;
-      const xy = clean.map((v, i) => [3 + i * (w - 7) / (clean.length - 1), h - 5 - (v - mi) * (h - 10) / span]);
+      const xy = clean.map((v, i) => [3 + i * (w - 7) / (clean.length - 1), ma === mi ? h / 2 : h - 5 - (v - mi) * (h - 10) / span]);
       ln(xy, k, 1.65);
       const last = xy[xy.length - 1];
       circle(last[0], last[1], 3, k);
-    }, { width: width + 'px', label: 'Recent trend' });
+    }, { width: cssWidth, label: 'Recent trend' });
   }
 
   function led(ratio, paceRatio = null, k = 'c') {

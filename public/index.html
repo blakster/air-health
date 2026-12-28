@@ -6,7 +6,8 @@
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#101b2b">
-<title>Air Health</title>
+<title>Poise</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <script>(function(){var k='air-theme',v=localStorage.getItem(k),p=(v==='light'||v==='dark')?v:null,t=p||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);document.querySelectorAll('meta[name="theme-color"]').forEach(function(m){m.content=t==='light'?'#ffffff':'#101b2b';});})();</script>
 <link rel="stylesheet" href="/styles.css">
 </head>
@@ -14,13 +15,9 @@
 <div class="shell">
   <header class="topbar">
     <div class="topbar-inner">
-      <a class="brand" id="brandSlot" href="#/today" aria-label="Air Health, Today">
-        <svg viewBox="0 0 32 26" width="30" height="26" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" aria-hidden="true">
-          <path d="M2 10C10 10 9 2 16 2S23 10 30 10"/>
-          <path d="M2 16C10 16 9 8 16 8S23 16 30 16"/>
-          <path d="M2 22C10 22 9 14 16 14S23 22 30 22"/>
-        </svg>
-        <span>Air Health</span>
+      <a class="brand" id="brandSlot" href="#/today" aria-label="Poise, Today">
+        <svg viewBox="0 0 32 32" width="26" height="26" fill="currentColor" aria-hidden="true"><path d="M2 4Q16 12 30 4C27 20 5 20 2 4Z"/><circle cx="16" cy="24" r="4"/></svg>
+        <span>Poise</span>
       </a>
       <nav class="primary-nav" aria-label="Primary">
         <a class="navlink" href="#/today" data-tab="today">
@@ -62,7 +59,6 @@
 </div>
 <script src="/vendor/marked.min.js"></script>
 <script src="/vendor/purify.min.js"></script>
-<script src="/hc.js"></script>
 <script src="/poolside.js"></script>
 <script src="/app.js"></script>
 </body>

@@ -1,7 +1,7 @@
-/* Air Health — Poolside Rich Live Application
-   Wired to real Air Health analytics (/api/dashboard), intraday HR (/api/intraday),
+/* Poise — Poolside Rich Live Application
+   Wired to real Poise analytics (/api/dashboard), intraday HR (/api/intraday),
    serialized check-ins (/api/day-tag), AI Coach (/api/coach), Google Health API v4,
-   Android Health Connect (hc.js), and Fitbit Takeout uploads. */
+   and Fitbit Takeout uploads. */
 'use strict';
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -145,6 +145,7 @@ const ICONS = {
   up: 'M12 19V5m-6 6 6-6 6 6',
   moon: 'M20 15A9 9 0 0 1 9 4a9 9 0 1 0 11 11Z',
   sun: 'M8 12a4 4 0 1 0 8 0 4 4 0 0 0-8 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1',
+  info: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v5m0-9v.3',
   tick: 'M4 12l5 5L20 6',
   cal: 'M4 5h16a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1ZM8 3v3M16 3v3M3 9h18',
 };
@@ -154,7 +155,7 @@ const key = (c, t) => `<span class="join">${dot(c)}<small>${esc(t)}</small></spa
 const ink = (c, t) => `<span style="color:var(--${c})">${t}</span>`;
 const goLink = (href, text) => `<a class="txt" href="${href}">${esc(text)}${ico('go', 15)}</a>`;
 const ctaLink = (href, text) => `<a class="btn" href="${href}"><span>${esc(text)}</span>${ico('arrow', 18)}</a>`;
-const stat = (label, value) => `<div class="v stat"><small class="sub">${esc(label)}</small><div class="val">${value}</div></div>`;
+const stat = (label, value, about = '') => `<div class="v stat"><small class="sub">${esc(label)}${about ? info(about) : ''}</small><div class="val">${value}</div></div>`;
 const outEl = (id) => `<b class="readout-live" data-out="${esc(id)}"></b>`;
 
 // ---------------- API & Data Loading ----------------
@@ -328,20 +329,20 @@ function resolveTheme(pref = themePref()) {
   if (pref === 'light' || pref === 'dark') return pref;
   return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
+function syncThemeControls(pref = themePref()) {
+  $$('[data-theme-pref]').forEach((b) => {
+    const on = b.dataset.themePref === pref;
+    b.setAttribute('aria-checked', String(on));
+    b.tabIndex = on ? 0 : -1;
+  });
+}
 function applyTheme(pref = themePref()) {
   const resolved = resolveTheme(pref);
   document.documentElement.setAttribute('data-theme', resolved);
   document.documentElement.style.colorScheme = resolved;
   const meta = resolved === 'light' ? '#ffffff' : '#101b2b';
   $$('meta[name="theme-color"]').forEach((m) => { m.content = meta; });
-  const ctl = $('#themeCtl');
-  if (ctl) {
-    ctl.querySelectorAll('[data-theme-pref]').forEach((b) => {
-      const on = b.dataset.themePref === pref;
-      b.setAttribute('aria-checked', on ? 'true' : 'false');
-      b.tabIndex = on ? 0 : -1;
-    });
-  }
+  syncThemeControls(pref);
   const quick = $('#themeQuick');
   if (quick) quick.innerHTML = ico(resolved === 'dark' ? 'sun' : 'moon', 18);
   return resolved;
@@ -353,35 +354,40 @@ function setThemePref(pref) {
   applyTheme(pref);
   PS.paintAll(document);
 }
+function bindThemeControl(ctl) {
+  ctl.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-theme-pref]');
+    if (b) setThemePref(b.dataset.themePref);
+  });
+  ctl.addEventListener('keydown', (e) => {
+    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
+    const btns = $$('[data-theme-pref]', ctl);
+    const cur = btns.findIndex((b) => b.getAttribute('aria-checked') === 'true');
+    e.preventDefault();
+    let idx = cur < 0 ? 0 : cur;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') idx = (idx + 1) % btns.length;
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') idx = (idx - 1 + btns.length) % btns.length;
+    else if (e.key === 'Home') idx = 0;
+    else if (e.key === 'End') idx = btns.length - 1;
+    setThemePref(btns[idx].dataset.themePref);
+    btns[idx].focus();
+  });
+}
 applyTheme();
 (() => {
-  const ctl = $('#themeCtl');
-  if (ctl) {
-    ctl.addEventListener('click', (e) => {
-      const b = e.target.closest('[data-theme-pref]');
-      if (b) setThemePref(b.dataset.themePref);
-    });
-    ctl.addEventListener('keydown', (e) => {
-      if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
-      const btns = $$('[data-theme-pref]', ctl);
-      const cur = btns.findIndex((b) => b.getAttribute('aria-checked') === 'true');
-      e.preventDefault();
-      let idx = cur < 0 ? 0 : cur;
-      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') idx = (idx + 1) % btns.length;
-      else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') idx = (idx - 1 + btns.length) % btns.length;
-      else if (e.key === 'Home') idx = 0;
-      else if (e.key === 'End') idx = btns.length - 1;
-      setThemePref(btns[idx].dataset.themePref);
-      btns[idx].focus();
-    });
-  }
+  bindThemeControl($('#themeCtl'));
   const quick = $('#themeQuick');
   if (quick) quick.onclick = () => setThemePref(resolveTheme() === 'dark' ? 'light' : 'dark');
   const logout = $('#logout');
   if (logout) logout.onclick = async () => { clearAllChats(); await fetch('/api/logout', { method: 'POST' }); location.href = '/login'; };
-  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+  const syncSystemTheme = () => {
     if (themePref() === 'system') { applyTheme('system'); PS.paintAll(document); }
+  };
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncSystemTheme);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') syncSystemTheme();
   });
+  window.addEventListener('pageshow', syncSystemTheme);
 })();
 
 function updateStatusPill() {
@@ -390,7 +396,7 @@ function updateStatusPill() {
   const label = D.isSample ? 'Sample data' : 'Your data';
   const updated = D.meta && D.meta.updatedAt ? new Date(D.meta.updatedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false }) : '';
   const color = D.isSample ? 'b' : 'a';
-  pill.innerHTML = `${dot(color)}<span>${esc(label)}${updated && !D.isSample ? ` · ${esc(updated)}` : ''}</span>`;
+  pill.innerHTML = `${dot(color)}<span>${esc(label)}${updated && !D.isSample ? `<span class="status-time"> · ${esc(updated)}</span>` : ''}</span>`;
 }
 
 // ---------------- Bespoke Poolside Popovers (Calendar & Wake Time) ----------------
@@ -406,6 +412,98 @@ function clampPopover(pop) {
   if (r.left < pad) pop.style.right = `${Math.round(-(pad - r.left))}px`;
   else if (r.right > window.innerWidth - pad) pop.style.right = `${Math.round(r.right - (window.innerWidth - pad))}px`;
 }
+
+const sectionNotes = {
+  Recovery: 'Recovery uses Fitbit Readiness when available. Otherwise Poise estimates a score out of 100 from sleep and overnight readings relative to your baseline.',
+  Sleep: 'The ring shows your Fitbit sleep score when available. The local estimate weighs time asleep against your need, plus efficiency, sleep stages and bedtime consistency when recorded.',
+  Strain: 'Strain estimates daily effort on a scale from 0 to 21. Poise weights active minutes by intensity and uses steps alone when activity minutes are missing.',
+  'Through the day': 'The line follows recorded heart rate by minute. The blue band marks sleep and coral bars mark workouts. The footer counts all workouts for the day.',
+  'Overnight vitals': 'The lines show recent readings over seven days. Each dot compares the selected reading with your personal range. A blank track means there is no reading or baseline yet.',
+  Steps: 'The bar compares recorded steps with your daily goal in Sources. Hourly counts come from separate records and may be unavailable even when a daily total exists.',
+  'Asleep vs need': 'Time asleep excludes awake periods. After seven eligible nights, Poise compares your goal with the 75th percentile of sleep over the previous 60 days to estimate need.',
+  'Overnight timeline': 'The timeline aligns your sleep session with available heart rate readings. Each stage block spans the time reported by your tracker.',
+  'Stage breakdown': 'Bars show recorded minutes awake and in each sleep stage. Brackets mark the middle half of up to 30 staged nights, excluding nights marked unwell.',
+  Workouts: 'This list groups recorded workouts by start date. Each entry uses the duration, distance and calories reported by the source.',
+  'Model weights': 'Each percentage is the share of the total weight for signals used in the local estimate. Missing signals get zero weight. Fitbit Readiness uses its own model.',
+  "Tonight's plan": 'Choose a share of your estimated need and a wake time. Poise uses recent sleep efficiency to estimate time in bed, then counts back to bedtime.',
+  'Estimated need': 'Tonight’s estimate adds 20% of outstanding sleep debt and extra time for above-average strain to your base need. The result stays between 7 and 10 hours.',
+  '14-night debt': 'Each bar shows the remaining shortfall over the previous 14 nights, including that day. Naps and extra sleep reduce the balance, and older shortfalls carry less weight.',
+  'Period trend': 'Each point represents a recorded day in the selected range. For 90 days or more, the heavier line shows calendar month averages.',
+  'Period averages': 'Each average uses only days with that reading in the selected period. The small lines trace up to 14 recent days in that period.',
+  'Recent days': 'This list shows up to 30 days from the selected range, newest first. Open a date to inspect its recovery, sleep and movement.',
+  'Sleep schedule': 'Each column spans a recorded bedtime and wake time. The colored sections show the share of time in each stage and the lower row marks naps.',
+  'Usual window': 'The shaded bands show the middle 50% of your bedtimes and wake times. Poise calculates each range separately from all available nights.',
+  'Training load': 'The acute to chronic workload ratio divides your average effort over 7 days by your average over 28 days. A value of 1 means the two averages match.',
+  'Recovery and strain': 'The lines pair daily recovery with estimated strain on separate scales. Recovery is scored out of 100 and strain out of 21.',
+  'Lag correlation': 'Each dot pairs a reading with recovery on the same day or after the selected delay. With at least 14 pairs, Pearson’s r measures linear association from −1 to +1. Association alone cannot establish cause.',
+  Timeline: 'The lines follow the same pairs as the scatter plot, in date order. The selected delay shifts the metric relative to recovery.',
+  'Fitness age': 'This estimate applies 75% of the combined driver values to your profile age, capped at 10 years in either direction. It needs at least three drivers and is a fitness comparison, not a biological age measurement.',
+  'Model drivers': 'Each bar shows how many years one factor adds or subtracts before scaling. The model uses recent activity, sleep and heart readings where available.',
+  'VO₂ max': 'The marker ranks your latest recorded VO₂ max against a reference group by age and sex. Missing profile values use defaults, so the percentile is approximate.',
+  'Daily check-in': 'Choose Yes or No for habits you remember. Poise pairs each answer with the following day’s recovery and leaves unknown answers out.',
+  'Mark unwell': 'Mark this day to exclude it from personal baselines. Your readings stay in the daily record.',
+  'Next-day recovery': 'Each dot shows average next-day recovery after Yes minus the average after No. Poise resamples both groups to estimate a 90% confidence interval. If the line crosses zero, the direction is unclear.',
+  'Coach grounding and privacy': 'When you send a message, Coach shares your conversation and a summary from the active dataset with your configured AI provider. Sample and personal chats stay separate. Open What Coach sees to review the summary.',
+  '30-day coverage': 'Each mark represents a day in the last 30 days. Color indicates a recorded reading for that category, while gray marks a gap.',
+  'Google Health API': 'Sync now refreshes recent records from the connected Google account. Sync 90 days also pulls up to 90 days of deduplicated hourly steps. Routine sync refreshes hourly steps for yesterday and today.',
+  'Takeout upload': 'Choose a Google Takeout archive, folder or supported export files. Poise groups imported readings by date and merges them with your saved records.',
+};
+
+function info(title) {
+  return `<button type="button" class="info-btn" aria-expanded="false" aria-haspopup="dialog" aria-label="About ${esc(title)}" data-info="${esc(title)}">${ico('info', 16)}</button>`;
+}
+
+document.addEventListener('click', (event) => {
+  const btn = event.target.closest('.info-btn');
+  if (!btn) return;
+  const opening = btn.getAttribute('aria-expanded') !== 'true';
+  closeActivePopover();
+  if (!opening) return;
+  const title = btn.dataset.info;
+  const pop = document.createElement('div');
+  pop.className = 'ui-pop info-pop';
+  pop.id = 'sectionInfo';
+  pop.tabIndex = -1;
+  pop.setAttribute('role', 'dialog');
+  pop.setAttribute('aria-label', title);
+  pop.innerHTML = `<strong>${esc(title)}</strong><p>${esc(sectionNotes[title])}</p>`;
+  document.body.appendChild(pop);
+  btn.setAttribute('aria-expanded', 'true');
+  btn.setAttribute('aria-controls', pop.id);
+  const position = () => {
+    if (!btn.isConnected) return closeActivePopover();
+    const r = btn.getBoundingClientRect();
+    const { clientWidth: width, clientHeight: height } = document.documentElement;
+    if (r.bottom < 0 || r.top > height) return closeActivePopover();
+    const below = r.bottom + 6;
+    const top = below + pop.offsetHeight <= height - 12 ? below : r.top - pop.offsetHeight - 6;
+    pop.style.top = clamp(top, 12, height - pop.offsetHeight - 12) + 'px';
+    pop.style.left = clamp(r.left - 12, 12, width - pop.offsetWidth - 12) + 'px';
+  };
+  const outside = (e) => {
+    if (!btn.contains(e.target) && !pop.contains(e.target)) closeActivePopover();
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape' || e.key === 'Tab') { closeActivePopover(); btn.focus({ preventScroll: true }); }
+  };
+  _activePopClose = () => {
+    pop.remove();
+    btn.setAttribute('aria-expanded', 'false');
+    btn.removeAttribute('aria-controls');
+    document.removeEventListener('pointerdown', outside, true);
+    document.removeEventListener('focusin', outside);
+    document.removeEventListener('keydown', onKey);
+    window.removeEventListener('resize', position);
+    window.removeEventListener('scroll', position, true);
+  };
+  position();
+  pop.focus({ preventScroll: true });
+  document.addEventListener('pointerdown', outside, true);
+  document.addEventListener('focusin', outside);
+  document.addEventListener('keydown', onKey);
+  window.addEventListener('resize', position);
+  window.addEventListener('scroll', position, true);
+});
 
 function mountCalendarPopover(hostEl, triggerBtn, { selectedDate, availableDates, latestDate, onSelect }) {
   if (!hostEl || !triggerBtn || !availableDates.length) return;
@@ -609,16 +707,16 @@ function vitalsCardHtml(row, date) {
     const rngDec = v.key === 'skin_temp_c' ? 1 : 0;
     const valStr = v.value != null ? `${fmt(v.value, dec)} ${v.unit}` : '—';
     const rngStr = v.low != null && v.high != null ? `${fmt(v.low, rngDec)} to ${fmt(v.high, rngDec)}` : (v.value != null ? 'Building baseline' : 'No reading');
-    const pos = v.pos != null ? clamp(0.1 + clamp(v.pos, -0.1, 1.1) * 0.8, 0.04, 0.96) : null;
+    const pos = v.value != null && v.pos != null ? clamp(0.1 + clamp(v.pos, -0.1, 1.1) * 0.8, 0.04, 0.96) : null;
     return `<div class="vital-row">
       <span>${esc(v.label)}</span>
-      <span class="vital-spark">${PS.spark(arr, color, 64, 26)}</span>
+      <span class="vital-spark">${PS.spark(arr, color, '100%', 26)}</span>
       <span class="vital-val">${esc(valStr)}</span>
-      <div class="vital-range">${PS.gauge(pos, color, 0.1, 0.9, true)}<small>${esc(rngStr)}</small></div>
+      <div class="vital-range">${PS.gauge(pos, pos == null ? 'hair' : color, 0.1, 0.9, true)}<small>${esc(rngStr)}</small></div>
     </div>`;
   }).join('');
   return `<section class="card" id="vitalsCard">
-    <div class="spread"><h2>Overnight vitals</h2><span>${statusStr}</span></div>
+    <div class="spread"><h2>Overnight vitals${info('Overnight vitals')}</h2><span>${statusStr}</span></div>
     <div class="spread"><small>Last 7 days</small><small>Personal range</small></div>
     <div class="items">${rowsHtml}</div>
   </section>`;
@@ -640,7 +738,7 @@ function throughDayPlotHtml(id, height, date, intradayDay, sleepObj, workouts) {
       ${r.hr_avg != null ? `Daily heart rate avg <b>${round(r.hr_avg)} bpm</b> (${r.hr_min ?? '—'}–${r.hr_max ?? '—'}). Minute trace unavailable.` : 'No intraday heart rate recorded for this day.'}
     </div>`;
   }
-  const maxMin = Math.max(pts[pts.length - 1].m, 60);
+  let maxMin = Math.max(pts[pts.length - 1].m, 60);
   const byMin = new Map(pts.map((p) => [p.m, p.v]));
   const mins = pts.map((p) => p.m);
   const loV = Math.max(35, Math.floor((Math.min(...pts.map((p) => p.v)) - 6) / 10) * 10);
@@ -660,10 +758,11 @@ function throughDayPlotHtml(id, height, date, intradayDay, sleepObj, workouts) {
   const dayWks = (workouts || []).map((ex) => {
     const st = ex.start ? parseHHMM(ex.start.slice(11, 16)) : null;
     if (st == null) return null;
-    return { start: st, end: Math.min(1440, st + (ex.duration_min || 30)), name: ex.name || ex.type || 'Workout' };
-  }).filter(Boolean);
+    return { start: st, end: Math.min(1439, st + (+ex.duration_min || 30)), name: ex.name || ex.type || 'Workout' };
+  }).filter(Boolean).sort((a, b) => a.start - b.start);
 
-  return PS.plot(id, height, ({ w, h, ln, rect, tx, area, pin, bounds, read, isMob }, i) => {
+  for (const wk of dayWks) maxMin = Math.max(maxMin, wk.end);
+  return PS.plot(id, height, ({ c, w, h, ln, rect, tx, area, pin, bounds, read, isMob }, i) => {
     const b = h - 24;
     const l = 6;
     const r = w - 34;
@@ -681,19 +780,29 @@ function throughDayPlotHtml(id, height, date, intradayDay, sleepObj, workouts) {
     });
     read(`${clock12(cur.m)} · ${round(cur.v)} bpm`);
 
+    let lastLabelRightX = l;
     if (sleepEndMin != null && sleepEndMin > sleepStartMin) {
       const sx0 = X(sleepStartMin);
       const sxW = Math.max(20, X(sleepEndMin) - sx0);
       rect(sx0, 2, sxW, 15, 'sleep', 4);
-      if (sxW >= 34) tx('Sleep', sx0 + 7, 10, 'left', 'b', 11);
+      lastLabelRightX = sx0 + sxW;
+      if (sxW >= 42 && !dayWks.some((wk) => X(wk.start) < sx0 + 42 && X(wk.end) >= sx0)) tx('Sleep', sx0 + 7, 10, 'left', 'b', 11);
       rect(sx0, 24, Math.max(10, X(sleepEndMin) - sx0), b - 24, 'light');
     }
-    dayWks.forEach((wk) => {
-      if (wk.start > maxMin) return;
+    c.font = '500 11px "Avenir Next","Instrument Sans",system-ui,sans-serif';
+    dayWks.forEach((wk, j) => {
       const x0 = X(wk.start);
-      const x1 = X(Math.min(wk.end, maxMin));
-      rect(x0, 2, Math.max(14, x1 - x0), 15, 'c', 4);
-      if (x1 + 48 < r) tx(wk.name.slice(0, 12), x1 + 6, 10, 'left', 'c', 11);
+      const edge = Math.max(x0 + 4, X(wk.end));
+      rect(x0, 2, edge - x0, 15, 'c', 4);
+      const start = edge + 6;
+      const next = dayWks[j + 1];
+      const limit = next ? X(next.start) - 6 : r - 4;
+      const label = wk.name.length > 12 ? wk.name.slice(0, 11) + '…' : wk.name;
+      const end = start + c.measureText(label).width;
+      if (start >= lastLabelRightX + 6 && end <= limit) {
+        tx(label, start, 10, 'left', 'c', 11);
+        lastLabelRightX = Math.max(end, start + 40);
+      }
     });
     for (const v of [loV, round((loV + hiV) / 2), hiV]) {
       ln([[l, Y(v)], [r, Y(v)]], 'hair', 1, [3, 4]);
@@ -709,7 +818,7 @@ function throughDayPlotHtml(id, height, date, intradayDay, sleepObj, workouts) {
     }
     area(segPts, b, 'd');
     ln(segPts, 'd', isMob ? 1.45 : 1.75);
-    pin(X(cur.m), Y(cur.v), 'd', 0, b);
+    pin(X(cur.m), Y(cur.v), 'd', 21, b);
     const stdTicks = [0, 360, 720, 1080, 1380].filter((m) => m <= maxMin && X(maxMin) - X(m) >= 68);
     const ticks = [...stdTicks, maxMin];
     ticks.forEach((m, idx) => {
@@ -731,8 +840,8 @@ function trendPlotHtml(k, rows, height, id = 'Trend', { dual = false, lagged = n
   const validA = aArr.filter((d) => d.v != null);
   if (!m || !validA.length) return `<div class="empty-state" style="padding:32px 0">No readings in this window.</div>`;
 
-  const hiMap = [100, Math.max(540, Math.ceil(Math.max(...validA.map((d) => d.v)) / 60) * 60), Math.max(12000, Math.ceil(Math.max(...validA.map((d) => d.v)) / 2000) * 2000), 21, Math.max(90, Math.ceil(Math.max(...validA.map((d) => d.v)) / 10) * 10)];
-  const loMap = [0, 240, 0, 0, 20];
+  const hiMap = [100, Math.max(720, Math.ceil(Math.max(...validA.map((d) => d.v)) / 240) * 240), Math.max(12000, Math.ceil(Math.max(...validA.map((d) => d.v)) / 2000) * 2000), 21, Math.max(90, Math.ceil(Math.max(...validA.map((d) => d.v)) / 10) * 10)];
+  const loMap = [0, validA.some((d) => d.v < 240) ? 0 : 240, 0, 0, 20];
   const isLong = m >= 90 && !dual;
 
   return PS.plot(id, height, ({ w, h, ln, bar, area, tx, read, bounds, pin, circle }, i) => {
@@ -745,7 +854,7 @@ function trendPlotHtml(k, rows, height, id = 'Trend', { dual = false, lagged = n
       if (v == null) return NaN;
       return bottom - clamp((v - loMap[s]) / Math.max(1, hiMap[s] - loMap[s]), 0, 1) * (bottom - top);
     };
-    const tickFmt = (v, s) => (s === 1 ? `${round(v / 60)}h` : s === 2 && v ? `${(v / 1000).toFixed(v % 1000 ? 1 : 0)}k` : round(v));
+    const tickFmt = (v, s) => (s === 3 ? v : s === 1 ? `${round(v / 60)}h` : s === 2 && v ? `${(v / 1000).toFixed(v % 1000 ? 1 : 0)}k` : round(v));
     const idx = clamp(i, 0, m - 1);
     bounds(X(0), X(m - 1));
     const curA = aArr[idx];
@@ -828,28 +937,29 @@ function pageToday() {
   }
 
   const recScore = recRow ? recRow.recovery : null;
-  const recSub = recRow ? (recRow.date !== date ? `Logged ${dShort(recRow.date)}` : (recRow.recovery_src === 'readiness' ? 'Fitbit' : 'est.')) : 'No reading';
-  const recDesc = recRow ? recoveryBandLabel(recRow.recovery_band, recScore) : 'Pending';
+  const recSub = recRow ? (recRow.recovery_src === 'readiness' ? 'Fitbit' : 'est.') : 'No data';
+  const recDesc = recRow && recRow.date !== date ? `Logged ${dShort(recRow.date)}` : recoveryBandLabel(recRow?.recovery_band, recScore);
 
   const slMin = sleepDisplayObj ? sleepDisplayObj.minutesAsleep : null;
   const slScore = sleepDisplayObj ? ((rowOn(sleepDisplayObj.date) || {}).sleep_score_val) : null;
   const slPct = slScore != null ? slScore / 100 : (slMin != null ? clamp(slMin / (row.sleep_need || sleepGoal), 0, 1) : null);
-  const slCenter = slScore != null ? String(round(slScore)) : (slMin != null ? hm(slMin) : '—');
+  const slCenter = slScore != null ? String(round(slScore)) : (slMin != null ? `${(slMin / 60).toFixed(1)}h` : '—');
   const slUnit = slScore != null ? '/ 100' : (slMin != null ? 'asleep' : 'No sleep');
   const slDesc = sleepDisplayObj
-    ? (sleepDisplayObj.date !== date ? `Logged ${dShort(sleepDisplayObj.date)}` : `${hm(slMin)}${row.nap_minutes ? ` · +${row.nap_minutes}m nap` : ''}`)
+    ? (sleepDisplayObj.date !== date ? `${slScore == null ? hm(slMin) + ' · ' : ''}Logged ${dShort(sleepDisplayObj.date)}` : `${hm(slMin)}${row.nap_minutes ? ` · +${row.nap_minutes}m nap` : ''}`)
     : 'Not tracked';
 
   const stPct = strain != null ? clamp(strain / 21, 0, 1) : null;
-  const stDesc = strainTarget ? `Goal ${strainTarget.low} to ${strainTarget.high}` : '0 to 21 scale';
+  const stDesc = strainTarget ? `Goal ${strainTarget.low}–${strainTarget.high}` : '0 to 21 scale';
 
   const dayHref = (r) => (isLatest ? `#/${r}` : `#/${r}?day=${date}`);
 
   // Steps pace calculation (only on calendar today with observed hours)
   const hourly = Array.isArray(row.steps_hourly) ? row.steps_hourly : [];
-  let paceText = steps != null ? `${fmt(Math.max(0, stepGoal - steps))} left` : 'No steps yet';
+  let paceText = steps == null ? 'No steps yet' : steps === stepGoal ? 'Goal reached'
+    : steps > stepGoal ? `+${fmt(steps - stepGoal)} over goal` : `${fmt(stepGoal - steps)} left`;
   let paceRatio = null;
-  if (isLatest && steps != null && hourly.length === 24) {
+  if (isLatest && steps != null && steps < stepGoal && hourly.length === 24) {
     const activeHrs = hourly.filter((x) => x > 0).length;
     const nowHr = +new Intl.DateTimeFormat('en-GB', { hour: 'numeric', hour12: false, timeZone: 'Asia/Kolkata' }).format(new Date());
     const wakingFrac = clamp((nowHr - 7) / 15, 0.12, 1);
@@ -861,14 +971,16 @@ function pageToday() {
   }
 
   const dayWks = (D.exercises || []).filter((ex) => ex.date === date);
+  const wkName = dayWks.length === 1 ? dayWks[0].name || dayWks[0].type || 'Workout' : plural(dayWks.length, 'workout');
+  const wkMinutes = dayWks.reduce((total, wk) => total + (+wk.duration_min || 0), 0);
   const wkFoot = dayWks.length
-    ? goLink(dayHref('movement'), `${dayWks[0].name || dayWks[0].type} · ${dayWks[0].duration_min}m`)
+    ? goLink(dayHref('movement'), wkMinutes ? `${wkName} · ${round(wkMinutes)}m` : wkName)
     : goLink(dayHref('movement'), 'Movement & zones');
   const sleepFoot = sleepObj && sleepObj.bedClock != null && sleepObj.wakeClock != null
     ? key('b', `${clockFromNoon(sleepObj.bedClock)} to ${clockFromNoon(sleepObj.wakeClock)}`)
     : key('b', slDesc);
 
-  const ringSize = isMob ? 102 : 130;
+  const ringSize = window.innerWidth <= 360 ? 84 : isMob ? 96 : 130;
   const recSeries = seriesFor(0, 7, date).map((d) => d.v);
   const slSeries = seriesFor(1, 7, date).map((d) => d.v);
   const stSeries = seriesFor(3, 7, date).map((d) => d.v);
@@ -880,41 +992,41 @@ function pageToday() {
     </div>
     <div class="page-body">
       <div class="rings">
-        <a class="card link" href="${dayHref('recovery')}">
+        <section class="card link">
           ${PS.ring(recScore != null ? recScore / 100 : null, recScore != null ? String(round(recScore)) : '—', recSub, 'a', ringSize)}
           <div class="ring-meta">
-            <div class="row"><h2>Recovery</h2>${ico('go', 15)}</div>
+            <h2><a class="stretch-link" href="${dayHref('recovery')}">Recovery${ico('go', 14)}</a>${info('Recovery')}</h2>
             <small>${esc(recDesc)}</small>
-            ${PS.spark(recSeries, 'a', 124, 34)}
+            ${PS.spark(recSeries, 'a', '100%', 34)}
           </div>
-        </a>
-        <a class="card link" href="${dayHref('sleep')}">
+        </section>
+        <section class="card link">
           ${PS.ring(slPct, slCenter, slUnit, 'b', ringSize)}
           <div class="ring-meta">
-            <div class="row"><h2>Sleep</h2>${ico('go', 15)}</div>
+            <h2><a class="stretch-link" href="${dayHref('sleep')}">Sleep${ico('go', 14)}</a>${info('Sleep')}</h2>
             <small>${esc(slDesc)}</small>
-            ${PS.spark(slSeries, 'b', 124, 34)}
+            ${PS.spark(slSeries, 'b', '100%', 34)}
           </div>
-        </a>
-        <a class="card link" href="${dayHref('movement')}">
+        </section>
+        <section class="card link">
           ${PS.ring(stPct, strain != null ? strain.toFixed(1) : '—', strain != null ? 'est.' : 'No strain', 'c', ringSize, strainTarget)}
           <div class="ring-meta">
-            <div class="row"><h2>Strain</h2>${ico('go', 15)}</div>
+            <h2><a class="stretch-link" href="${dayHref('movement')}">Strain${ico('go', 14)}</a>${info('Strain')}</h2>
             <small>${esc(stDesc)}</small>
-            ${PS.spark(stSeries, 'c', 124, 34)}
+            ${PS.spark(stSeries, 'c', '100%', 34)}
           </div>
-        </a>
+        </section>
       </div>
       <div class="split">
         <div class="stack">
           <section class="card" id="throughCard">
-            <div class="spread"><h2>Through the day</h2>${outEl('Day')}</div>
+            <div class="spread"><h2>Through the day${info('Through the day')}</h2>${outEl('Day')}</div>
             <div id="throughMount"><div class="empty-state" style="padding:28px 0">Loading heart rate…</div></div>
             <div class="spread wrap">${sleepFoot}${wkFoot}</div>
           </section>
           <section class="card tight">
             <div class="spread wrap">
-              <div class="row"><h2>${steps != null ? `${fmt(steps)} steps` : 'No steps'}</h2><small>of ${fmt(stepGoal)}</small></div>
+              <h2 class="step-heading">${steps != null ? `${fmt(steps)} steps` : 'No steps'} <span><small>of ${fmt(stepGoal)}</small>${info('Steps')}</span></h2>
               ${goLink(dayHref('movement'), paceText)}
             </div>
             ${PS.led(steps != null ? steps / stepGoal : 0, paceRatio, 'c')}
@@ -922,6 +1034,7 @@ function pageToday() {
         </div>
         <div class="stack">
           ${vitalsCardHtml(row, date)}
+          ${fitnessJump(true)}
           ${ctaLink(dayHref('journal'), 'Check in for today')}
         </div>
       </div>
@@ -929,8 +1042,8 @@ function pageToday() {
 
   bindDatePicker('today', date, latestDate, obs);
   PS.paintAll($('#view'));
+  const mount = $('#throughMount');
   loadIntradayDay(date).then((iday) => {
-    const mount = $('#throughMount');
     if (!mount || !mount.isConnected) return;
     mount.innerHTML = throughDayPlotHtml('Day', isMob ? 190 : 246, date, iday, sleepObj, dayWks);
     PS.paintAll(mount);
@@ -953,7 +1066,6 @@ function personalStageBrackets() {
 
 function stageBreakdownCardHtml(sleepObj, wide = false) {
   const brackets = personalStageBrackets();
-  const isMob = window.innerWidth <= 760;
   const defs = [
     ['Awake', 'wake', 'c', sleepObj ? sleepObj.wake : null],
     ['REM', 'rem', 'a', sleepObj ? sleepObj.rem : null],
@@ -981,7 +1093,7 @@ function stageBreakdownCardHtml(sleepObj, wide = false) {
     </div>`;
   }).join('');
   return `<section class="card">
-    <div class="spread"><h2>Stage breakdown</h2><small>${brackets ? `Personal 25–75% (${brackets.n}n)` : 'Minutes'}</small></div>
+    <div class="spread"><h2>Stage breakdown${info('Stage breakdown')}</h2><small>${brackets ? `Personal 25–75% (${brackets.n}n)` : 'Minutes'}</small></div>
     <div class="items">${rowsHtml}</div>
   </section>`;
 }
@@ -1031,7 +1143,7 @@ function pageSleep(stagesOnly = false) {
           </div>
           <div class="stack">
             <section class="card">
-              <div class="spread"><h2>Time in bed</h2><div class="val">${sleepObj && sleepObj.timeInBed ? hm(sleepObj.timeInBed) : '—'}</div></div>
+              <div class="spread"><h2>Time in bed${info("Asleep vs need")}</h2><div class="val">${sleepObj && sleepObj.timeInBed ? hm(sleepObj.timeInBed) : '—'}</div></div>
               ${sleepMeterHtml(sleepObj, needMin)}
               <div class="legend">${key('b', 'Deep')}${key('sky', 'Light')}${key('a', 'REM')}${key('faint', 'Shortfall')}</div>
               <div class="spread"><small>Asleep · ${hm(asleep)}</small><small>Awake · ${sleepObj && sleepObj.wake != null ? `${round(sleepObj.wake)}m` : '—'}</small></div>
@@ -1062,12 +1174,12 @@ function pageSleep(stagesOnly = false) {
       <div class="split">
         <div class="stack">
           <section class="card tight">
-            <div class="spread">${stat('Asleep', hm(asleep))}${stat('Need', hm(needMin))}${row.nap_minutes ? stat('Daytime nap', `+${row.nap_minutes}m`) : ''}</div>
+            <div class="spread">${stat('Asleep', hm(asleep), 'Asleep vs need')}${stat('Need', hm(needMin))}${row.nap_minutes ? stat('Daytime nap', `+${row.nap_minutes}m`) : ''}</div>
             ${sleepMeterHtml(sleepObj, needMin)}
             <div class="spread"><small>${esc(bedWakeStr)}</small><span>${diffHtml}</span></div>
           </section>
           <section class="card">
-            <div class="spread"><h2>Overnight</h2>${goLink(dayHref('sleep-stages'), 'Stages')}</div>
+            <div class="spread"><h2>Overnight${info("Overnight timeline")}</h2>${goLink(dayHref('sleep-stages'), 'Stages')}</div>
             ${outEl('Overnight')}
             <div id="sleepTimelineMount"><div class="empty-state" style="padding:36px 0">${hasSleep ? 'Loading overnight timeline…' : `No sleep recorded for ${esc(dLong(date))}.`}</div></div>
           </section>
@@ -1088,11 +1200,11 @@ function pageSleep(stagesOnly = false) {
   PS.paintAll($('#view'));
 
   if (hasSleep) {
+    const mount = $('#sleepTimelineMount');
     Promise.all([
       loadIntradayDay(date),
       needsPrevHr ? loadIntradayDay(prevDateIso) : Promise.resolve(null),
     ]).then(([iday, prevDay]) => {
-      const mount = $('#sleepTimelineMount');
       if (!mount || !mount.isConnected) return;
       mount.innerHTML = buildSleepCompositeHtml(sleepObj, iday, prevDay);
       PS.paintAll(mount);
@@ -1109,7 +1221,7 @@ function buildSleepCompositeHtml(sleepObj, intradayDay, prevIntradayDay = null) 
   let blocks = [];
   let totalMin = 0;
 
-  // Format A (real Air Health / Google / Takeout compact): { t: 'deep'|'light'|'rem'|'wake', s: offsetMin, d: durMin }
+  // Format A (real Poise / Google / Takeout compact): { t: 'deep'|'light'|'rem'|'wake', s: offsetMin, d: durMin }
   const compact = rawList
     .filter((x) => x && typeof x.s === 'number' && typeof x.d === 'number' && x.d > 0)
     .map((x) => ({
@@ -1251,7 +1363,8 @@ function pageMovement(defaultTab = null) {
   const { date, latestDate, isLatest, row, obs } = resolveDateParam();
   const stepGoal = D.settings.stepGoal || 10000;
   const steps = row.steps;
-  const hourly = Array.isArray(row.steps_hourly) && row.steps_hourly.length === 24 ? row.steps_hourly : Array(24).fill(0);
+  const hourly = Array.isArray(row.steps_hourly) && row.steps_hourly.length === 24 ? row.steps_hourly : [];
+  const hasHourly = hourly.some((v) => v > 0) || (steps === 0 && hourly.some((v) => v === 0));
   const maxHrStep = Math.max(1000, Math.ceil(Math.max(...hourly) / 500) * 500);
   const strain = row.strain;
   const strainTarget = row.strain_target || { low: 10, high: 14 };
@@ -1269,7 +1382,11 @@ function pageMovement(defaultTab = null) {
 
   let bodyPane = '';
   if (UI.moveTab === 0) {
-    bodyPane = `${outEl('Steps')}${PS.bars(hourly, 'Steps', 'c', 230, maxHrStep, (i) => `${clock12(i * 60)} · ${fmt(hourly[i])} steps`, ['12 am', '6 am', '12 pm', '6 pm', '11 pm'], { initial: initStepHr })}`;
+    bodyPane = !hasHourly ? `<div class="empty-state hourly-empty">
+      ${steps != null ? `<b>${fmt(steps)} steps</b>` : ''}
+      <p>No hourly breakdown stored for this day. Try Pulse or Zones.</p>
+      ${D.isSample ? '' : goLink('#/sources', 'Sync recent days in Sources')}
+    </div>` : `${outEl('Steps')}${PS.bars(hourly, 'Steps', 'c', 230, maxHrStep, (i) => `${clock12(i * 60)} · ${fmt(hourly[i])} steps`, ['12 am', '6 am', '12 pm', '6 pm', '11 pm'], { initial: initStepHr })}`;
   } else if (UI.moveTab === 1) {
     bodyPane = `${outEl('MovePulse')}<div id="movePulseMount"><div class="empty-state" style="padding:36px 0">Loading intraday pulse…</div></div>`;
   } else {
@@ -1277,21 +1394,21 @@ function pageMovement(defaultTab = null) {
   }
 
   const workoutsCardHtml = dayWks.length
-    ? `<section class="card">
-        <div class="spread"><h2>${dayWks.length === 1 ? esc(dayWks[0].name || dayWks[0].type || 'Workout') : `Workouts (${dayWks.length})`}</h2><small>${dShort(date)}</small></div>
+    ? `<section class="card workouts">
+        <div class="spread"><h2>${dayWks.length === 1 ? esc(dayWks[0].name || dayWks[0].type || 'Workout') : `Workouts (${dayWks.length})`}${info("Workouts")}</h2><small>${dShort(date)}</small></div>
         ${dayWks.length === 1 ? `<div class="items">
           <div class="item"><b>Start</b><b>${dayWks[0].start ? clock12(parseHHMM(dayWks[0].start.slice(11, 16))) : dShort(dayWks[0].date)}</b></div>
           <div class="item"><b>Duration</b><b>${fmt(dayWks[0].duration_min)} min</b></div>
           <div class="item"><b>Distance</b><b>${dayWks[0].distance_km != null ? `${fmt(dayWks[0].distance_km, 2)} km` : '—'}</b></div>
           <div class="item"><b>Calories</b><b>${dayWks[0].calories != null ? `${fmt(dayWks[0].calories)} kcal` : '—'}</b></div>
-        </div>` : `<div class="items">${dayWks.map((wk) => `<div class="item">
+        </div>` : `<div class="items">${dayWks.map((wk) => `<div class="item workout-row">
           <div class="v"><b>${esc(wk.name || wk.type || 'Workout')}</b><small>${wk.start ? clock12(parseHHMM(wk.start.slice(11, 16))) : ''}${wk.distance_km != null ? ` · ${fmt(wk.distance_km, 2)} km` : ''}</small></div>
           <div class="v" style="text-align:right"><b>${fmt(wk.duration_min)} min</b><small>${wk.calories != null ? `${fmt(wk.calories)} kcal` : '—'}</small></div>
         </div>`).join('')}</div>`}
         ${ctaLink('#/trends', 'Explore trends')}
       </section>`
     : `<section class="card">
-        <div class="spread"><h2>Workouts</h2><small>${dShort(date)}</small></div>
+        <div class="spread"><h2>Workouts${info('Workouts')}</h2><small>${dShort(date)}</small></div>
         <p class="calm">No workouts recorded on ${esc(dLong(date))}.</p>
         ${latestOtherWk ? `<div class="items"><a class="item" href="#/movement?day=${esc(latestOtherWk.date)}">
           <div class="v"><small>Latest recorded</small><b>${esc(latestOtherWk.name || latestOtherWk.type || 'Workout')} · ${fmt(latestOtherWk.duration_min)} min</b></div>
@@ -1309,7 +1426,7 @@ function pageMovement(defaultTab = null) {
       <div class="split">
         <div class="stack">
           <section class="card tight">
-            <div class="spread wrap"><div class="num">${steps != null ? `${fmt(steps)} steps` : '—'}</div><small>${fmt(stepGoal)} goal</small></div>
+            <h2 class="step-heading num">${steps != null ? `${fmt(steps)} steps` : '—'} <span><small>${fmt(stepGoal)} goal</small>${info('Steps')}</span></h2>
             ${PS.led(steps != null ? steps / stepGoal : 0, null, 'c')}
             <div class="spread"><small>${row.distance_km != null ? `${fmt(row.distance_km, 1)} km` : 'Distance —'}</small>${ink('c', row.active_minutes != null ? `${fmt(row.active_minutes)} active min` : 'No active minutes')}</div>
           </section>
@@ -1323,7 +1440,7 @@ function pageMovement(defaultTab = null) {
             <div class="spread">
               <div class="row">
                 ${PS.ring(strain != null ? clamp(strain / 21, 0, 1) : null, strain != null ? strain.toFixed(1) : '—', 'est.', 'c', isMob ? 94 : 128, strainTarget)}
-                <div class="v"><h2>Strain</h2><small>Target ${strainTarget.low} to ${strainTarget.high}</small></div>
+                <div class="v"><h2>Strain${info('Strain')}</h2><small>Target ${strainTarget.low} to ${strainTarget.high}</small></div>
               </div>
               ${goLink('#/training-load', 'Load')}
             </div>
@@ -1349,16 +1466,13 @@ function pageMovement(defaultTab = null) {
   PS.paintAll($('#view'));
 
   if (UI.moveTab === 1 || UI.moveTab === 2) {
+    const m = $(UI.moveTab === 1 ? '#movePulseMount' : '#moveZonesMount');
     loadIntradayDay(date).then((iday) => {
+      if (!m || !m.isConnected) return;
       if (UI.moveTab === 1) {
-        const m = $('#movePulseMount');
-        if (m && m.isConnected) {
-          m.innerHTML = throughDayPlotHtml('MovePulse', 240, date, iday, sleepSessionFor(date), dayWks);
-          PS.paintAll(m);
-        }
+        m.innerHTML = throughDayPlotHtml('MovePulse', 240, date, iday, sleepSessionFor(date), dayWks);
+        PS.paintAll(m);
       } else if (UI.moveTab === 2) {
-        const m = $('#moveZonesMount');
-        if (!m || !m.isConnected) return;
         const arr = iday && (Array.isArray(iday.avg) ? iday.avg : Array.isArray(iday.hr) ? iday.hr : null);
         if (arr && iday.zones) {
           const zList = Array.isArray(iday.zones) ? iday.zones : [];
@@ -1420,20 +1534,20 @@ function pageRecovery() {
     <div class="row" style="gap:20px">
       ${PS.ring(val != null ? val / 100 : null, val != null ? String(round(val)) : '—', recRow && recRow.recovery_src === 'readiness' ? 'Fitbit' : 'est.', 'a', isMob ? 110 : 148)}
       <div class="v grow">
-        <h2>${esc(recoveryBandLabel(band, val))} recovery</h2>
+        <h2>${esc(recoveryBandLabel(band, val))} recovery${info("Recovery")}</h2>
         <small>${recRow ? (recRow.recovery_src === 'readiness' ? 'Native Readiness · supporting signals' : `Local estimate · ${factors.filter((f) => f.used).length} factors`) : 'No reading on this date'}</small>
-        ${PS.spark(recSeries, 'a', isMob ? 140 : 220, 40)}
+        ${PS.spark(recSeries, 'a', '100%', 40)}
       </div>
     </div>
   </section>`;
 
   const factorsHtml = `<section class="card">
-    <div class="spread"><h2>${recRow && recRow.recovery_src === 'readiness' ? 'Supporting signals' : 'Model weights'}</h2><small>${dShort(recRow ? recRow.date : date)}</small></div>
+    <div class="spread"><h2>${recRow && recRow.recovery_src === 'readiness' ? 'Supporting signals' : 'Model weights'}${info("Model weights")}</h2><small>${dShort(recRow ? recRow.date : date)}</small></div>
     <div class="items">${factors.length ? factors.map((f) => {
       const share = f.used ? round((f.weight / totalUsedW) * 100) : 0;
       const lbl = f.key === 'skin_temp_c' ? 'Skin temp (vs base)' : f.label;
       const valTxt = f.value != null
-        ? (f.key === 'skin_temp_c' && recRow && recRow.skin_temp_c != null ? `${fmt(recRow.skin_temp_c, 1)} °C (${f.value}°)` : `${f.value} ${f.unit || ''}`.trim())
+        ? (f.key === 'skin_temp_c' && recRow && recRow.skin_temp_c != null ? `${fmt(recRow.skin_temp_c, 1)} °C (${f.value}°)` : `${f.value}${f.unit === '%' ? '%' : f.unit ? ' ' + f.unit : ''}`)
         : 'No reading';
       return `<div class="factor-row">
         <span>${esc(lbl)}</span>
@@ -1477,19 +1591,17 @@ function pageTrends(isHistory = false) {
   const prevAvg = hasGoodPrev ? mean(prevVals) : null;
 
   const lastRow = rows.at(-1) || {};
-  const fa = D.fitnessAge;
   const exploreLinks = [
     ['#/your-nights', 'Your nights', hm(mean(rows.map((r) => r.sleep_minutes)))],
     ['#/training-load', 'Training load', lastRow.acwr != null ? lastRow.acwr.toFixed(2) : '—'],
     ['#/compare', 'Compare metrics', 'By lag'],
-    ['#/fitness-age', 'Fitness age', fa && fa.estimatedAge != null ? `${fa.estimatedAge.toFixed(1)} yr` : '—'],
   ];
 
   const avgsHtml = metrics.map((name, j) => {
     const arr = rows.map((r) => r[fields[j]]);
     return `<div class="item">
       <span class="row">${dot(cols[j])}<span>${name}</span></span>
-      ${PS.spark(arr.slice(-14), cols[j], 76, 26)}
+      ${PS.spark(arr.slice(-14), cols[j], '100%', 26)}
       <div class="val">${esc(displayMetric(mean(arr), j))}</div>
     </div>`;
   }).join('');
@@ -1497,16 +1609,17 @@ function pageTrends(isHistory = false) {
   const spanText = rows.length ? `${dShort(rows[0].date)} to ${dShort(rows.at(-1).date)}` : 'No data';
 
   const historyLogHtml = isHistory ? `<section class="card">
-    <div class="spread"><h2>Recent days</h2><small>Tap for detail</small></div>
-    <div class="items">${rows.slice(-10).reverse().map((r) => `<a class="item" href="#/today?day=${esc(r.date)}">
-      <b>${dShort(r.date)}</b>
-      <span class="row" style="gap:14px">
-        <small>${r.recovery != null ? `${round(r.recovery)} pts` : '—'}</small>
-        <small>${hm(r.sleep_minutes)}</small>
-        <small>${r.steps != null ? fmt(r.steps) : '—'}</small>
+    <div class="spread"><h2>Recent days${info('Recent days')}</h2><small>Tap for detail</small></div>
+    <div class="history-list" role="region" aria-label="Recent days" tabindex="0">
+      <div class="history-columns"><span>Date</span><span>Recovery</span><span>Sleep</span><span>Steps</span></div>
+      ${rows.slice(-30).reverse().map((r) => `<a class="history-columns" href="#/today?day=${esc(r.date)}">
+        <b>${dShort(r.date)}</b>
+        <span>${r.recovery != null ? `${round(r.recovery)} pts` : '—'}</span>
+        <span>${hm(r.sleep_minutes)}</span>
+        <span>${r.steps != null ? fmt(r.steps) : '—'}</span>
         ${ico('go', 14)}
-      </span>
-    </a>`).join('')}</div>
+      </a>`).join('')}
+    </div>
   </section>` : '';
 
   $('#view').innerHTML = `
@@ -1515,10 +1628,11 @@ function pageTrends(isHistory = false) {
       ${rangeSegHtml()}
     </div>
     <div class="page-body">
+      ${isHistory ? '' : fitnessJump()}
       <div class="split">
         <section class="card">
           <div class="spread">
-            <div class="v"><small>${metrics[k]} · Daily average</small><div class="num">${esc(displayMetric(curAvg, k))}</div></div>
+            <div class="v"><small>${metrics[k]} · Daily average${info('Period trend')}</small><div class="num">${esc(displayMetric(curAvg, k))}</div></div>
             ${prevAvg != null ? stat('Previous', esc(displayMetric(prevAvg, k))) : stat('Coverage', `${curVals.length} of ${rows.length}d`)}
           </div>
           <div class="seg" id="metricSeg">${metrics.map((m, i) => `<button type="button" data-m="${i}" aria-pressed="${k === i}" class="${k === i ? 'sel' : ''}">${m}</button>`).join('')}</div>
@@ -1532,8 +1646,8 @@ function pageTrends(isHistory = false) {
             <div class="items">${exploreLinks.map(([href, label, q]) => `<a class="item" href="${href}"><b>${esc(label)}</b><span class="row"><b>${esc(q)}</b>${ico('go', 14)}</span></a>`).join('')}</div>
           </section>`}
           <section class="card">
-            <h2>Period averages</h2>
-            <div class="items">${avgsHtml}</div>
+            <h2>Period averages${info('Period averages')}</h2>
+            <div class="items period-averages">${avgsHtml}</div>
           </section>
           ${ctaLink(isHistory ? '#/trends' : '#/history', isHistory ? 'Back to trends' : 'Open history')}
         </div>
@@ -1562,7 +1676,7 @@ function pageYourNights() {
   const l = pctVal(wakeAll, 0.25);
   const r = pctVal(wakeAll, 0.75);
 
-  // Convert bed_clock/wake_clock (minutes from noon, midnight = 720) to offset from midnight (-180..+660)
+  // Convert bed_clock/wake_clock (minutes from noon, midnight = 720) to offset from midnight
   const toMid = (c) => (c == null ? null : c - 720);
   const nightsData = rows.map((row) => {
     const sObj = sleepSessionFor(row.date);
@@ -1579,8 +1693,8 @@ function pageYourNights() {
   });
 
   const validNights = nightsData.filter((x) => x.start != null && x.end != null);
-  const minT = Math.floor(Math.min(-120, ...(validNights.map((x) => x.start))) / 60) * 60;
-  const maxT = Math.ceil((Math.max(540, ...(validNights.map((x) => x.end))) + 30) / 60) * 60;
+  const minT = Math.floor(Math.min(-180, ...validNights.map((x) => x.start)) / 60) * 60;
+  const maxT = Math.ceil(Math.max(720, ...validNights.map((x) => x.end)) / 60) * 60;
   const spanT = Math.max(480, maxT - minT);
   const stc = ['c', 'a', 'sky', 'b'];
 
@@ -1597,8 +1711,8 @@ function pageYourNights() {
       ? `${dShort(cur.date)} · ${clock12(cur.start)} to ${clock12(cur.end)} · ${hm(cur.asleep)}${cur.nap ? ` · +${cur.nap}m nap` : ''}`
       : `${dShort(cur.date)} · No sleep tracked${cur.nap ? ` · +${cur.nap}m nap` : ''}`);
 
-    const tickLabels = { [-180]: '9pm', [-120]: '10pm', 0: '12am', 180: '3am', 360: '6am', 540: '9am', 660: '11am', 720: '12pm' };
-    for (const t of [-180, -120, 0, 180, 360, 540, 660, 720]) {
+    const tickLabels = { [-180]: '9pm', 0: '12am', 180: '3am', 360: '6am', 540: '9am', 720: '12pm' };
+    for (const t of [-180, 0, 180, 360, 540, 720]) {
       if (t < minT || t > maxT) continue;
       tx(tickLabels[t], 0, Y(t));
       ln([[42, Y(t)], [w, Y(t)]], 'hair', 1, [3, 4]);
@@ -1657,14 +1771,14 @@ function pageYourNights() {
     <div class="page-body">
       <div class="split">
         <section class="card">
-          <div class="spread"><h2>Sleep schedule</h2><small>Bedtime, wake time & naps · tap capsule for detail</small></div>
+          <div class="spread wrap"><h2>Sleep schedule${info('Sleep schedule')}</h2><small>Bedtime, wake time & naps · tap capsule for detail</small></div>
           ${outEl('Nights')}
           ${capsuleChart}
           <div class="legend">${key('b', 'Deep')}${key('sky', 'Light')}${key('a', 'REM')}${key('c', 'Awake')}</div>
         </section>
         <div class="stack">
           <section class="card tight">
-            <div class="spread"><h2>Usual window</h2><small>Middle 50%</small></div>
+            <div class="spread"><h2>Usual window${info('Usual window')}</h2><small>Middle 50%</small></div>
             <div class="spread wrap">
               ${stat('Bedtime', u != null && v != null ? `${clockFromNoon(u)} to ${clockFromNoon(v)}` : '—')}
               ${stat('Wake', l != null && r != null ? `${clockFromNoon(l)} to ${clockFromNoon(r)}` : '—')}
@@ -1705,9 +1819,9 @@ function pagePlanner() {
   const debtMax = Math.max(80, Math.ceil(Math.max(10, ...debtArr) / 20) * 20);
   const yestNap = (D.rows && D.rows.at(-1) && D.rows.at(-1).nap_minutes) || 0;
 
-  // Hatched sleep window ruler (8 pm to wake time)
+  // Extend the ruler for unusually long plans.
   const windowRuler = PS.plot('Sleep window', 100, ({ w, h, rect, tx, hatch, c, ln }) => {
-    const span = 660; // 11h window ending at wake
+    const span = Math.max(660, Math.ceil((chosen.inBedMin + 60) / 60) * 60);
     const X = (m) => clamp(m / span, 0, 1) * w;
     rect(0, 0, w, h - 26, 'tone', 8);
     const x0 = X(Math.max(0, span - chosen.inBedMin));
@@ -1719,7 +1833,7 @@ function pagePlanner() {
     hatch(x0, 0, w - x0, h - 26, 'b', 8);
     for (let t = 0; t <= span; t += 30) ln([[X(t), 0], [X(t), t % 60 ? 6 : 13]], 'b', 2);
     c.restore();
-    [0, 220, 440, 660].forEach((m, i) => {
+    [0, Math.round(span / 180) * 60, span - Math.round(span / 180) * 60, span].forEach((m, i) => {
       tx(clock12(wakeMin - span + m), X(m), h - 9, i === 0 ? 'left' : i === 3 ? 'right' : 'center');
     });
   }, { label: 'Planned sleep window' });
@@ -1738,7 +1852,7 @@ function pagePlanner() {
       <div class="split">
         <div class="stack">
           <section class="card">
-            <div class="spread"><h2>Tonight</h2><small>${clock12(wakeMin)} wake time</small></div>
+            <div class="spread"><h2>Tonight${info("Tonight's plan")}</h2><small>${clock12(wakeMin)} wake time</small></div>
             <div class="seg" id="planSeg">${['100%', '85%', '70%'].map((l, i) => `<button type="button" data-pi="${i}" aria-pressed="${UI.planIdx === i}" class="${UI.planIdx === i ? 'sel' : ''}">${l}</button>`).join('')}</div>
             <div class="spread">
               <div class="v"><small>Bedtime</small><div class="num">${esc(chosen.bedtime12)}</div></div>
@@ -1748,7 +1862,7 @@ function pagePlanner() {
             <div class="spread"><small>${round(sp.efficiencyPct || 90)}% efficiency</small><div class="val">${hm(chosen.asleepMin)} asleep</div></div>
           </section>
           <section class="card">
-            <h2>Estimated need</h2>
+            <h2>Estimated need${info('Estimated need')}</h2>
             <div class="items">
               <div class="item"><b>Base need</b><b>${hm(sp.baseNeedMin)}</b></div>
               <div class="item"><b>Sleep debt contribution</b><b>+${round(sp.tonightNeedMin - sp.baseNeedMin - (sp.strainExtraMin || 0))} min</b></div>
@@ -1758,7 +1872,7 @@ function pagePlanner() {
         </div>
         <div class="stack">
           <section class="card">
-            <div class="spread"><h2>14-night debt</h2>${outEl('Debt')}</div>
+            <div class="spread"><h2>14-night debt${info('14-night debt')}</h2>${outEl('Debt')}</div>
             ${PS.bars(debtArr, 'Debt', 'b', 200, debtMax, (i) => `${dShort(last14[i].date)} · ${round(debtArr[i])}m`, [dShort(last14[0]?.date), dShort(last14[Math.floor(last14.length / 2)]?.date), dShort(last14.at(-1)?.date)])}
             ${yestNap ? `<div class="spread"><small>Latest nap</small>${ink('a', `${yestNap} min credited`)}</div>` : ''}
             <div class="line"></div>
@@ -1808,13 +1922,13 @@ function pageTrainingLoad() {
     <div class="page-body">
       <div class="split">
         <section class="card">
-          <div class="spread"><h2>Recovery and strain</h2>${outEl('Load')}</div>
+          <div class="spread wrap"><h2>Recovery and strain${info('Recovery and strain')}</h2>${outEl('Load')}</div>
           <div class="legend">${key('c', 'Strain · 0 to 21')}${key('a', 'Recovery · Points')}</div>
           ${trendPlotHtml(0, rows, 280, 'Load', { dual: true, onClickDate: (d) => { location.hash = `#/today?day=${d}`; } })}
         </section>
         <div class="stack">
           <section class="card">
-            <div class="spread"><h2>Training load</h2><small>7 vs 28 days</small></div>
+            <div class="spread"><h2>Training load${info('Training load')}</h2><small>7 vs 28 days</small></div>
             <div class="spread">
               <div class="num">${acwr != null ? acwr.toFixed(2) : '—'}</div>
               ${stat('Strain goal', `${stTarget.low} to ${stTarget.high}`)}
@@ -1899,7 +2013,7 @@ function pageCompare() {
     <div class="page-body">
       <div class="split">
         <section class="card">
-          <div class="spread"><h2>Recovery vs ${label.toLowerCase()}</h2><div class="val">${m >= 14 && rVal != null ? `r ${rVal.toFixed(2)}` : `${m}/14 pairs`}</div></div>
+          <div class="spread wrap"><h2>Recovery vs ${label.toLowerCase()}${info("Lag correlation")}</h2><div class="val">${m >= 14 && rVal != null ? `r ${rVal.toFixed(2).replace('-', '−')}` : `${m}/14 pairs`}</div></div>
           <div class="row wrap">
             <div class="seg" id="cmpMetric">${['Sleep', 'Strain', 'Steps'].map((l, i) => `<button type="button" data-cm="${i}" class="${UI.compareMetric === i ? 'sel' : ''}">${l}</button>`).join('')}</div>
             <div class="seg" id="cmpLag">${['Same day', 'Next day', '2 days later'].map((l, i) => `<button type="button" data-cl="${i}" class="${UI.compareLag === i ? 'sel' : ''}">${l}</button>`).join('')}</div>
@@ -1910,7 +2024,7 @@ function pageCompare() {
         </section>
         <div class="stack">
           <section class="card">
-            <div class="spread"><h2>Timeline</h2>${outEl('Paired')}</div>
+            <div class="spread wrap"><h2>Timeline${info('Timeline')}</h2>${outEl('Paired')}</div>
             <div class="legend">${key(col, label)}${key('a', 'Recovery')}</div>
             ${trendPlotHtml(metricIdx, rows, 230, 'Paired', { dual: true, lagged: pairs, linkIds: ['Pairs'] })}
           </section>
@@ -1926,37 +2040,106 @@ function pageCompare() {
 }
 
 // ---------------- VIEW 12: FITNESS AGE (#/fitness-age) ----------------
+function ageDelta(fa) {
+  if (fa?.deltaYears == null) return '';
+  const d = fa.deltaYears;
+  return `<span class="age-delta" style="--accent:var(--${d > 0 ? 'c' : d < 0 ? 'a' : 'b'})">${d > 0 ? '+' : d < 0 ? '−' : ''}${Math.abs(d).toFixed(1)}y</span>`;
+}
+
+function ageSpectrum(fa, mini = false) {
+  const d = fa?.deltaYears;
+  const span = Math.max(6, Math.ceil(Math.abs(d || 0)));
+  const color = d > 0 ? 'c' : d < 0 ? 'a' : 'b';
+  return PS.plot('age-spectrum', mini ? 40 : 110, ({ w, h, ln, circle, tx, rect, hatch }) => {
+    const mid = w / 2;
+    const left = 8;
+    const y = mini ? 15 : 46;
+    const depth = mini ? 9 : 20;
+    const x = mid + (d || 0) / span * (mid - left);
+    rect(left, y, w - 2 * left, depth, 'tone', 3);
+    if (d != null) hatch(Math.min(mid, x), y, Math.abs(x - mid), depth, color, mini ? 4 : 6);
+    const divisions = span * (mini || w < 480 ? 2 : 4);
+    for (let i = 0; i <= divisions; i++) {
+      const xx = left + (w - left * 2) * i / divisions;
+      ln([[xx, y - 3], [xx, y - (i % 2 ? 7 : 11)]], 'faint');
+    }
+    ln([[mid, y - 12], [mid, y + depth + 7]], 'ink', 2);
+    if (!mini) {
+      tx(`−${span}y younger`, 0, h - 12, 'left', 'a');
+      tx('Actual age', mid, h - 12, 'center', 'ink');
+      tx(`+${span}y older`, w, h - 12, 'right', 'c');
+    }
+    if (d == null) return;
+    ln([[x, y - 11], [x, y + depth + 5]], color, 2);
+    circle(x, y + depth / 2, mini ? 6 : 8, 'card');
+    circle(x, y + depth / 2, mini ? 4 : 6, color);
+    if (!mini) {
+      const text = fa.estimatedAge == null ? 'Estimated difference' : `Estimated age · ${fa.estimatedAge.toFixed(1)}`;
+      tx(text, clamp(x, 76, w - 76), 13, 'center', color, 13);
+    }
+  }, { label: d == null ? 'Age spectrum unavailable' : `Age spectrum, estimated difference ${d} years from actual age` });
+}
+
+function fitnessJump(compact = false) {
+  const fa = D.fitnessAge;
+  const estimate = fa?.estimatedAge;
+  const caption = estimate != null ? `${estimate.toFixed(1)} yr` : fa ? 'View estimate' : 'View readings';
+  if (compact) return `<a class="item fitness-jump" href="#/fitness-age">
+    <b>Fitness age</b><span class="row">${caption}${ageDelta(fa)}${ico('go', 15)}</span>
+  </a>`;
+  return `<a class="card link fitness-banner" href="#/fitness-age">
+    <div class="v">
+      <div class="row"><h2>Fitness age</h2>${ageDelta(fa)}</div>
+      ${estimate != null ? `<div class="row"><b class="val">${estimate.toFixed(1)} yr</b><small>Actual age ${fa.chronologicalAge}</small></div>`
+        : `<small>${fa ? 'Add your age in Sources for an estimate.' : 'More readings needed for an estimate.'}</small>`}
+    </div>
+    ${ageSpectrum(fa, true)}
+    ${fa?.biggestLever ? `<div class="age-focus"><small>Top lever</small> <b>${esc(fa.biggestLever.label)}</b></div>` : ''}
+    ${ico('go', 18)}
+  </a>`;
+}
+
+function impactAxis(max) {
+  return `<div class="impact-axis" aria-hidden="true"><div class="spread"><span>−${max}</span><span>0</span><span>+${max}</span></div></div>`;
+}
+
 function pageFitnessAge() {
   const fa = D.fitnessAge;
+  const actualAge = fa?.chronologicalAge ?? D.settings.age;
   const fl = D.fitnessLevel;
   const isMob = window.innerWidth <= 760;
   const rows30 = (D.rows || []).slice(-30);
   const factors = (fa && Array.isArray(fa.factors)) ? fa.factors : [];
 
+  const maxYears = Math.max(3, ...factors.map((f) => Math.ceil(Math.abs(f.years))));
+  const lever = fa?.biggestLever;
+  const askHref = '#/coach?q=' + encodeURIComponent('What affects my fitness age estimate and which habit could I focus on?');
   const driverRows = factors.map((f) => {
     const yrs = Number(f.years) || 0;
     const good = yrs <= 0;
     const g = PS.plot(`fa-${f.key}`, 34, ({ w, rect, ln }) => {
       const mid = w * 0.5;
       for (let i = 0; i <= 20; i++) ln([[w * i / 20, 8], [w * i / 20, i % 5 ? 18 : 25]], 'faint');
-      const mag = clamp(Math.abs(yrs) / 3, 0, 0.48) * w;
+      const mag = Math.abs(yrs) / maxYears * mid;
       if (yrs < 0) rect(mid - mag, 11, mag, 10, 'a', 3);
       else if (yrs > 0) rect(mid, 11, mag, 10, 'c', 3);
       ln([[mid, 4], [mid, 30]], 'ink', 2);
     }, { width: '100%', label: `${f.label} age impact` });
     const signed = `${yrs > 0 ? '+' : yrs < 0 ? '−' : ''}${Math.abs(yrs).toFixed(1)}`;
     return `<div class="item">
-      <div class="v" style="width:${isMob ? '98px' : '124px'};flex-shrink:0"><b>${esc(f.label)}</b><small>${esc(f.detail || '')}</small></div>
+      <div class="v"><b>${esc(f.label)}</b><small>${esc(f.detail || '')}</small></div>
       <div class="grow">${g}</div>
-      <b style="width:42px;flex-shrink:0;text-align:right;color:var(--${good ? 'a' : 'c'})">${signed}</b>
+      <b style="color:var(--${good ? 'a' : 'c'})">${signed} yr</b>
     </div>`;
   }).join('');
 
   const pctNum = fl && fl.percentile != null ? clamp(fl.percentile, 0, 100) : null;
+  const ordinal = new Intl.PluralRules('en', { type: 'ordinal' });
+  const suffix = { one: 'st', two: 'nd', few: 'rd', other: 'th' }[ordinal.select(round(pctNum))];
   const ruler = PS.plot('VO2 Percentile', isMob ? 64 : 104, ({ w, h, rect, tx, hatch, ln }) => {
-    rect(0, 4, w, h - 32, 'tone', 3);
+    rect(0, 19, w, h - 44, 'tone', 3);
     if (pctNum != null) {
-      hatch(0, 4, w * pctNum / 100, h - 32, 'a');
+      hatch(0, 19, w * pctNum / 100, h - 44, 'a');
       ln([[w * pctNum / 100, 0], [w * pctNum / 100, h - 24]], 'ink', 2);
     }
     for (let t = 0; t <= 100; t += 2) ln([[w * t / 100, 4], [w * t / 100, t % 10 ? 9 : 16]], 'ink', 1);
@@ -1969,20 +2152,31 @@ function pageFitnessAge() {
       <small>30-day heuristic snapshot</small>
     </div>
     <div class="page-body">
+      <section class="card" id="ageSpectrum">
+        <div class="spread wrap">
+          <div class="v">
+            <h2>Estimated age${info('Fitness age')}</h2>
+            <div class="row">${fa?.estimatedAge != null ? `<span class="num">${fa.estimatedAge.toFixed(1)} yr</span>` : '<small>Unavailable</small>'}${ageDelta(fa)}</div>
+          </div>
+          ${actualAge ? stat('Actual age', `${fmt(actualAge)} yr`) : goLink('#/sources', 'Add age in Sources')}
+        </div>
+        ${ageSpectrum(fa)}
+        <div class="spread wrap age-lever">
+          <div class="v"><b>${lever ? `Top lever · ${esc(lever.label)}` : 'Top lever'}</b>
+            <small>${lever ? esc(lever.leverText) : fa ? 'No single driver stands out.' : 'At least three drivers are needed.'}</small>
+          </div>
+          ${goLink(askHref, 'Ask Coach')}
+        </div>
+      </section>
       <div class="split">
         <section class="card">
-          <div class="spread"><h2>Model drivers</h2><small>Year impact</small></div>
-          <div class="items">${driverRows || '<p class="calm">Add more 30-day readings to compute Fitness Age drivers.</p>'}</div>
+          <div class="spread"><h2>Model drivers${info('Model drivers')}</h2><small>Year impact</small></div>
+          <div class="items impact-list">${driverRows ? impactAxis(maxYears) : ''}${driverRows || '<p class="calm">Add more 30-day readings to compute Fitness Age drivers.</p>'}</div>
           <small>75% of the combined change applies to age.</small>
         </section>
         <div class="stack">
           <section class="card">
-            <div class="spread">
-              ${stat('Estimated age', fa && fa.estimatedAge != null ? `${fa.estimatedAge.toFixed(1)} years` : '—')}
-              ${stat('Actual age', fa && fa.chronologicalAge != null ? `${fa.chronologicalAge} years` : 'Add in Sources')}
-            </div>
-            <div class="line"></div>
-            <div class="spread"><h2>VO₂ max</h2><span>${pctNum != null ? ink('a', `${round(pctNum)}th percentile · ${esc(fl.category || '')}`) : '<small>No reading</small>'}</span></div>
+            <div class="spread"><h2>VO₂ max${info('VO₂ max')}</h2><span>${pctNum != null ? ink('a', `${round(pctNum)}${suffix} percentile · ${esc(fl.category || '')}`) : '<small>No reading</small>'}</span></div>
             ${ruler}
           </section>
           <section class="card">
@@ -2052,7 +2246,7 @@ function pageJournal() {
     }).length;
     return { h, logged };
   }).sort((a, b) => b.logged - a.logged).slice(0, 5).map(({ h, logged }) => `<div class="item">
-      <span style="width:116px;flex-shrink:0">${esc(h.label)}</span>
+      <span class="habit-label">${esc(h.label)}</span>
       ${PS.gauge(logged / Math.max(1, rows30.length), 'a', 0, logged / Math.max(1, rows30.length), false)}
       <small style="width:74px;text-align:right">${logged} logged</small>
     </div>`).join('');
@@ -2065,16 +2259,18 @@ function pageJournal() {
     <div class="page-body">
       <div class="split">
         <section class="card" id="checkinCard" data-checkin-key="${esc(tagQueueKey)}">
-          <div class="spread"><h2>Daily check-in</h2>${goLink('#/patterns', 'Patterns')}</div>
+          <div class="spread"><h2>Daily check-in${info('Daily check-in')}</h2>${goLink('#/patterns', 'Patterns')}</div>
           <div class="spread"><div class="grow">${progressBar}</div><small id="habitCountTxt">${count} of ${habits.length}</small></div>
           <div class="items" id="habitList">${habitRows}</div>
           <output class="tag-status" id="tagStatus" role="status" aria-live="polite"></output>
         </section>
         <div class="stack">
-          <button type="button" class="card spread-card" id="sickToggle" aria-pressed="${localTag.sick}">
-            <div class="v"><h2>Mark unwell</h2><small>Exclude today from baselines</small></div>
-            <span class="toggle-track${localTag.sick ? ' on' : ''}" aria-hidden="true"><span class="toggle-knob"></span></span>
-          </button>
+          <section class="card spread-card">
+            <div class="v"><h2>Mark unwell${info('Mark unwell')}</h2><small>Exclude today from baselines</small></div>
+            <button type="button" class="stretch-link" id="sickToggle" aria-label="Mark unwell" aria-pressed="${localTag.sick}">
+              <span class="toggle-track${localTag.sick ? ' on' : ''}" aria-hidden="true"><span class="toggle-knob"></span></span>
+            </button>
+          </section>
           <section class="card">
             <h2>Last 30 days</h2>
             <div class="items">${recentCounts}</div>
@@ -2229,12 +2425,12 @@ function pagePatterns() {
     return { label: h.label, y, n };
   });
 
-  const maxSpan = Math.max(15, ...impacts.flatMap((x) => [Math.abs(x.ciLow || 0), Math.abs(x.ciHigh || 0), Math.abs(x.delta || 0)]));
+  const maxSpan = Math.ceil(Math.max(15, ...impacts.flatMap((x) => [Math.abs(x.ciLow || 0), Math.abs(x.ciHigh || 0), Math.abs(x.delta || 0)])));
   const forestRows = impacts.map((imp, i) => {
     const crosses = (imp.ciLow || 0) * (imp.ciHigh || 0) <= 0;
     const col = crosses ? 'mut' : (imp.delta < 0 ? 'c' : 'a');
     const g = PS.plot(`ci-${i}`, isMob ? 42 : 52, ({ w, h, ln, circle }) => {
-      const X = (v) => w / 2 + clamp(v / maxSpan, -0.92, 0.92) * (w / 2);
+      const X = (v) => w / 2 + (v / maxSpan) * (w / 2 - 7);
       ln([[w / 2, 0], [w / 2, h]], 'faint');
       ln([[X(imp.ciLow), h / 2], [X(imp.ciHigh), h / 2]], col, 3);
       for (const end of [imp.ciLow, imp.ciHigh]) ln([[X(end), h / 2 - 4], [X(end), h / 2 + 4]], col, 1.5);
@@ -2242,15 +2438,15 @@ function pagePatterns() {
       circle(X(imp.delta), h / 2, 5, col);
     }, { width: '100%', label: `${imp.label} confidence interval` });
     return `<button type="button" class="item" data-pi="${i}">
-      <div class="v" style="width:${isMob ? '106px' : '150px'};flex-shrink:0"><b>${UI.patternIdx === i ? ink('b', esc(imp.label)) : esc(imp.label)}</b><small>${imp.yesN} yes · ${imp.noN} no</small></div>
+      <div class="v"><b>${UI.patternIdx === i ? ink('b', esc(imp.label)) : esc(imp.label)}</b><small>${imp.yesN} yes · ${imp.noN} no</small></div>
       <div class="grow">${g}</div>
-      <b style="width:46px;flex-shrink:0;text-align:right;color:var(--${col})">${signed(imp.delta)}</b>
+      <b style="color:var(--${col})">${signed(imp.delta)}</b>
     </button>`;
   }).join('');
 
   const sel = impacts[UI.patternIdx] || null;
   const detailHtml = sel ? `<section class="card">
-    <div class="spread"><h2>${esc(sel.label)}</h2><div class="val">${signed(sel.delta)} pts</div></div>
+    <div class="spread"><h2 class="habit-label">${esc(sel.label)}</h2><div class="val">${signed(sel.delta)} pts</div></div>
     <div class="spread"><small>Bootstrap · 90% CI</small><b>${signed(sel.ciLow)} to ${signed(sel.ciHigh)}</b></div>
     <div class="row">${PS.gauge((sel.yesN + sel.noN) / 90, 'a', 0, (sel.yesN + sel.noN) / 90, false)}<small>${sel.yesN + sel.noN} paired days</small></div>
     <small>${(sel.ciLow || 0) * (sel.ciHigh || 0) <= 0 ? 'Interval crosses zero. Direction unclear.' : 'Association only. Other factors may contribute.'}</small>
@@ -2264,14 +2460,14 @@ function pagePatterns() {
     <div class="page-body">
       <div class="split">
         <section class="card">
-          <div class="spread"><h2>Next-day recovery</h2><small>90% interval · Points</small></div>
-          <div class="items" id="forestList">${forestRows || '<p class="calm">No behaviors have reached 4 Yes and 4 No days yet.</p>'}</div>
+          <div class="spread"><h2>Next-day recovery${info('Next-day recovery')}</h2><small>90% interval · Points</small></div>
+          <div class="items impact-list" id="forestList">${forestRows ? impactAxis(maxSpan) : ''}${forestRows || '<p class="calm">No behaviors have reached 4 Yes and 4 No days yet.</p>'}</div>
         </section>
         <div class="stack">
           ${detailHtml}
           <section class="card">
             <h2>Still collecting</h2>
-            <div class="items">${collecting.map((c) => `<div class="item"><b>${esc(c.label)}</b><small>${c.y}/4 Yes · ${c.n}/4 No</small></div>`).join('') || '<p class="calm">All tracked habits have enough samples.</p>'}</div>
+            <div class="items collecting">${collecting.map((c) => `<div class="item"><b>${esc(c.label)}</b><small>${c.y}/4 Yes · ${c.n}/4 No</small></div>`).join('') || '<p class="calm">All tracked habits have enough samples.</p>'}</div>
             <small>At least 4 Yes and 4 No entries required.</small>
           </section>
           ${ctaLink('#/journal', 'Daily check-in')}
@@ -2316,7 +2512,7 @@ function pageCoach() {
 
   $('#view').innerHTML = `
     <div class="page-title">
-      <div class="page-title-left"><h1>Coach</h1><small>Wellness guidance only · not medical advice</small></div>
+      <div class="page-title-left"><h1>Coach${info('Coach grounding and privacy')}</h1><small>Wellness guidance only · not medical advice</small></div>
       <div class="row wrap">
         ${cs.configured && pathLabel ? `<span class="pill real"><i></i>${esc(pathLabel)}</span>` : ''}
         <button type="button" class="btn ghost compact" id="ctxBtn" aria-expanded="false" aria-controls="ctx">What Coach sees</button>
@@ -2518,7 +2714,7 @@ function pageCoach() {
 // ---------------- VIEW 16: DATA SOURCES & SETTINGS (#/sources, #/data, #/settings) ----------------
 function groupImports(list) {
   const out = [];
-  const srcName = (s) => (s === 'health-connect' ? 'Phone sync' : s === 'google-health-api' ? 'Google Health API' : 'Upload');
+  const srcName = (s) => (s === 'google-health-api' ? 'Google Health API' : s === 'health-connect' ? 'Legacy phone sync' : 'Upload');
   for (const item of (list || []).slice().reverse()) {
     const t = Date.parse(item.at) || 0;
     const src = item.source || 'upload';
@@ -2574,9 +2770,17 @@ function pageSources() {
       </div>
     </div>
     <div class="page-body">
+      <section class="card tight" id="appearance">
+        <h2 id="appearanceTitle">Appearance</h2>
+        <div class="seg" role="radiogroup" aria-labelledby="appearanceTitle">
+          <button type="button" role="radio" data-theme-pref="light">Light</button>
+          <button type="button" role="radio" data-theme-pref="dark">Dark</button>
+          <button type="button" role="radio" data-theme-pref="system">Device</button>
+        </div>
+      </section>
       <div class="split">
         <section class="card" id="covCard">
-          <div class="spread"><h2>30-day coverage</h2><small>${D.isSample ? 'Sample dataset' : `${realDays} recorded days`}</small></div>
+          <div class="spread"><h2>30-day coverage${info('30-day coverage')}</h2><small>${D.isSample ? 'Sample dataset' : `${realDays} recorded days`}</small></div>
           ${covHtml('Sleep & vitals', `${rows30.filter((r) => r.sleep_minutes != null || r.hrv != null).length}/30 days`, (r) => r.sleep_minutes != null || r.hrv != null, 'a', 0)}
           <div class="line"></div>
           ${covHtml('Steps & movement', `${rows30.filter((r) => r.steps != null).length}/30 days`, (r) => r.steps != null, 'b', 1)}
@@ -2597,7 +2801,7 @@ function pageSources() {
               <a class="btn ghost compact" href="/api/export.json" download>JSON</a>
               ${realDays ? '<button type="button" class="btn danger compact" id="clearReal">Delete data</button>' : ''}
             </div>
-            ${grouped.length ? `<details class="mini-disc"><summary>Sync history (${grouped.length})</summary>${importsHtml}</details>` : ''}
+            ${grouped.length ? `<details class="mini-disc"><summary>Sync history (${grouped.length})<svg class="disc-chev" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></summary>${importsHtml}</details>` : ''}
           </section>
         </div>
       </div>
@@ -2617,9 +2821,9 @@ function pageSources() {
       </section>
 
       <div class="split even2" id="syncCardsGrid">
-        <section class="card" id="ghCard"><h2>Google Health API</h2><p class="calm">Loading…</p></section>
+        <section class="card" id="ghCard"><h2>Google Health API${info('Google Health API')}</h2><p class="calm">Loading…</p></section>
         <section class="card">
-          <h2>Upload Takeout export</h2>
+          <h2>Upload Takeout export${info("Takeout upload")}</h2>
           <div class="drop" id="drop">
             <p><b>Drop Takeout .zip or folder</b><br>JSON &amp; CSV exports also supported</p>
             <div class="row" style="justify-content:center">
@@ -2635,6 +2839,8 @@ function pageSources() {
 
   PS.paintAll($('#view'));
 
+  bindThemeControl($('#appearance .seg'));
+  syncThemeControls();
   $('#covCard').onclick = (e) => {
     const b = e.target.closest('[data-srcidx]');
     if (!b) return;
@@ -2691,7 +2897,6 @@ function pageSources() {
   $('#fileIn').onchange = (e) => uploadFiles([...e.target.files].map((f) => ({ file: f, path: f.name })));
   $('#dirIn').onchange = (e) => uploadFiles([...e.target.files].map((f) => ({ file: f, path: f.webkitRelativePath || f.name })));
 
-  if (window.hcCard) window.hcCard($('#syncCardsGrid'));
   initGoogleHealthCard();
 }
 
@@ -2725,7 +2930,7 @@ function initGoogleHealthCard() {
       ? `<div class="row wrap"><button type="button" class="btn compact" id="ghSyncNow"${s.syncing ? ' disabled' : ''}>${s.syncing ? 'Syncing…' : 'Sync now'}</button><button type="button" class="btn ghost compact" id="ghSync90"${s.syncing ? ' disabled' : ''}>Sync 90 days</button><a class="btn ghost compact" href="/oauth/start?switch=1">Switch account</a><button type="button" class="btn danger compact" id="ghDisconnect"${s.syncing ? ' disabled' : ''}>Disconnect</button></div>`
       : s.clientConfigured ? `<div class="row wrap"><a class="btn compact" href="/oauth/start">Connect Google</a>${!s.fromEnv ? '<button type="button" class="btn ghost compact" id="ghEditCfg">OAuth client</button>' : ''}</div>` : '';
     const showForm = !s.clientConfigured;
-    card.innerHTML = `<div class="spread"><h2>Google Health API</h2>${pill}</div>
+    card.innerHTML = `<div class="spread"><h2>Google Health API${info('Google Health API')}</h2>${pill}</div>
       ${noteText ? `<p class="note" style="color:var(--${isErr ? 'c' : 'a'})">${esc(noteText)}</p>` : ''}
       <p class="note">${s.connected ? `<b>${esc(acctLabel)}</b>${lastSync ? ` · synced ${esc(lastSync)}` : ''}.${s.syncing ? ' Syncing…' : bgNote}` : 'Direct 15-min cloud sync for sleep, steps, HRV, SpO₂ & intraday HR.'}</p>
       ${s.lastError && !s.syncing ? `<p class="note" style="color:var(--c)">Last sync note: ${esc(MSG[s.lastError] || s.lastError)}</p>` : ''}
@@ -2767,7 +2972,7 @@ function initGoogleHealthCard() {
   };
 
   api('/api/google-health/status').then((r) => (r.ok ? r.json() : Promise.reject())).then((s) => renderCard(s))
-    .catch(() => { if (card.isConnected) card.innerHTML = '<h2>Google Health API</h2><p class="calm">Unavailable in offline preview.</p>'; });
+    .catch(() => { if (card.isConnected) card.innerHTML = `<h2>Google Health API${info('Google Health API')}</h2><p class="calm">Unavailable in offline preview.</p>`; });
 }
 
 async function filesFromDrop(dt) {
@@ -2828,7 +3033,7 @@ const ROUTES = {
 };
 
 const TAB_LABEL = { today: 'Today', trends: 'Trends', journal: 'Journal', coach: 'Coach', sources: 'Today' };
-const BRAND_SVG = `<svg viewBox="0 0 32 26" width="30" height="26" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" aria-hidden="true"><path d="M2 10C10 10 9 2 16 2S23 10 30 10"/><path d="M2 16C10 16 9 8 16 8S23 16 30 16"/><path d="M2 22C10 22 9 14 16 14S23 22 30 22"/></svg><span>Air Health</span>`;
+const BRAND_SVG = `<svg viewBox="0 0 32 32" width="26" height="26" fill="currentColor" aria-hidden="true"><path d="M2 4Q16 12 30 4C27 20 5 20 2 4Z"/><circle cx="16" cy="24" r="4"/></svg><span>Poise</span>`;
 
 let _wasKeyboard = false;
 document.addEventListener('keydown', () => { _wasKeyboard = true; }, true);
@@ -2848,7 +3053,7 @@ function render({ keepScroll = false, motion = true } = {}) {
     if (cfg.top) {
       brand.className = 'brand';
       brand.href = '#/today';
-      brand.setAttribute('aria-label', 'Air Health, Today');
+      brand.setAttribute('aria-label', 'Poise, Today');
       brand.innerHTML = BRAND_SVG;
     } else {
       const parentTab = cfg.tab === 'sources' ? 'today' : cfg.tab;
@@ -2893,6 +3098,19 @@ function render({ keepScroll = false, motion = true } = {}) {
 
 window.addEventListener('hashchange', () => { PS.resetCursors(); render(); });
 
+// Keep form drafts intact. Only views with breakpoint-dependent plot markup need a rebuild.
+let resizeFrame;
+for (const breakpoint of [360, 760]) {
+  matchMedia(`(max-width: ${breakpoint}px)`).addEventListener('change', () => {
+    cancelAnimationFrame(resizeFrame);
+    resizeFrame = requestAnimationFrame(() => {
+      if (document.querySelector('.ring, #forestList, #sleepTimelineMount, #ageSpectrum')) {
+        render({ keepScroll: true, motion: false });
+      }
+    });
+  });
+}
+
 // Boot
 (async function boot() {
   try {
@@ -2900,7 +3118,7 @@ window.addEventListener('hashchange', () => { PS.resetCursors(); render(); });
     render({ motion: false });
   } catch (err) {
     if (err.message !== 'auth') {
-      $('#view').innerHTML = `<div class="empty-state"><p>Could not load Air Health (${esc(err.message)}).</p><button type="button" class="btn compact" style="margin-top:12px" onclick="location.reload()">Retry</button></div>`;
+      $('#view').innerHTML = `<div class="empty-state"><p>Could not load Poise (${esc(err.message)}).</p><button type="button" class="btn compact" style="margin-top:12px" onclick="location.reload()">Retry</button></div>`;
     }
   }
 })();

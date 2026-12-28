@@ -1,5 +1,5 @@
 'use strict';
-// Offline smoke & regression test for Poolside Rich Air Health dashboard.
+// Offline smoke & regression test for Poolside Rich Poise dashboard.
 // Playwright serves only bundled assets and synthetic API responses.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -66,13 +66,13 @@ async function test() {
 
     let activeDashboard = sampleDash;
     const personalSettings = { stepGoal: 10000, sleepGoalMinutes: 450, displayName: 'Alex', age: 29, sex: 'male' };
-    const phone = { paired: true, origins: [], device: { name: 'Test phone', pairedAt: 1 } };
     const dates = sampleDash.rows.map((row) => row.date);
     const last = sampleDash.rows.at(-1);
     const previous = sampleDash.rows.at(-2);
     Object.assign(last, { recovery: null, sleep_minutes: null, steps: 6000, steps_hourly: Array(24).fill(250) });
 
-    let recoveryRequest;
+    let googleStatus = {};
+    let coachAnswer = '**Test response**';
     let failDayTag = false;
     let failStatus = false;
     let coachDelayMs = 0;
@@ -117,9 +117,8 @@ async function test() {
       if (name === '/api/coach') {
         lastCoachBody = request.postDataJSON();
         if (coachDelayMs > 0) await new Promise((r) => setTimeout(r, coachDelayMs));
-        return reply({ answer: '**Test response**' });
+        return reply({ answer: coachAnswer });
       }
-      if (name === '/api/hc/info') return reply(phone);
       if (name === '/api/day-tag') {
         tagPostCount++;
         tagInFlight++;
@@ -136,13 +135,9 @@ async function test() {
         return reply({ ok: true, tag: request.postDataJSON() });
       }
       if (name === '/api/google-health/status') {
-        return reply({ available: true, clientConfigured: false, fromEnv: false, redirectUri: 'http://dashboard.test/oauth/callback', configured: false, connected: false, revoked: false, syncing: false });
+        return reply({ available: true, clientConfigured: false, fromEnv: false, redirectUri: 'http://dashboard.test/oauth/callback', configured: false, connected: false, revoked: false, syncing: false, ...googleStatus });
       }
-      if (name === '/api/hc/resync') {
-        recoveryRequest = request.postDataJSON();
-        return reply({ ...phone, sleepResync: { days: 3 } });
-      }
-      if (name === '/' || /^\/(fonts|vendor)\//.test(name) || ['/styles.css', '/app.js', '/poolside.js', '/hc.js'].includes(name)) {
+      if (name === '/' || /^\/(fonts|vendor)\//.test(name) || ['/styles.css', '/favicon.svg', '/app.js', '/poolside.js'].includes(name)) {
         return route.fulfill({ path: path.join(__dirname, '../public', name === '/' ? 'index.html' : name) });
       }
       return route.abort();
@@ -154,18 +149,60 @@ async function test() {
       'journal', 'patterns', 'coach', 'sources',
     ];
 
-    for (const width of [1600, 390, 320]) {
+    const checkHeader = async (width) => {
+      const ok = await page.evaluate(async () => {
+        await document.fonts.ready;
+        const rect = (sel) => document.querySelector(sel).getBoundingClientRect();
+        const nav = rect('.primary-nav');
+        return rect('#brandSlot').right <= nav.left && nav.right <= rect('.top-actions').left
+          && document.documentElement.scrollWidth <= innerWidth;
+      });
+      assert.ok(ok, `header overlaps or overflows at ${width}px`);
+    };
+
+    const checkRings = async () => {
+      const failures = await page.evaluate(async () => {
+        await document.fonts.ready;
+        return [...document.querySelectorAll('.ring')].filter((el) => {
+          const ring = el.querySelector('canvas').getBoundingClientRect();
+          const num = el.querySelector('.num').getBoundingClientRect();
+          const dx = Math.abs(num.left + num.width / 2 - ring.left - ring.width / 2);
+          const digits = el.querySelector('.num span');
+          const style = getComputedStyle(digits);
+          const c = document.createElement('canvas').getContext('2d');
+          c.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+          const m = c.measureText(digits.textContent);
+          const inkCenter = digits.getBoundingClientRect().left + (m.actualBoundingBoxRight - m.actualBoundingBoxLeft) / 2;
+          const inkDx = Math.abs(inkCenter - ring.left - ring.width / 2);
+          return dx > 0.5 || inkDx > 0.5 || num.width > ring.width * 0.58 || el.querySelector('small').offsetWidth > ring.width * 0.56;
+        }).map((el) => el.innerText);
+      });
+      assert.deepEqual(failures, [], 'ring text must stay centered inside the arc');
+    };
+
+    for (const width of [1600, 1024, 820, 768, 390, 320]) {
       activeDashboard = sampleDash;
       failDayTag = false;
       await page.setViewportSize({ width, height: 900 });
       await page.goto('http://dashboard.test/#/today');
       await page.waitForSelector('#throughMount canvas');
 
+      assert.equal(await page.title(), 'Poise');
+      assert.equal(await page.innerText('#brandSlot'), 'Poise');
+      assert.equal(await page.getAttribute('#brandSlot', 'aria-label'), 'Poise, Today');
+      if (width > 760) await checkHeader(width);
       // Check fallback recovery & sleep provenance on Today when latest day lacks them
       assert.equal(await page.innerText('.rings .card:first-child .num'), String(previous.recovery));
       assert.match(await page.innerText('.rings .card:nth-child(2)'), /Logged Jun 13/);
 
       if (width === 1600) {
+        const icon = await page.getAttribute('link[rel="icon"]', 'href');
+        assert.equal(icon, '/favicon.svg');
+        await page.evaluate(async (src) => {
+          const image = new Image();
+          image.src = src;
+          await image.decode();
+        }, icon);
         assert.equal(await page.evaluate(() => window.hm(479.6)), '8h 00m', 'hm(479.6) must round to 8h 00m');
         // Bespoke calendar popover + day stepping
         await page.click('#dayJumpBtn');
@@ -184,9 +221,29 @@ async function test() {
       }
 
       if (width === 320) {
+        const about = '.rings .info-btn[aria-label="About Recovery"]';
+        await page.click(about);
+        await page.waitForSelector('.info-pop[role="dialog"]');
+        assert.equal(await page.getAttribute(about, 'aria-expanded'), 'true');
+        assert.ok(await page.evaluate(() => {
+          const r = document.querySelector('.info-pop').getBoundingClientRect();
+          return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight
+            && document.documentElement.scrollWidth <= innerWidth;
+        }));
+        await page.keyboard.press('Escape');
+        assert.equal(await page.getAttribute(about, 'aria-expanded'), 'false');
+        assert.equal(await page.locator('.info-pop').count(), 0);
+        await page.click(about);
+        await page.click(about);
+        assert.equal(await page.locator('.info-pop').count(), 0);
+        await page.click(about);
+        await page.click('h1');
+        assert.equal(await page.locator('.info-pop').count(), 0);
+        await page.click(about);
         // Calendar popover must stay inside 320px viewport
         await page.click('#dayJumpBtn');
         await page.waitForSelector('.cal-pop:not([hidden])');
+        assert.equal(await page.locator('.info-pop').count(), 0);
         const calOverflow = await page.evaluate(() => {
           const r = document.querySelector('.cal-pop').getBoundingClientRect();
           return document.documentElement.scrollWidth > innerWidth || r.left < -1 || r.right > innerWidth + 1;
@@ -201,7 +258,7 @@ async function test() {
         await page.goto(`http://dashboard.test/#/${route}`);
         await page.waitForSelector('main h1');
         if (route === 'today') await page.waitForSelector('#throughMount canvas');
-        if (route === 'sources') await page.waitForSelector('#hcSleepResync');
+        if (route === 'sources') await page.waitForSelector('#ghCard h2');
 
         const layoutOk = await page.evaluate(() => {
           const overflow = document.documentElement.scrollWidth > innerWidth;
@@ -212,6 +269,59 @@ async function test() {
         });
         assert.equal(layoutOk.overflow, false, `${route} overflowed at ${width}px`);
         assert.equal(layoutOk.skip, false, `${route} skipped heading level at ${width}px: ${JSON.stringify(layoutOk.hs)}`);
+
+        if (width > 760) await checkHeader(width);
+        await checkRings();
+        if (route === 'today' || route === 'movement') {
+          const heading = page.locator('.step-heading');
+          assert.match(await heading.innerText(), route === 'today' ? /6,000 steps\s+of 10,000/ : /6,000 steps\s+10,000 goal/);
+          const aligned = await heading.evaluate((el) => {
+            const goal = el.querySelector('small').getBoundingClientRect();
+            const icon = el.querySelector('button').getBoundingClientRect();
+            return icon.left >= goal.right && icon.top < goal.bottom && icon.bottom > goal.top;
+          });
+          assert.ok(aligned, `Steps help must follow the goal at ${width}px`);
+        }
+        if (route === 'sources') {
+          const appearance = page.getByRole('radiogroup', { name: 'Appearance' });
+          assert.equal(await appearance.isVisible(), width <= 760);
+          if (width === 390) {
+            await page.emulateMedia({ colorScheme: 'light' });
+            await page.click('#themeCtl [data-theme-pref="dark"]');
+            assert.ok(await appearance.getByRole('radio', { name: 'Dark' }).isChecked());
+            await appearance.getByRole('radio', { name: 'Light' }).click();
+            assert.equal(await page.getAttribute('html', 'data-theme'), 'light');
+            await appearance.getByRole('radio', { name: 'Light' }).press('End');
+            assert.ok(await appearance.getByRole('radio', { name: 'Device' }).isChecked());
+            assert.equal(await page.evaluate(() => localStorage.getItem('air-theme')), null);
+            await page.emulateMedia({ colorScheme: 'dark' });
+            await page.waitForSelector('html[data-theme="dark"]');
+            assert.equal(await page.getAttribute('#themeCtl [aria-checked="true"]', 'data-theme-pref'), 'system');
+            await page.emulateMedia({ colorScheme: 'light' });
+          }
+        }
+        assert.ok(await page.locator('main .info-btn[aria-haspopup="dialog"]').count(), `missing help on ${route}`);
+        if (route === 'trends') {
+          const banner = page.locator('.page-body > .fitness-banner[href="#/fitness-age"]');
+          assert.ok(await banner.isVisible());
+          assert.ok(await banner.evaluate((el) => el.getBoundingClientRect().bottom < innerHeight - 68));
+        }
+        if (route === 'history') {
+          assert.equal(await page.locator('.history-list a').count(), 30);
+          assert.ok(await page.locator('.history-list').evaluate((el) => el.clientHeight <= 280 && el.scrollHeight > el.clientHeight));
+          const historyOrderOk = await page.evaluate(() => {
+            const chart = document.querySelector('.split > section.card').getBoundingClientRect();
+            const list = document.querySelector('.history-list').getBoundingClientRect();
+            const avgs = document.querySelector('.period-averages').getBoundingClientRect();
+            const btn = document.querySelector('.split .stack > a.btn[href="#/trends"]').getBoundingClientRect();
+            return btn.top >= avgs.bottom - 1 && avgs.top >= list.bottom - 1 && (innerWidth > 1040 || list.top >= chart.bottom - 1);
+          });
+          assert.ok(historyOrderOk, `History layout order inconsistent at ${width}px`);
+        }
+        if (route === 'fitness-age') {
+          assert.ok(await page.locator('#ageSpectrum canvas').isVisible());
+          assert.ok(await page.locator('.age-lever a[href^="#/coach?q="]').isVisible());
+        }
 
         // Planner wake-time popover check
         if (route === 'planner' && width === 320) {
@@ -319,15 +429,80 @@ async function test() {
           assert.ok(!(await page.innerText('#msgs')).includes('Test response'));
           coachDelayMs = 0;
         }
-
-        // Health Connect sleep recovery button
-        if (route === 'sources' && width === 1600) {
-          await page.click('#hcSleepResync');
-          await page.waitForSelector('#hcSleepResync:has-text("requested")');
-          assert.deepEqual(recoveryRequest, { sleep: true, days: 3 });
-        }
       }
     }
+
+    // Exercise the same API boundary with missing and unusually dense readings.
+    const stress = structuredClone(realDash);
+    activeDashboard = stress;
+    const recent = stress.rows.at(-1);
+    Object.assign(recent, {
+      steps: 13050, steps_hourly: null, strain: 17.4, strain_target: { low: 12.2, high: 15.3 },
+      recovery: 100, sleep_minutes: 825, sleep_score_val: null,
+    });
+    stress.sleep = [];
+    stress.meta = { updatedAt: '2025-06-14T12:00:00Z' };
+    stress.habits[0].label = 'MindfulnessWithoutNotifications';
+    Object.assign(recent.health_monitor.vitals[0], { value: null, pos: 0.5 });
+    stress.exercises = [6, 12, 14, 20, 16].map((duration_min, i) => ({
+      date: recent.date, name: 'Walk', start: recent.date + 'T1' + (i + 1) + ':00:00', duration_min,
+    }));
+    stress.fitnessAge.factors[0].years = 4.5;
+    googleStatus = { connected: true, clientConfigured: true, email: 'bartholomew.fitzgerald@northwind-industries-holdings.example.com',
+      lastError: 'GOOGLE_HEALTH_ACTIVITY_DATA_SOURCE_UNAVAILABLE' };
+    await page.goto('http://dashboard.test/?fixture=dense#/today');
+    await page.waitForSelector('#throughMount canvas');
+    assert.match(await page.innerText('#throughCard'), /5 workouts · 68m/);
+    assert.match(await page.innerText('main'), /\+3,050 over goal/);
+    assert.match(await page.innerText('.rings'), /13h 45m/);
+    assert.equal(await page.locator('.vital-row:first-child .gauge em').count(), 0);
+    for (const width of [768, 820, 900, 1024, 1100, 1280, 1440, 390, 360, 320]) {
+      await page.setViewportSize({ width, height: 900 });
+      const ringSize = width <= 360 ? 84 : width <= 760 ? 96 : 130;
+      await page.waitForFunction((n) => document.querySelector('.ring canvas')?.clientWidth === n, ringSize);
+      if (width > 760) await checkHeader(width);
+      await checkRings();
+    }
+    await page.click('.fitness-jump');
+    await page.waitForSelector('#ageSpectrum');
+    assert.match(await page.innerText('#ageSpectrum'), /29 yr/);
+    assert.match(await page.innerText('.impact-axis'), /\+5/);
+    await page.click('.age-lever a');
+    await page.waitForSelector('#q');
+    assert.match(await page.inputValue('#q'), /fitness age/);
+    coachAnswer = '| Daily measure | Monday | Tuesday | Wednesday | Thursday | Friday |\n|---|---|---|---|---|---|\n| Recovery | 82 | 73 | 84 | 75 | 76 |';
+    await page.press('#q', 'Enter');
+    await page.waitForSelector('.msg.md table');
+    assert.ok(await page.locator('.msg.md table').last().evaluate((el) => el.scrollWidth > el.clientWidth && el.getBoundingClientRect().right <= innerWidth));
+    for (const route of ['sources', 'journal', 'patterns', 'movement']) {
+      await page.goto('http://dashboard.test/#/' + route);
+      if (route === 'sources') await page.waitForSelector('#ghSyncNow');
+      if (route === 'journal') {
+        await page.click('[data-info="Mark unwell"]');
+        assert.equal(await page.getAttribute('#sickToggle', 'aria-pressed'), 'false');
+        await page.keyboard.press('Escape');
+      }
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), route + ' overflowed with long labels');
+    }
+    assert.match(await page.innerText('.hourly-empty'), /13,050 steps/);
+    assert.equal(await page.locator('[data-out="Steps"]').count(), 0);
+    recent.steps_hourly = Array(24).fill(0);
+    recent.steps = 10000;
+    recent.recovery = 57;
+    recent.sleep_score_val = 75;
+    recent.strain = 21;
+    await page.reload();
+    await page.waitForSelector('.hourly-empty');
+    assert.match(await page.innerText('.hourly-empty'), /10,000 steps/);
+    await page.click('[data-mt="1"]');
+    await page.waitForSelector('#movePulseMount canvas');
+    await page.goto('http://dashboard.test/#/today');
+    await page.waitForSelector('#throughMount canvas');
+    assert.match(await page.innerText('main'), /Goal reached/);
+    await checkRings();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.waitForFunction(() => document.querySelector('.ring canvas')?.clientWidth === 130);
+    await checkRings();
 
     // Verify coarse-pointer 16px input rule across mobile
     const coarseCtx = await browser.newContext({ hasTouch: true, viewport: { width: 390, height: 844 } });
@@ -337,9 +512,8 @@ async function test() {
       const name = url.pathname;
       if (name === '/api/dashboard') return route.fulfill({ json: sampleDash });
       if (name === '/api/status') return route.fulfill({ json: { status: sampleDash.status, coach: sampleDash.coach, sources: [], settings: personalSettings } });
-      if (name === '/api/hc/info') return route.fulfill({ json: phone });
       if (name === '/api/google-health/status') return route.fulfill({ json: { available: true, clientConfigured: false, connected: false } });
-      if (name === '/' || /^\/(fonts|vendor)\//.test(name) || ['/styles.css', '/app.js', '/poolside.js', '/hc.js'].includes(name)) {
+      if (name === '/' || /^\/(fonts|vendor)\//.test(name) || ['/styles.css', '/favicon.svg', '/app.js', '/poolside.js'].includes(name)) {
         return route.fulfill({ path: path.join(__dirname, '../public', name === '/' ? 'index.html' : name) });
       }
       return route.abort();
@@ -351,7 +525,7 @@ async function test() {
     await coarseCtx.close();
 
     assert.deepEqual(errors, []);
-    console.log('OK: all 16 Poolside Rich routes verified across 1600/390/320px, coarse 16px inputs, check-in queue, Coach isolation & HC recovery');
+    console.log('OK: all 16 Poolside Rich routes verified across 1600/1024/820/768/390/320px, coarse 16px inputs, check-in queue & Coach isolation');
   } finally {
     await browser.close();
   }
