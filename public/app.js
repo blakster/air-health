@@ -445,7 +445,7 @@ const sectionNotes = {
   'Next-day recovery': 'Each dot shows average next-day recovery after Yes minus the average after No. Poise resamples both groups to estimate a 90% confidence interval. If the line crosses zero, the direction is unclear.',
   'Coach grounding and privacy': 'When you send a message, Coach shares your conversation and a summary from the active dataset with your configured AI provider. Sample and personal chats stay separate. Open What Coach sees to review the summary.',
   '30-day coverage': 'Each mark represents a day in the last 30 days. Color indicates a recorded reading for that category, while gray marks a gap.',
-  'Google Health API': 'Sync now refreshes recent records from the connected Google account. Sync 90 days also checks up to 30 days of hourly steps. Routine sync refreshes hourly steps for yesterday and today.',
+  'Google Health API': 'Sync now refreshes recent records from the connected Google account. Sync 90 days also pulls up to 90 days of deduplicated hourly steps. Routine sync refreshes hourly steps for yesterday and today.',
   'Takeout upload': 'Choose a Google Takeout archive, folder or supported export files. Poise groups imported readings by date and merges them with your saved records.',
 };
 
