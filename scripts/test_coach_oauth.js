@@ -198,6 +198,45 @@ async function run() {
   assert.strictEqual(coach.status().configured, false);
   ok('clear keys → not configured');
 
+  // --- formPost timeout signal & single-flight pollInFlight guard ---
+  {
+    let releasePoll;
+    const pollGate = new Promise((r) => { releasePoll = r; });
+    let pollFetchCount = 0;
+    let sawSignal = false;
+    fetchImpl = async (url, opts) => {
+      if (String(url).includes('/token')) {
+        pollFetchCount++;
+        if (opts && opts.signal && typeof opts.signal.aborted === 'boolean') sawSignal = true;
+        await pollGate;
+        return jsonRes(400, { error: 'authorization_pending' });
+      }
+      return jsonRes(500, {});
+    };
+    oauth._testSetPending({
+      device_code: 'dev-sf', user_code: 'SF-1234',
+      verification_uri: 'https://auth.x.ai/activate',
+      verification_uri_complete: 'https://auth.x.ai/activate?user_code=SF-1234',
+      interval: 5, expires_at: Date.now() + 60000, next_poll_at: 0,
+    });
+    const concurrentPolls = Promise.all([
+      oauth.pollDeviceFlow(),
+      oauth.pollDeviceFlow(),
+      oauth.pollDeviceFlow(),
+      oauth.pollDeviceFlow(),
+      oauth.pollDeviceFlow(),
+    ]);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(pollFetchCount, 1, 'overlapping pollDeviceFlow calls must share 1 in-flight request');
+    assert.strictEqual(sawSignal, true, 'formPost must attach AbortSignal timeout');
+    releasePoll();
+    const results = await concurrentPolls;
+    assert.strictEqual(results.length, 5);
+    assert.ok(results.every((r) => r.status === 'pending'));
+    oauth.cancelPending();
+    ok('formPost AbortSignal timeout + single-flight pollDeviceFlow guard');
+  }
+
   // Ensure api.x.ai never used for oauth path was already asserted
   console.log(`\n${n} tests passed`);
 }
