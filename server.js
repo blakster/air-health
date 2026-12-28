@@ -109,7 +109,14 @@ app.get('/api/dashboard', (req, res) => {
   res.json({ ...a, status: effectiveStatus(ds), coach: coach.status(), sources: effectiveSources(ds) });
 });
 app.get('/api/status', (req, res) => res.json({ status: store.status(), coach: coach.status(), sources: sources.list(), settings: store.settings() }));
-app.post('/api/settings', (req, res) => res.json(store.updateSettings(req.body || {})));
+app.post('/api/settings', (req, res) => {
+  const ds = store.active();
+  const prevEff = { ...effectiveSettings(ds) };
+  const saved = store.updateSettings(req.body || {});
+  const nextEff = { ...effectiveSettings(ds) };
+  const delta = analytics.buildSettingsDelta(ds, prevEff, nextEff);
+  res.json({ ...saved, effectiveSettings: nextEff, delta });
+});
 function assertDatasetGuard(body) {
   const { expectedDataset, clearGen, accountKey } = body || {};
   const st = store.status();
@@ -136,9 +143,30 @@ app.post('/api/day-tag', (req, res) => {
     const conflict = assertDatasetGuard(req.body);
     if (conflict) return res.status(409).json({ error: conflict, code: 'DATASET_CONFLICT' });
     const { date, sick, habits } = req.body || {};
-    const curDs = store.active().isSample ? 'sample' : 'real';
+    const prevDs = store.active();
+    const curDs = prevDs.isSample ? 'sample' : 'real';
+    const prevTag = prevDs.tags && prevDs.tags[date];
+    const prevSick = !!(prevTag && prevTag.sick);
     const tag = store.setDayTag(date, { sick, habits }, { isSample: curDs === 'sample' });
-    res.json({ ok: true, date, tag, dataset: curDs, clearGen: store.getClearGeneration() });
+    const sickChanged = prevSick !== !!(tag && tag.sick);
+    const resp = { ok: true, date, tag, dataset: curDs, clearGen: store.getClearGeneration() };
+    if (sickChanged) {
+      const ds = store.active();
+      const a = analytics.build(ds, effectiveSettings(ds));
+      if (!a.empty) {
+        resp.impacts = a.impacts;
+        resp.delta = {
+          rows: a.rows.filter((r) => r.date >= date),
+          flags: a.flags,
+          recentFlags: a.recentFlags,
+          sleepPlanner: a.sleepPlanner,
+          sleepScore: a.sleepScore,
+          fitnessAge: a.fitnessAge,
+          summary: a.summary,
+        };
+      }
+    }
+    res.json(resp);
   } catch (e) {
     res.status(400).json({ error: e.message || 'bad_tag' });
   }
