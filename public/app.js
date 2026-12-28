@@ -1629,7 +1629,7 @@ function pageTrends(isHistory = false) {
     </div>
     <div class="page-body">
       ${isHistory ? '' : fitnessJump()}
-      <div class="split${isHistory ? ' history-layout' : ''}">
+      <div class="split">
         <section class="card">
           <div class="spread">
             <div class="v"><small>${metrics[k]} · Daily average${info('Period trend')}</small><div class="num">${esc(displayMetric(curAvg, k))}</div></div>
@@ -1641,7 +1641,7 @@ function pageTrends(isHistory = false) {
           ${rows.length >= 90 ? `<div class="legend">${key('faint', 'Daily readings')}${key(cols[k], 'Calendar months')}</div>` : ''}
         </section>
         <div class="stack">
-          ${isHistory ? historyLogHtml + ctaLink('#/trends', 'Back to trends') : `<section class="card">
+          ${isHistory ? historyLogHtml : `<section class="card">
             <div class="spread"><h2>Explore</h2><small>${esc(spanText)}</small></div>
             <div class="items">${exploreLinks.map(([href, label, q]) => `<a class="item" href="${href}"><b>${esc(label)}</b><span class="row"><b>${esc(q)}</b>${ico('go', 14)}</span></a>`).join('')}</div>
           </section>`}
@@ -1649,7 +1649,7 @@ function pageTrends(isHistory = false) {
             <h2>Period averages${info('Period averages')}</h2>
             <div class="items period-averages">${avgsHtml}</div>
           </section>
-          ${isHistory ? '' : ctaLink('#/history', 'Open history')}
+          ${ctaLink(isHistory ? '#/trends' : '#/history', isHistory ? 'Back to trends' : 'Open history')}
         </div>
       </div>
     </div>`;

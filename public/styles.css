@@ -1001,7 +1001,7 @@ td.num, th.num {
 }
 .period-averages .val { text-align: right; white-space: nowrap; }
 .history-list {
-  max-height: clamp(80px, 100dvh - 328px, 280px);
+  max-height: 264px;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -1084,7 +1084,6 @@ td.num, th.num {
 }
 @media (max-width: 1040px) {
   .split, .split.even2 { grid-template-columns: minmax(0, 1fr); gap: 20px; }
-  .history-layout > .stack { order: -1; }
   .rings .card, .rings .card + .card {
     flex-direction: column;
     padding: 6px 0 10px;

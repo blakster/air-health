@@ -309,7 +309,14 @@ async function test() {
         if (route === 'history') {
           assert.equal(await page.locator('.history-list a').count(), 30);
           assert.ok(await page.locator('.history-list').evaluate((el) => el.clientHeight <= 280 && el.scrollHeight > el.clientHeight));
-          assert.ok(await page.locator('.history-layout .btn').evaluate((el) => el.getBoundingClientRect().bottom <= innerHeight - 68));
+          const historyOrderOk = await page.evaluate(() => {
+            const chart = document.querySelector('.split > section.card').getBoundingClientRect();
+            const list = document.querySelector('.history-list').getBoundingClientRect();
+            const avgs = document.querySelector('.period-averages').getBoundingClientRect();
+            const btn = document.querySelector('.split .stack > a.btn[href="#/trends"]').getBoundingClientRect();
+            return btn.top >= avgs.bottom - 1 && avgs.top >= list.bottom - 1 && (innerWidth > 1040 || list.top >= chart.bottom - 1);
+          });
+          assert.ok(historyOrderOk, `History layout order inconsistent at ${width}px`);
         }
         if (route === 'fitness-age') {
           assert.ok(await page.locator('#ageSpectrum canvas').isVisible());
