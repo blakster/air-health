@@ -1459,9 +1459,13 @@ async function run() {
     //    - 14-day HR window packing packs contiguous dates newest-first
     //    - Auto-sync skips active hrBackfill; manual 90d chains behind in-flight 7d auto-sync
     {
-      // 6a) packDateWindows & mergeHeartRateDayIncremental
+      // 6a) packDateWindows, adaptive pickHrWindowDays & mergeHeartRateDayIncremental
       const packed = gh.packDateWindows(['2026-09-01', '2026-09-02', '2026-09-03', '2026-09-05', '2026-09-06'], 14);
       assert.deepEqual(packed, [['2026-09-05', '2026-09-06'], ['2026-09-01', '2026-09-02', '2026-09-03']]);
+      assert.equal(gh.pickHrWindowDays({}), 1, 'cold first sync must use 1-day parallel windows');
+      assert.equal(gh.pickHrWindowDays({ '2026-09-12': { state: 'ok', samples: 38900 } }), 1, 'dense 2s/5s Fitbit wearable must stay 1-day parallel');
+      assert.equal(gh.pickHrWindowDays({ '2026-09-12': { state: 'ok', samples: 1440 } }), 6, '1-min wearable packs 6 days per page');
+      assert.equal(gh.pickHrWindowDays({ '2026-09-12': { state: 'ok', samples: 400 } }), 14, 'sparse wearable packs up to 14 days');
 
       const baseHr = gh.mapHeartRateDay('2026-09-12', [
         { dataSource: { platform: 'FITBIT' }, heartRate: { sampleTime: { physicalTime: '2026-09-11T19:00:00Z' }, beatsPerMinute: 60 } }, // 00:30 IST
