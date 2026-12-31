@@ -895,15 +895,21 @@ async function run() {
           }
           if (u.includes('/dataTypes/heart-rate/dataPoints?')) {
             const filter = new URL(u).searchParams.get('filter') || '';
-            const m = filter.match(/>=\s*"([^"]+)"/);
-            const startMs = m ? Date.parse(m[1]) : 0;
-            // IST is UTC+05:30: add 5.5h + 60s to convert IST midnight UTC string back to YYYY-MM-DD
-            const d = startMs ? new Date(startMs + (5.5 * 3600 + 60) * 1000).toISOString().slice(0, 10) : '';
-            fetchedHrDays.push(d);
-            // Make 2026-09-08 genuinely empty (non-wear, inside the 14d routine audit window) and all other days have band HR
-            if (d === '2026-09-08') return jsonRes({ dataPoints: [] });
-            const sampleIso = new Date(startMs + 8 * 3600 * 1000).toISOString();
-            return jsonRes({ dataPoints: [{ dataSource: { platform: 'GOOGLE_FITBIT' }, heartRate: { sampleTime: { physicalTime: sampleIso }, beatsPerMinute: '66' } }] });
+            const mLo = filter.match(/>=\s*"([^"]+)"/);
+            const mHi = filter.match(/<\s*"([^"]+)"/);
+            const startMs = mLo ? Date.parse(mLo[1]) : 0;
+            const endMs = mHi ? Date.parse(mHi[1]) : (startMs + 86400 * 1000);
+            const pts = [];
+            for (let cur = startMs; cur < endMs; cur += 86400 * 1000) {
+              // IST is UTC+05:30: add 5.5h + 60s to convert IST midnight UTC string back to YYYY-MM-DD
+              const d = new Date(cur + (5.5 * 3600 + 60) * 1000).toISOString().slice(0, 10);
+              fetchedHrDays.push(d);
+              // Make 2026-09-08 genuinely empty (non-wear, inside the 14d routine audit window) and all other days have band HR
+              if (d === '2026-09-08') continue;
+              const sampleIso = new Date(cur + 8 * 3600 * 1000).toISOString();
+              pts.push({ dataSource: { platform: 'GOOGLE_FITBIT' }, heartRate: { sampleTime: { physicalTime: sampleIso }, beatsPerMinute: '66' } });
+            }
+            return jsonRes({ dataPoints: pts });
           }
           return mockFetch(url, opts);
         },
@@ -1259,8 +1265,13 @@ async function run() {
             const u = String(url);
             if (u.includes('/dataTypes/heart-rate/dataPoints?')) {
               const filter = new URL(u).searchParams.get('filter') || '';
-              // Hold the first background HR day (day 15 = 2026-08-29) and return 429 Retry-After: 60 after replacement sync cancels BG
-              if (!bgHitOnce && filter.includes('2026-08-28T18:30:00.000Z')) {
+              // Hold the background HR window covering day 15 (2026-08-29) and return 429 Retry-After: 60 after replacement sync cancels BG
+              const mLo = filter.match(/>=\s*"([^"]+)"/);
+              const mHi = filter.match(/<\s*"([^"]+)"/);
+              const loMs = mLo ? Date.parse(mLo[1]) : 0;
+              const hiMs = mHi ? Date.parse(mHi[1]) : 0;
+              const day15Ms = Date.parse('2026-08-28T18:30:00.000Z');
+              if (!bgHitOnce && loMs <= day15Ms && hiMs > day15Ms) {
                 bgHitOnce = true;
                 await bgHrGate;
                 return { ok: false, status: 429, headers: new Headers({ 'retry-after': '60' }), text: async () => '{}', body: { cancel: async () => {} } };
@@ -1315,12 +1326,18 @@ async function run() {
             const u = String(url);
             if (u.includes('/dataTypes/heart-rate/dataPoints?')) {
               const filter = new URL(u).searchParams.get('filter') || '';
-              const m = filter.match(/>=\s*"([^"]+)"/);
-              const startMs = m ? Date.parse(m[1]) : 0;
-              const d = startMs ? new Date(startMs + (5.5 * 3600 + 60) * 1000).toISOString().slice(0, 10) : '';
-              hrFetched.push(d);
-              const sampleIso = new Date(startMs + 8 * 3600 * 1000).toISOString();
-              return jsonRes({ dataPoints: [{ dataSource: { platform: 'GOOGLE_FITBIT' }, heartRate: { sampleTime: { physicalTime: sampleIso }, beatsPerMinute: '64' } }] });
+              const mLo = filter.match(/>=\s*"([^"]+)"/);
+              const mHi = filter.match(/<\s*"([^"]+)"/);
+              const startMs = mLo ? Date.parse(mLo[1]) : 0;
+              const endMs = mHi ? Date.parse(mHi[1]) : (startMs + 86400 * 1000);
+              const pts = [];
+              for (let cur = startMs; cur < endMs; cur += 86400 * 1000) {
+                const d = new Date(cur + (5.5 * 3600 + 60) * 1000).toISOString().slice(0, 10);
+                hrFetched.push(d);
+                const sampleIso = new Date(cur + 8 * 3600 * 1000).toISOString();
+                pts.push({ dataSource: { platform: 'GOOGLE_FITBIT' }, heartRate: { sampleTime: { physicalTime: sampleIso }, beatsPerMinute: '64' } });
+              }
+              return jsonRes({ dataPoints: pts });
             }
             return mockFetch(url, opts);
           },
@@ -1434,6 +1451,181 @@ async function run() {
         assert.equal(infoRev.revoked, true);
         assert.equal(infoRev.lastReport.partial, true, 'double-401 revocation must set lastReport.partial = true');
       } finally { fs.rmSync(tmpRev, { recursive: true, force: true }); }
+    }
+
+    // 6) 10WH resilience & throughput regressions:
+    //    - Circuit breaker aborts remaining tasks & skips Phase 5 HR after 3 consecutive network failures
+    //    - Incremental HR cursor merges cleanly & finalized yesterday is skipped past 01:00 local
+    //    - 14-day HR window packing packs contiguous dates newest-first
+    //    - Auto-sync skips active hrBackfill; manual 90d chains behind in-flight 7d auto-sync
+    {
+      // 6a) packDateWindows & mergeHeartRateDayIncremental
+      const packed = gh.packDateWindows(['2026-09-01', '2026-09-02', '2026-09-03', '2026-09-05', '2026-09-06'], 14);
+      assert.deepEqual(packed, [['2026-09-05', '2026-09-06'], ['2026-09-01', '2026-09-02', '2026-09-03']]);
+
+      const baseHr = gh.mapHeartRateDay('2026-09-12', [
+        { dataSource: { platform: 'FITBIT' }, heartRate: { sampleTime: { physicalTime: '2026-09-11T19:00:00Z' }, beatsPerMinute: 60 } }, // 00:30 IST
+        { dataSource: { platform: 'FITBIT' }, heartRate: { sampleTime: { physicalTime: '2026-09-11T20:00:00Z' }, beatsPerMinute: 65 } }, // 01:30 IST
+      ], null, 'Asia/Kolkata');
+      const overlapStart = Date.parse('2026-09-11T19:58:00Z') / 1000;
+      const mergedInc = gh.mergeHeartRateDayIncremental('2026-09-12', baseHr.intraday, [
+        { dataSource: { platform: 'FITBIT' }, heartRate: { sampleTime: { physicalTime: '2026-09-11T20:00:00Z' }, beatsPerMinute: 67 } },
+        { dataSource: { platform: 'FITBIT' }, heartRate: { sampleTime: { physicalTime: '2026-09-11T20:10:00Z' }, beatsPerMinute: 80 } }, // 01:40 IST
+      ], null, 'Asia/Kolkata', overlapStart);
+      assert.equal(mergedInc.status, 'ok');
+      assert.equal(mergedInc.mapped.intraday.avg[30], 60, 'earlier minute before overlap must be preserved');
+      assert.equal(mergedInc.mapped.intraday.avg[90], 67, 'overlapped minute must update cleanly');
+      assert.equal(mergedInc.mapped.intraday.avg[100], 80, 'new minute must append cleanly');
+
+      // 6b) Circuit breaker trips on consecutive network failures and skips Phase 5 HR
+      const tmpCb = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-cb-'));
+      try {
+        fs.writeFileSync(path.join(tmpCb, 'google-health-auth.json'), JSON.stringify({
+          clientId: 'cid', clientSecret: 'csec', sub: 'sub-cb', email: 'cb@example.com', grantId: 'gid-cb-1',
+          accessToken: 'at-cb', refreshToken: 'rt-cb', expiresAt: Math.floor(nowMs / 1000) + 3600,
+          lastSyncAt: new Date(nowMs - 3600 * 1000).toISOString(),
+        }));
+        let cbAttempts = 0;
+        let hrAttempted = false;
+        const connCb = gh.createConnector({
+          dataDir: tmpCb,
+          tz: 'Asia/Kolkata',
+          fetch: async (url) => {
+            cbAttempts++;
+            if (String(url).includes('/heart-rate/')) hrAttempted = true;
+            throw new Error('ECONNRESET');
+          },
+          now: () => nowMs,
+          sleep: async () => {},
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+          mergeReal: () => {},
+          saveIntraday: () => 0,
+          listIntraday: () => [],
+          getAccount: () => ({ provider: 'google', sub: 'sub-cb', email: 'cb@example.com' }),
+          setAccount: () => {},
+          hasRealData: () => true,
+          getClearGeneration: () => 0,
+        });
+        const cbRes = await connCb.sync({ days: 7 });
+        assert.equal(cbRes.ok, false);
+        assert.equal(cbRes.partial, true);
+        assert.equal(cbRes.report.circuitBroken, true);
+        assert.equal(hrAttempted, false, 'circuit breaker must skip Phase 5 HR when upstream is unreachable');
+        assert.ok(cbAttempts <= 6, `expected <= 6 attempts before circuit breaker trips, got ${cbAttempts}`);
+        assert.ok(connCb.info().failedSync && connCb.info().failedSync.metrics.includes('heart-rate'), 'skipped HR must remain queued in failedSync');
+      } finally { fs.rmSync(tmpCb, { recursive: true, force: true }); }
+
+      // 6c) Incremental HR cursor on 15-min auto-sync + skip finalized yesterday past 01:00 local
+      const tmpInc = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-inc-'));
+      try {
+        const t1Ms = Date.parse('2026-09-12T04:30:00Z'); // 10:00 IST (after 01:00 IST)
+        let curIncMs = t1Ms;
+        fs.writeFileSync(path.join(tmpInc, 'google-health-auth.json'), JSON.stringify({
+          clientId: 'cid', clientSecret: 'csec', sub: 'sub-inc', email: 'inc@example.com', grantId: 'gid-inc-1',
+          accessToken: 'at-inc', refreshToken: 'rt-inc', expiresAt: Math.floor(t1Ms / 1000) + 86400,
+          lastSyncAt: new Date(t1Ms - 3600 * 1000).toISOString(),
+        }));
+        const hrFilters = [];
+        const connInc = gh.createConnector({
+          dataDir: tmpInc,
+          tz: 'Asia/Kolkata',
+          fetch: async (url, opts) => {
+            const u = String(url);
+            if (u.includes('/heart-rate/dataPoints?')) {
+              const filter = new URL(u).searchParams.get('filter') || '';
+              hrFilters.push(filter);
+              const mLo = filter.match(/>=\s*"([^"]+)"/);
+              const mHi = filter.match(/<\s*"([^"]+)"/);
+              const loMs = mLo ? Date.parse(mLo[1]) : 0;
+              const hiMs = mHi ? Date.parse(mHi[1]) : loMs;
+              const pts = [];
+              for (let ms = loMs + 60_000; ms < hiMs; ms += 600_000) {
+                pts.push({ dataSource: { platform: 'FITBIT' }, heartRate: { sampleTime: { physicalTime: new Date(ms).toISOString() }, beatsPerMinute: 70 } });
+              }
+              return jsonRes({ dataPoints: pts });
+            }
+            return mockFetch(url, opts);
+          },
+          now: () => curIncMs,
+          sleep: async () => {},
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+          mergeReal: () => {},
+          getAccount: () => ({ provider: 'google', sub: 'sub-inc', email: 'inc@example.com' }),
+          setAccount: () => {},
+          hasRealData: () => true,
+          getClearGeneration: () => 0,
+        });
+        await connInc.sync({ days: 14, intradayDays: 14 });
+        hrFilters.length = 0;
+        curIncMs = t1Ms + 15 * 60 * 1000; // 10:15 IST
+        await connInc.sync({ days: 7, auto: true });
+        assert.equal(hrFilters.length, 1, 'finalized yesterday past 01:00 IST must be skipped on routine auto-sync');
+        const mLo2 = hrFilters[0].match(/>=\s*"([^"]+)"/);
+        assert.ok(mLo2 && Date.parse(mLo2[1]) > Date.parse('2026-09-12T04:00:00Z'), `expected incremental cursor near 09:50 IST, got ${hrFilters[0]}`);
+      } finally { fs.rmSync(tmpInc, { recursive: true, force: true }); }
+
+      // 6d) Overlap races: auto-sync skips active hrBackfill, and manual 90d chains behind in-flight 7d auto-sync
+      const tmpRace = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-race-'));
+      try {
+        fs.writeFileSync(path.join(tmpRace, 'google-health-auth.json'), JSON.stringify({
+          clientId: 'cid', clientSecret: 'csec', sub: 'sub-race', email: 'race@example.com', grantId: 'gid-race-1',
+          accessToken: 'at-race', refreshToken: 'rt-race', expiresAt: Math.floor(nowMs / 1000) + 86400,
+          lastSyncAt: new Date(nowMs - 3600 * 1000).toISOString(),
+        }));
+        let holdFirstAuto = true;
+        let releaseFirstAuto;
+        const firstAutoGate = new Promise((r) => { releaseFirstAuto = r; });
+        let bgStarted = false;
+        let releaseBg;
+        const bgGate = new Promise((r) => { releaseBg = r; });
+        const stepStarts = [];
+        const connRace = gh.createConnector({
+          dataDir: tmpRace,
+          tz: 'Asia/Kolkata',
+          fetch: async (url, opts) => {
+            const u = String(url);
+            if (u.includes('/steps/dataPoints:dailyRollUp')) {
+              const b = JSON.parse(opts.body);
+              stepStarts.push(b.range.start.date);
+              if (holdFirstAuto) { holdFirstAuto = false; await firstAutoGate; }
+            }
+            if (u.includes('/heart-rate/dataPoints?')) {
+              const filter = new URL(u).searchParams.get('filter') || '';
+              const mLo = filter.match(/>=\s*"([^"]+)"/);
+              if (mLo && Date.parse(mLo[1]) < Date.parse('2026-08-29T00:00:00Z') && !bgStarted) {
+                bgStarted = true;
+                await bgGate;
+              }
+            }
+            return mockFetch(url, opts);
+          },
+          now: () => nowMs,
+          sleep: async () => {},
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+          mergeReal: () => {},
+          saveIntraday: () => 0,
+          listIntraday: () => [],
+          getAccount: () => ({ provider: 'google', sub: 'sub-race', email: 'race@example.com' }),
+          setAccount: () => {},
+          hasRealData: () => true,
+          getClearGeneration: () => 0,
+        });
+        const pAuto7 = connRace.sync({ days: 7, auto: true });
+        await new Promise((r) => setTimeout(r, 15));
+        const pManual90 = connRace.sync({ days: 90, intradayDays: 90 });
+        releaseFirstAuto();
+        const [, resManual90] = await Promise.all([pAuto7, pManual90]);
+        assert.ok(stepStarts.some((d) => d.month <= 6), 'manual 90d sync arriving during 7d auto-sync must chain and run 90d');
+        assert.equal(resManual90.backgroundHrPending, 76);
+        for (let i = 0; i < 40 && !bgStarted; i++) await new Promise((r) => setTimeout(r, 10));
+        assert.equal(!!connRace.info().hrBackfill, true);
+        const autoDuringBg = await connRace.sync({ days: 7, auto: true });
+        assert.equal(autoDuringBg.skipped, true, 'auto-sync during active hrBackfill must skip cleanly');
+        assert.equal(!!connRace.info().hrBackfill, true, 'hrBackfill must NOT be killed by auto-sync');
+        releaseBg();
+        for (let i = 0; i < 40 && connRace.info().hrBackfill; i++) await new Promise((r) => setTimeout(r, 10));
+        assert.equal(connRace.info().hrBackfill, null);
+      } finally { fs.rmSync(tmpRace, { recursive: true, force: true }); }
     }
 
     // Disconnect revokes grant and preserves client config
