@@ -195,7 +195,40 @@ const outEl = (id) => `<b class="readout-live" data-out="${esc(id)}"></b>`;
 
 // ---------------- API & Data Loading ----------------
 const IH_MAX_CACHE = 24;
-const IH = { dates: null, cache: new Map(), last: null };
+const IH = { dates: null, cache: new Map(), inFlight: new Map(), last: null };
+const viewCleanups = [];
+function onViewCleanup(fn) { viewCleanups.push(fn); }
+let sourcesSessionSettings = null;
+let sourcesStatusInFlight = null;
+
+const DEFAULT_API_TIMEOUT_MS = 15000;
+const LONG_API_TIMEOUT_MS = 90000;
+
+function createTimeoutSignal(timeoutMs, externalSignal) {
+  const ctrl = new AbortController();
+  let timedOut = false;
+  let timer = null;
+  const onExternalAbort = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    ctrl.abort(externalSignal.reason);
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) ctrl.abort(externalSignal.reason);
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  if (timeoutMs > 0 && !ctrl.signal.aborted) {
+    timer = setTimeout(() => {
+      timer = null;
+      timedOut = true;
+      ctrl.abort(new Error('Request timed out'));
+    }, timeoutMs);
+  }
+  const cleanup = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+  };
+  return { signal: ctrl.signal, cleanup, didTimeout: () => timedOut };
+}
 
 function ihCacheGet(date) {
   const v = IH.cache.get(date);
@@ -214,18 +247,52 @@ function ihCacheSet(date, val) {
 }
 
 async function api(url, opts = {}) {
-  const headers = opts.body && !(opts.body instanceof FormData) ? { 'content-type': 'application/json', ...(opts.headers || {}) } : (opts.headers || {});
-  const r = await fetch(url, { ...opts, headers });
-  if (r.status === 401) { location.href = '/login'; throw new Error('auth'); }
-  return r;
+  const { timeoutMs: rawTimeout, signal: externalSignal, ...fetchOpts } = opts;
+  const method = (fetchOpts.method || 'GET').toUpperCase();
+  const isLong = ((url === '/api/coach' || url.startsWith('/api/coach?')) && method === 'POST')
+    || url.startsWith('/api/google-health/sync');
+  const timeoutMs = rawTimeout !== undefined ? rawTimeout : (isLong ? LONG_API_TIMEOUT_MS : DEFAULT_API_TIMEOUT_MS);
+  const headers = fetchOpts.body && !(fetchOpts.body instanceof FormData)
+    ? { 'content-type': 'application/json', ...(fetchOpts.headers || {}) }
+    : (fetchOpts.headers || {});
+  const { signal, cleanup, didTimeout } = createTimeoutSignal(timeoutMs, externalSignal);
+  try {
+    const r = await fetch(url, { ...fetchOpts, headers, signal });
+    if (r.status === 401) { location.href = '/login'; throw new Error('auth'); }
+    return r;
+  } catch (err) {
+    if (didTimeout()) {
+      const te = new Error('Request timed out');
+      te.code = 'TIMEOUT';
+      te.isTimeout = true;
+      throw te;
+    }
+    throw err;
+  } finally {
+    cleanup();
+  }
+}
+
+function abortStaleIntraday(keepDates = []) {
+  const keep = new Set(keepDates.filter(Boolean));
+  for (const [d, entry] of IH.inFlight.entries()) {
+    if (!keep.has(d)) {
+      IH.inFlight.delete(d);
+      try { entry.controller.abort(); } catch {}
+    }
+  }
 }
 
 async function load() {
   const r = await api('/api/dashboard');
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
   D = await r.json();
   buildDataIndex(D);
   IH.dates = null;
+  abortStaleIntraday([]);
   IH.cache.clear();
+  sourcesSessionSettings = null;
+  sourcesStatusInFlight = null;
   syncChatStore();
   updateStatusPill();
 }
@@ -234,24 +301,277 @@ async function ensureIntradayDates() {
   if (IH.dates) return IH.dates;
   try {
     const r = await api('/api/intraday');
+    if (!r.ok) return [];
     const j = await r.json();
     IH.dates = Array.isArray(j.dates) ? j.dates : [];
-  } catch { IH.dates = []; }
-  return IH.dates;
+    return IH.dates;
+  } catch {
+    return [];
+  }
 }
 
 async function loadIntradayDay(date) {
   if (!date) return null;
   if (IH.cache.has(date)) return ihCacheGet(date);
-  try {
-    const r = await api(`/api/intraday/${encodeURIComponent(date)}`);
-    if (!r.ok) { ihCacheSet(date, null); return null; }
-    const j = await r.json();
-    ihCacheSet(date, j);
-    return j;
-  } catch {
-    return null;
+  const existing = IH.inFlight.get(date);
+  if (existing) return existing.promise;
+  const controller = new AbortController();
+  const entry = { controller, promise: null };
+  entry.promise = (async () => {
+    try {
+      const r = await api(`/api/intraday/${encodeURIComponent(date)}`, { signal: controller.signal });
+      if (r.status === 404) {
+        ihCacheSet(date, null);
+        return null;
+      }
+      if (!r.ok) return null; // Transient 5xx/rate-limit: never poison cache
+      const j = await r.json();
+      ihCacheSet(date, j);
+      return j;
+    } catch {
+      return null; // Transient drop, timeout, or navigation abort: never poison cache
+    } finally {
+      if (IH.inFlight.get(date) === entry) IH.inFlight.delete(date);
+    }
+  })();
+  IH.inFlight.set(date, entry);
+  return entry.promise;
+}
+
+// ---------------- Local Delta-Patching Helpers (100% parity with lib/analytics.js) ----------------
+function roundDec(v, dec = 0) {
+  if (v == null || !Number.isFinite(v)) return null;
+  const f = 10 ** dec;
+  return Math.round(v * f) / f;
+}
+function medianInterp(arr) {
+  const s = (arr || []).filter((x) => x != null && Number.isFinite(x)).sort((a, b) => a - b);
+  if (!s.length) return null;
+  const idx = 0.5 * (s.length - 1);
+  const lo = Math.floor(idx), hi = Math.ceil(idx);
+  return lo === hi ? s[lo] : s[lo] + (s[hi] - s[lo]) * (idx - lo);
+}
+function hashSeedLocal(str) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+  return h;
+}
+function mulberry32Local(seed) {
+  let a = seed >>> 0;
+  return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+function bootstrapDiffLocal(yesVals, noVals, seedKey) {
+  if (yesVals.length < 4 || noVals.length < 4) return null;
+  const obs = mean(yesVals) - mean(noVals);
+  const rand = mulberry32Local(hashSeedLocal(seedKey));
+  const B = 400;
+  const diffs = new Array(B);
+  const ny = yesVals.length, nn = noVals.length;
+  for (let b = 0; b < B; b++) {
+    let sy = 0, sn = 0;
+    for (let i = 0; i < ny; i++) sy += yesVals[Math.floor(rand() * ny)];
+    for (let i = 0; i < nn; i++) sn += noVals[Math.floor(rand() * nn)];
+    diffs[b] = sy / ny - sn / nn;
   }
+  diffs.sort((a, b) => a - b);
+  const ciLow = roundDec(diffs[Math.floor(B * 0.05)], 1);
+  const ciHigh = roundDec(diffs[Math.floor(B * 0.95)], 1);
+  const delta = roundDec(obs, 1);
+  const tone = ciLow > 0 ? 'good' : (ciHigh < 0 ? 'bad' : 'neutral');
+  return { delta, ciLow, ciHigh, tone, yesN: ny, noN: nn };
+}
+function habitStateLocal(tag, id) {
+  if (!tag || !tag.habits) return null;
+  if (Array.isArray(tag.habits)) return tag.habits.includes(id) ? true : null;
+  if (typeof tag.habits === 'object') {
+    if (tag.habits[id] === true) return true;
+    if (tag.habits[id] === false) return false;
+  }
+  return null;
+}
+function recomputeImpactsLocal(rows, settings = {}) {
+  const impactWindow = (rows || []).slice(-90);
+  const habits = (D && Array.isArray(D.habits)) ? D.habits : [];
+  const stepGoal = (settings && settings.stepGoal) || 10000;
+  const behaviorDefs = [
+    { id: 'sleep_85', label: '85%+ Sleep performance', auto: true, test: (r) => (r.sleep_perf != null ? r.sleep_perf >= 85 : null) },
+    { id: 'consistent_bed', label: 'Consistent bedtime (±30m)', auto: true, test: (r, idx, arr) => {
+      if (r.bed_clock == null) return null;
+      const prior = arr.slice(Math.max(0, idx - 14), idx).map((x) => x.bed_clock).filter((x) => x != null);
+      if (prior.length < 4) return null;
+      return Math.abs(r.bed_clock - medianInterp(prior)) <= 30;
+    } },
+    { id: 'steps_goal', label: `${Math.round(stepGoal / 1000)}k+ step day`, auto: true, test: (r) => (r.steps != null ? r.steps >= stepGoal : null) },
+    { id: 'high_strain', label: 'High strain day (14+)', auto: true, test: (r) => (r.strain != null ? r.strain >= 14 : null) },
+    ...habits.map((h) => ({ id: h.id, label: h.label, auto: false, test: (r) => habitStateLocal(r.tag, h.id) })),
+  ];
+  const impacts = [];
+  for (const b of behaviorDefs) {
+    const yes = [], no = [];
+    for (let i = 0; i < impactWindow.length - 1; i++) {
+      const nextRec = impactWindow[i + 1].recovery;
+      if (nextRec == null) continue;
+      const hit = b.test(impactWindow[i], i, impactWindow);
+      if (hit === true) yes.push(nextRec);
+      else if (hit === false) no.push(nextRec);
+    }
+    const stat = bootstrapDiffLocal(yes, no, b.id);
+    if (stat) impacts.push({ id: b.id, label: b.label, auto: b.auto, ...stat });
+  }
+  impacts.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+  return impacts;
+}
+function recomputeStreaksLocal(rows, stepGoal = 10000) {
+  const goal = stepGoal || 10000;
+  const list = rows || [];
+  const last30 = list.slice(-30);
+  const todayStr = todayIST();
+  let cur = 0, best = 0, run = 0;
+  for (const r of list) {
+    if (r.steps != null && r.steps >= goal) { run++; best = Math.max(best, run); }
+    else if (r.date === todayStr) continue;
+    else run = 0;
+  }
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].steps != null && list[i].steps >= goal) cur++;
+    else if (i === list.length - 1 && (list[i].steps == null || list[i].date === todayStr)) continue;
+    else break;
+  }
+  return { goal, current: cur, longest: best, hitLast30: last30.filter((r) => r.steps >= goal).length, daysLast30: last30.filter((r) => r.steps != null).length };
+}
+function patchRowConfounderLocal(rows, idx) {
+  if (!rows || idx < 0 || idx >= rows.length) return;
+  const r = rows[idx];
+  if (!r || !r.health_monitor || !Array.isArray(r.health_monitor.vitals)) return;
+  const checked = r.health_monitor.vitals.filter((v) => v.status === 'in_range' || v.status === 'low' || v.status === 'high');
+  const fired = checked.filter((v) => v.adverseZ != null && v.adverseZ > 1.8);
+  let alertScore = fired.reduce((acc, v) => acc + Math.min(40, 22 * (v.adverseZ - 1.8)), 0);
+  const hasConfounder = ['alcohol', 'travel', 'sauna', 'hard_workout'].some((h) => habitStateLocal(r.tag, h) === true);
+  if (hasConfounder) alertScore *= 0.45;
+  alertScore = Math.min(100, Math.round(alertScore));
+  const prevShift = !!r.health_monitor.multiShift;
+  const multiShift = fired.length >= 2 && alertScore >= 25;
+  r.health_monitor.multiShift = multiShift;
+  r.health_monitor.alertLevel = !multiShift ? null : (alertScore >= 50 ? 'raised' : 'mild');
+  if (prevShift !== multiShift) {
+    const prev2 = rows.slice(Math.max(0, idx - 2), idx);
+    const twoHardDays = prev2.length === 2 && prev2.every((x) => x.strain != null && x.strain >= 14.5);
+    const base28StrainVals = rows.slice(Math.max(0, idx - 28), idx).map((x) => x.strain).filter((x) => x != null);
+    const baseStrain = base28StrainVals.length >= 10 ? mean(base28StrainVals) : null;
+    const band = r.recovery_band || 'yellow';
+    let targetLo, targetHi, targetReason;
+    if (baseStrain != null) {
+      const mult = band === 'green' ? [1.0, 1.25] : band === 'yellow' ? [0.8, 1.0] : [0.5, 0.75];
+      targetLo = baseStrain * mult[0];
+      targetHi = baseStrain * mult[1];
+      if (r.acwr != null && r.acwr > 1.3) { targetHi = Math.min(targetHi, baseStrain); targetReason = 'Capped — 7d load is building fast'; }
+      else if (r.acwr != null && r.acwr < 0.8) { targetLo *= 1.08; targetHi *= 1.08; }
+    } else {
+      [targetLo, targetHi] = band === 'green' ? [13.5, 17.5] : band === 'yellow' ? [9.5, 13.5] : [6.0, 9.5];
+    }
+    if (twoHardDays || multiShift || (r.tag && r.tag.sick)) {
+      targetLo = Math.min(targetLo, 6.0);
+      targetHi = Math.min(targetHi, 10.5);
+      targetReason = (r.tag && r.tag.sick) ? 'Rest day — marked unwell' : multiShift ? 'Easy day — multiple vitals shifted' : 'Easy day after 2 hard days';
+    }
+    targetLo = roundDec(clamp(targetLo, 4, 17), 1);
+    targetHi = roundDec(clamp(Math.max(targetHi, targetLo + 2), 6, 19.5), 1);
+    r.strain_target = { low: targetLo, high: targetHi, easyDay: !!(twoHardDays || multiShift || (r.tag && r.tag.sick)), reason: targetReason || null };
+  }
+}
+function patchDayTagLocal(date, resp, fallbackTag) {
+  if (!D || !Array.isArray(D.rows)) return false;
+  if (D.status && resp && Number.isFinite(resp.clearGen)) D.status.clearGen = resp.clearGen;
+  const rawTag = (resp && resp.tag) || fallbackTag || null;
+  const habitsMap = normalizeHabits(rawTag && rawTag.habits);
+  const sick = !!(rawTag && rawTag.sick);
+  const cleanTag = (!sick && !Object.keys(habitsMap).length) ? null : { sick, habits: habitsMap };
+  const idx = D.rows.findIndex((r) => r.date === date);
+  if (idx >= 0) D.rows[idx].tag = cleanTag;
+
+  if (resp && resp.delta) {
+    const dl = resp.delta;
+    if (Array.isArray(dl.rows) && dl.rows.length) {
+      const idxByDate = new Map(D.rows.map((r, i) => [r.date, i]));
+      for (const updated of dl.rows) {
+        const j = idxByDate.get(updated.date);
+        if (j != null) D.rows[j] = updated;
+      }
+    }
+    if (Array.isArray(dl.flags)) D.flags = dl.flags;
+    if (Array.isArray(dl.recentFlags)) D.recentFlags = dl.recentFlags;
+    if (dl.sleepPlanner !== undefined) D.sleepPlanner = dl.sleepPlanner;
+    if (dl.sleepScore !== undefined) D.sleepScore = dl.sleepScore;
+    if (dl.fitnessAge !== undefined) D.fitnessAge = dl.fitnessAge;
+    if (dl.summary !== undefined) D.summary = dl.summary;
+  } else if (idx >= 0) {
+    patchRowConfounderLocal(D.rows, idx);
+  }
+
+  if (resp && Array.isArray(resp.impacts)) D.impacts = resp.impacts;
+  else D.impacts = recomputeImpactsLocal(D.rows, D.settings);
+  return true;
+}
+function patchSettingsLocal(saved) {
+  if (!D || !D.settings) return false;
+  const prevStep = D.settings.stepGoal;
+  if (saved && saved.effectiveSettings) {
+    D.settings = { ...D.settings, ...saved.effectiveSettings };
+  } else if (saved) {
+    if (Number.isFinite(saved.stepGoal)) D.settings.stepGoal = saved.stepGoal;
+    if (Number.isFinite(saved.sleepGoalMinutes)) D.settings.sleepGoalMinutes = saved.sleepGoalMinutes;
+    if (!D.isSample) {
+      if (saved.displayName != null) D.settings.displayName = saved.displayName;
+      if (saved.age !== undefined) D.settings.age = saved.age;
+      if (saved.sex !== undefined) D.settings.sex = saved.sex;
+    }
+  }
+  const dl = saved && saved.delta;
+  if (dl && typeof dl === 'object') {
+    if (Array.isArray(dl.rowPatches) && Array.isArray(D.rows)) {
+      const rowByDate = new Map(D.rows.map((r) => [r.date, r]));
+      for (const p of dl.rowPatches) {
+        const r = rowByDate.get(p.d);
+        if (!r) continue;
+        r.sleep_need = p.sn;
+        r.sleep_debt = p.sd;
+        if ('sp' in p) r.sleep_perf = p.sp; else delete r.sleep_perf;
+        if ('ssv' in p) r.sleep_score_val = p.ssv; else r.sleep_score_val = null;
+        if ('sss' in p) r.sleep_score_src = p.sss; else r.sleep_score_src = null;
+        if ('ssa' in p) r.sleep_score_val_avg7 = p.ssa; else r.sleep_score_val_avg7 = null;
+        if (r.readiness == null) {
+          if ('rec' in p) r.recovery = p.rec;
+          if ('rsrc' in p) r.recovery_src = p.rsrc;
+          if ('rs' in p) r.readiness_state = p.rs;
+          if ('rb' in p) r.recovery_band = p.rb;
+          if ('st' in p) r.strain_target = p.st;
+          if (r.recovery_why) {
+            if ('est' in p) r.recovery_why.estimate = p.est;
+            const sf = Array.isArray(r.recovery_why.factors) && r.recovery_why.factors.find((f) => f.key === 'sleep');
+            if (sf) {
+              const sleepZ = r.sleep_perf != null ? (r.sleep_perf / 100 - 0.85) / 0.12 : null;
+              sf.value = r.sleep_perf != null ? r.sleep_perf : null;
+              sf.z = sleepZ != null ? roundDec(sleepZ, 2) : null;
+              sf.used = sleepZ != null;
+              sf.note = r.sleep_perf == null ? 'No sleep logged' : `${hm(r.sleep_minutes)} vs ${hm(r.sleep_need)} need`;
+            }
+          }
+        }
+      }
+    }
+    if (dl.sleepPlanner !== undefined) D.sleepPlanner = dl.sleepPlanner;
+    if (dl.sleepScore !== undefined) D.sleepScore = dl.sleepScore;
+    if (dl.fitnessLevel !== undefined) D.fitnessLevel = dl.fitnessLevel;
+    if (dl.fitnessAge !== undefined) D.fitnessAge = dl.fitnessAge;
+    if (dl.weekly !== undefined) D.weekly = dl.weekly;
+    if (dl.streaks !== undefined) D.streaks = dl.streaks;
+    if (Array.isArray(dl.impacts)) D.impacts = dl.impacts;
+    else if (dl.recomputeImpacts) D.impacts = recomputeImpactsLocal(D.rows, D.settings);
+  } else if (Array.isArray(D.rows) && prevStep !== D.settings.stepGoal) {
+    D.streaks = recomputeStreaksLocal(D.rows, D.settings.stepGoal);
+    D.impacts = recomputeImpactsLocal(D.rows, D.settings);
+  }
+  return true;
 }
 
 // ---------------- Data Selectors & Real Computations ----------------
@@ -1317,6 +1637,7 @@ function pageToday() {
   bindDatePicker('today', date, latestDate, obs);
   PS.paintAll($('#view'));
   const mount = $('#throughMount');
+  abortStaleIntraday([date]);
   loadIntradayDay(date).then((iday) => {
     if (!mount || !mount.isConnected) return;
     mount.innerHTML = throughDayPlotHtml('Day', isMob ? 190 : 246, date, iday, sleepObj, dayWks);
@@ -1466,6 +1787,7 @@ function pageSleep(stagesOnly = false) {
 
   if (hasSleep) {
     const mount = $('#sleepTimelineMount');
+    abortStaleIntraday(needsPrevHr ? [date, prevDateIso] : [date]);
     Promise.all([
       loadIntradayDay(date),
       needsPrevHr ? loadIntradayDay(prevDateIso) : Promise.resolve(null),
@@ -1474,6 +1796,8 @@ function pageSleep(stagesOnly = false) {
       mount.innerHTML = buildSleepCompositeHtml(sleepObj, iday, prevDay);
       PS.paintAll(mount);
     });
+  } else {
+    abortStaleIntraday([]);
   }
 }
 
@@ -1762,6 +2086,7 @@ function pageMovement(defaultTab = null) {
 
   if (UI.moveTab === 1 || UI.moveTab === 2) {
     const m = $(UI.moveTab === 1 ? '#movePulseMount' : '#moveZonesMount');
+    abortStaleIntraday([date]);
     loadIntradayDay(date).then((iday) => {
       if (!m || !m.isConnected) return;
       if (UI.moveTab === 1) {
@@ -2725,17 +3050,17 @@ function pageJournal() {
             const j = await r.json().catch(() => ({}));
             throw new Error(j.error || `HTTP ${r.status}`);
           }
+          const j = await r.json().catch(() => ({}));
+          if (!D || !Array.isArray(D.rows)) {
+            await load();
+          } else if ((D.isSample ? 'sample' : 'real') === expectedDataset
+              && (D.status && D.status.accountKey ? D.status.accountKey : 'local') === expectedAccountKey) {
+            patchDayTagLocal(date, j, payload);
+          }
           lastSickChanged = payload.sick !== q.initialSick;
           q.initialSick = payload.sick;
         }
         if (q.cancelled) return;
-        const prevKey = currentChatKey();
-        await load();
-        if (currentChatKey() !== prevKey) {
-          tagQueues.delete(tagQueueKey);
-          render({ keepScroll: true, motion: false });
-          return;
-        }
         if (!q.dirty && !q.cancelled) {
           tagQueues.delete(tagQueueKey);
           if (lastSickChanged) render({ keepScroll: true, motion: false });
@@ -2948,8 +3273,17 @@ function pageCoach() {
   const box = $('#msgs');
   const setupEl = $('#coachSetup');
   let pollTimer = null;
-  let leftTimer = null;
-  const stopPoll = () => { if (pollTimer) clearInterval(pollTimer); pollTimer = null; if (leftTimer) clearInterval(leftTimer); leftTimer = null; };
+  let pollInFlight = false;
+  let pollStopped = true;
+  let pollAbort = null;
+  let onVisChange = null;
+  const stopPoll = () => {
+    pollStopped = true;
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    if (pollAbort) { try { pollAbort.abort(); } catch {} pollAbort = null; }
+    if (onVisChange) { document.removeEventListener('visibilitychange', onVisChange); onVisChange = null; }
+  };
+  onViewCleanup(stopPoll);
 
   const paintChat = () => {
     if (!box) return;
@@ -2990,13 +3324,64 @@ function pageCoach() {
         if (!r.ok) { showMsg(j.error || 'Could not start login.', true); st.disabled = false; return; }
         const link = j.verification_uri_complete || j.verification_uri;
         $('#oauthFlow').innerHTML = `<div class="tile"><div class="val">${esc(j.user_code)}</div><p class="note"><a href="${esc(link)}" target="_blank" rel="noopener">${esc(j.verification_uri || link)}</a></p><div id="oauthLeft" class="note"></div></div>`;
-        pollTimer = setInterval(async () => {
+        stopPoll();
+        pollStopped = false;
+        const baseDelayMs = Math.max(2000, (j.interval || 5) * 1000);
+        let backoffMs = baseDelayMs;
+        const scheduleNext = (ms) => {
+          if (pollStopped || !setupEl.isConnected) { stopPoll(); return; }
+          if (document.hidden) return;
+          if (pollTimer) clearTimeout(pollTimer);
+          pollTimer = setTimeout(pollOnce, ms);
+        };
+        const pollOnce = async () => {
+          pollTimer = null;
+          if (pollStopped || !setupEl.isConnected) { stopPoll(); return; }
+          if (document.hidden || pollInFlight) return;
+          pollInFlight = true;
+          pollAbort = new AbortController();
           try {
-            const p = await (await api('/api/coach/auth/poll')).json();
-            if (p.status === 'connected') { stopPoll(); await afterCfg(); }
-            else if (p.status === 'expired' || p.status === 'error') { stopPoll(); showMsg(p.error || 'Expired', true); }
-          } catch {}
-        }, Math.max(2000, (j.interval || 5) * 1000));
+            const pr = await api('/api/coach/auth/poll', { signal: pollAbort.signal });
+            if (pollStopped || !setupEl.isConnected) { stopPoll(); return; }
+            if (!pr.ok) {
+              if (pr.status >= 400 && pr.status < 500) {
+                stopPoll();
+                showMsg(`Sign-in error (HTTP ${pr.status}).`, true);
+                if (st && st.isConnected) st.disabled = false;
+                return;
+              }
+              throw new Error(`HTTP ${pr.status}`);
+            }
+            const p = await pr.json();
+            backoffMs = baseDelayMs;
+            if (p.status === 'connected') { stopPoll(); await afterCfg(); return; }
+            if (p.status === 'idle' || p.status === 'expired' || p.status === 'error') {
+              stopPoll();
+              if (p.status !== 'idle') showMsg(p.error || 'Expired', true);
+              if (st && st.isConnected) st.disabled = false;
+              return;
+            }
+            const nextDelay = p.interval ? Math.max(baseDelayMs, p.interval * 1000) : baseDelayMs;
+            scheduleNext(nextDelay);
+          } catch (err) {
+            if (pollStopped || !setupEl.isConnected || (err && err.name === 'AbortError')) { stopPoll(); return; }
+            backoffMs = Math.min(30000, Math.max(baseDelayMs, backoffMs * 2));
+            scheduleNext(backoffMs);
+          } finally {
+            pollInFlight = false;
+            pollAbort = null;
+          }
+        };
+        onVisChange = () => {
+          if (pollStopped || !setupEl.isConnected) { stopPoll(); return; }
+          if (document.hidden) {
+            if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+          } else if (!pollInFlight && !pollTimer) {
+            scheduleNext(200);
+          }
+        };
+        document.addEventListener('visibilitychange', onVisChange);
+        scheduleNext(baseDelayMs);
       } catch { showMsg('Unable to reach server.', true); st.disabled = false; }
     };
     const disc = $('#oauthDisconnect'); if (disc) disc.onclick = async () => { if (!confirm('Disconnect SuperGrok?')) return; await api('/api/coach/auth/disconnect', { method: 'POST', body: '{}' }); await afterCfg(); };
@@ -3250,31 +3635,64 @@ function pageSources() {
   const touched = new Set();
   setForm.addEventListener('input', (e) => { if (e.target && e.target.name) touched.add(e.target.name); });
   setForm.addEventListener('change', (e) => { if (e.target && e.target.name) touched.add(e.target.name); });
+  const applyPersonalSettingsToForm = (s) => {
+    if (!s || !setForm.isConnected) return;
+    if (!touched.has('displayName') && setForm.elements.displayName) setForm.elements.displayName.value = s.displayName && s.displayName !== 'there' ? s.displayName : '';
+    if (!touched.has('stepGoal') && setForm.elements.stepGoal && Number.isFinite(s.stepGoal)) setForm.elements.stepGoal.value = s.stepGoal;
+    if (!touched.has('sleepH') && setForm.elements.sleepH && Number.isFinite(s.sleepGoalMinutes)) setForm.elements.sleepH.value = s.sleepGoalMinutes / 60;
+    if (!touched.has('age') && setForm.elements.age) setForm.elements.age.value = s.age || '';
+    if (!touched.has('sex') && setForm.elements.sex) setForm.elements.sex.value = s.sex || '';
+    profileLoaded = true;
+  };
   if (D.isSample) {
-    api('/api/status').then((r) => (r.ok ? r.json() : null)).then((j) => {
-      if (!j || !j.settings || !setForm.isConnected) return;
-      const s = j.settings;
-      if (!touched.has('displayName') && setForm.elements.displayName) setForm.elements.displayName.value = s.displayName && s.displayName !== 'there' ? s.displayName : '';
-      if (!touched.has('stepGoal') && setForm.elements.stepGoal && Number.isFinite(s.stepGoal)) setForm.elements.stepGoal.value = s.stepGoal;
-      if (!touched.has('sleepH') && setForm.elements.sleepH && Number.isFinite(s.sleepGoalMinutes)) setForm.elements.sleepH.value = s.sleepGoalMinutes / 60;
-      if (!touched.has('age') && setForm.elements.age) setForm.elements.age.value = s.age || '';
-      if (!touched.has('sex') && setForm.elements.sex) setForm.elements.sex.value = s.sex || '';
-      profileLoaded = true;
-    }).catch(() => {});
+    if (sourcesSessionSettings) {
+      applyPersonalSettingsToForm(sourcesSessionSettings);
+    } else {
+      const p = sourcesStatusInFlight || (sourcesStatusInFlight = api('/api/status')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((j) => (j && j.settings ? j.settings : null))
+        .catch(() => null)
+        .finally(() => { sourcesStatusInFlight = null; }));
+      p.then((s) => {
+        if (!s || !setForm.isConnected) return;
+        sourcesSessionSettings = s;
+        applyPersonalSettingsToForm(s);
+      });
+    }
   }
   setForm.onsubmit = async (e) => {
     e.preventDefault();
     const f = new FormData(setForm);
+    const prevSleepGoal = D && D.settings ? D.settings.sleepGoalMinutes : null;
     const body = { stepGoal: +f.get('stepGoal'), sleepGoalMinutes: round(+f.get('sleepH') * 60) };
     if (profileLoaded || touched.has('displayName')) body.displayName = String(f.get('displayName') || '').trim();
     if (profileLoaded || touched.has('age')) body.age = f.get('age') ? +f.get('age') : null;
     if (profileLoaded || touched.has('sex')) body.sex = String(f.get('sex') || '');
+    const gs0 = $('#goalStatus'); if (gs0) gs0.textContent = 'Saving…';
     try {
       const r = await api('/api/settings', { method: 'POST', body: JSON.stringify(body) });
-      if (!r.ok) throw new Error();
-      await load();
-      if (!setForm.isConnected) return;
-      render({ keepScroll: true, motion: false });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const saved = await r.json().catch(() => ({}));
+      const hasServerDelta = !!(saved && typeof saved === 'object' && ('delta' in saved || 'effectiveSettings' in saved));
+      if (!D || !hasServerDelta) {
+        await load();
+        if (!setForm.isConnected) return;
+        render({ keepScroll: true, motion: false });
+      } else {
+        patchSettingsLocal(saved);
+        if (D.isSample && sourcesSessionSettings) {
+          sourcesSessionSettings = { ...sourcesSessionSettings, ...saved };
+        }
+        if (!setForm.isConnected) return;
+        if (setForm.elements.stepGoal && Number.isFinite(saved.stepGoal)) setForm.elements.stepGoal.value = saved.stepGoal;
+        if (setForm.elements.sleepH && Number.isFinite(saved.sleepGoalMinutes)) setForm.elements.sleepH.value = saved.sleepGoalMinutes / 60;
+        if (setForm.elements.displayName && saved.displayName !== undefined && !D.isSample) {
+          setForm.elements.displayName.value = saved.displayName === 'there' ? '' : (saved.displayName || '');
+        }
+        if (setForm.elements.age && saved.age !== undefined && !D.isSample) setForm.elements.age.value = saved.age || '';
+        if (setForm.elements.sex && saved.sex !== undefined && !D.isSample) setForm.elements.sex.value = saved.sex || '';
+        touched.clear();
+      }
       const gs = $('#goalStatus'); if (gs) gs.textContent = 'Saved';
     } catch {
       const gs = $('#goalStatus'); if (gs) gs.textContent = 'Could not save goals.';
@@ -3307,10 +3725,102 @@ function initGoogleHealthCard() {
     not_configured: 'Save your Google OAuth Client ID and Secret first.',
   };
   let pollTimer = null;
-  const stopPoll = () => { if (pollTimer) clearInterval(pollTimer); pollTimer = null; };
+  let pollActive = false;
+  let pollInFlight = false;
+  let pollAbort = null;
+  let pollBackoffMs = 2500;
+  let onVisChange = null;
+  let syncInFlight = false;
+  let reloadPromise = null;
+  let disposed = false;
+  let lastKnownStatus = null;
 
-  const renderCard = (s, notice = null) => {
-    if (!card.isConnected) { stopPoll(); return; }
+  const stopPoll = () => {
+    pollActive = false;
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    if (pollAbort) { try { pollAbort.abort(); } catch {} pollAbort = null; }
+    if (onVisChange) { document.removeEventListener('visibilitychange', onVisChange); onVisChange = null; }
+  };
+  onViewCleanup(() => { disposed = true; stopPoll(); });
+
+  const reloadAfterSync = async () => {
+    if (reloadPromise) return reloadPromise;
+    reloadPromise = (async () => {
+      try {
+        await load();
+        if (!disposed && card.isConnected) render({ keepScroll: true, motion: false });
+      } catch (err) {
+        if (!disposed && card.isConnected && lastKnownStatus) {
+          renderCard({ ...lastKnownStatus, syncing: false, lastError: (err && err.message) || 'Refresh failed' }, null, { skipAutoPoll: true });
+        }
+      } finally {
+        reloadPromise = null;
+      }
+    })();
+    return reloadPromise;
+  };
+
+  const schedulePoll = (delayMs) => {
+    if (disposed || !pollActive || !card.isConnected) { stopPoll(); return; }
+    if (document.hidden) return;
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(pollOnce, delayMs);
+  };
+
+  const pollOnce = async () => {
+    pollTimer = null;
+    if (disposed || !pollActive || !card.isConnected) { stopPoll(); return; }
+    if (document.hidden || pollInFlight) return;
+    pollInFlight = true;
+    pollAbort = new AbortController();
+    try {
+      const r = await api('/api/google-health/status', { signal: pollAbort.signal });
+      if (disposed || !pollActive || !card.isConnected) { stopPoll(); return; }
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const cur = await r.json();
+      pollBackoffMs = 2500;
+      if (!cur.syncing && !cur.hrBackfill) {
+        stopPoll();
+        lastKnownStatus = cur;
+        renderCard(cur, null, { skipAutoPoll: true });
+        await reloadAfterSync();
+      } else {
+        renderCard(cur, null, { skipAutoPoll: true });
+        schedulePoll(2500);
+      }
+    } catch (err) {
+      if (disposed || !pollActive || !card.isConnected || (err && err.name === 'AbortError')) {
+        stopPoll();
+        return;
+      }
+      // Transient drop or timeout: keep polling with capped exponential backoff so #ghSyncNow never locks permanently
+      pollBackoffMs = Math.min(30000, pollBackoffMs * 2);
+      schedulePoll(pollBackoffMs);
+    } finally {
+      pollInFlight = false;
+      pollAbort = null;
+    }
+  };
+
+  const startPoll = () => {
+    if (disposed || !card.isConnected || pollActive) return;
+    pollActive = true;
+    pollBackoffMs = 2500;
+    onVisChange = () => {
+      if (disposed || !pollActive || !card.isConnected) { stopPoll(); return; }
+      if (document.hidden) {
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+      } else if (!pollInFlight && !pollTimer) {
+        schedulePoll(200);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    schedulePoll(2500);
+  };
+
+  const renderCard = (s, notice = null, opts = {}) => {
+    if (disposed || !card.isConnected) { stopPoll(); return; }
+    lastKnownStatus = s;
     const pill = s.connected ? '<span class="pill real"><i></i>Connected</span>' : s.revoked ? '<span class="pill sample"><i></i>Reconnect</span>' : '<span class="pill">Setup</span>';
     const noteText = notice || (qParam && MSG[qParam]) || null;
     const isErr = qParam && qParam !== 'connected' && !notice;
@@ -3336,34 +3846,53 @@ function initGoogleHealthCard() {
     const cf = $('#ghCfgForm', card); if (cf) cf.onsubmit = async (e) => {
       e.preventDefault();
       const fd = new FormData(cf);
-      const r = await api('/api/google-health/config', { method: 'POST', body: JSON.stringify({ clientId: fd.get('clientId'), clientSecret: fd.get('clientSecret'), redirectUri: fd.get('redirectUri') }) });
-      const j = await r.json();
-      if (r.ok) renderCard(j.status, 'OAuth client saved.');
+      try {
+        const r = await api('/api/google-health/config', { method: 'POST', body: JSON.stringify({ clientId: fd.get('clientId'), clientSecret: fd.get('clientSecret'), redirectUri: fd.get('redirectUri') }) });
+        const j = await r.json().catch(() => ({}));
+        if (r.ok && j.status) renderCard(j.status, 'OAuth client saved.');
+        else { const out = $('#ghCfgOut', card); if (out) out.textContent = j.error || 'Could not save OAuth client.'; }
+      } catch {
+        const out = $('#ghCfgOut', card); if (out) out.textContent = 'Network error saving OAuth client.';
+      }
     };
     const runSync = async (days) => {
-      renderCard({ ...s, syncing: true });
-      const r = await api('/api/google-health/sync', { method: 'POST', body: JSON.stringify(days > 14 ? { days, intradayDays: days } : { days }) });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) { renderCard(j.status || { ...s, syncing: false, lastError: j.error || 'sync_failed' }); return; }
-      await load(); if (card.isConnected) render({ keepScroll: true, motion: false });
+      if (syncInFlight) return;
+      syncInFlight = true;
+      stopPoll(); // Avoid racing status poller + duplicate /api/dashboard reload while POST /sync is active
+      renderCard({ ...s, syncing: true }, null, { skipAutoPoll: true });
+      try {
+        const r = await api('/api/google-health/sync', { method: 'POST', body: JSON.stringify(days > 14 ? { days, intradayDays: days } : { days }) });
+        const j = await r.json().catch(() => ({}));
+        if (disposed || !card.isConnected) return;
+        if (!r.ok) {
+          renderCard(j.status || { ...s, syncing: false, lastError: j.error || 'sync_failed' });
+          return;
+        }
+        await reloadAfterSync();
+      } catch (err) {
+        if (disposed || !card.isConnected) return;
+        renderCard({ ...s, syncing: false, lastError: (err && err.message) || 'Network error during sync' }, null, { skipAutoPoll: true });
+      } finally {
+        syncInFlight = false;
+      }
     };
     const bn = $('#ghSyncNow', card); if (bn) bn.onclick = () => runSync(7);
     const b90 = $('#ghSync90', card); if (b90) b90.onclick = () => runSync(90);
-    const bd = $('#ghDisconnect', card); if (bd) bd.onclick = async () => { if (!confirm('Disconnect Google Health API?')) return; const j = await (await api('/api/google-health/disconnect', { method: 'POST' })).json(); if (j.status) renderCard(j.status, 'Disconnected.'); };
-    if ((s.syncing || s.hrBackfill) && !pollTimer) {
-      pollTimer = setInterval(async () => {
-        if (!card.isConnected) return stopPoll();
-        try {
-          const cur = await (await api('/api/google-health/status')).json();
-          if (!cur.syncing && !cur.hrBackfill) { stopPoll(); await load(); if (card.isConnected) render({ keepScroll: true, motion: false }); }
-          else renderCard(cur);
-        } catch { stopPoll(); }
-      }, 2500);
-    }
+    const bd = $('#ghDisconnect', card); if (bd) bd.onclick = async () => {
+      if (!confirm('Disconnect Google Health API?')) return;
+      try {
+        stopPoll();
+        const j = await (await api('/api/google-health/disconnect', { method: 'POST' })).json();
+        if (j.status) renderCard(j.status, 'Disconnected.');
+      } catch {
+        renderCard({ ...s, lastError: 'Network error disconnecting' }, null, { skipAutoPoll: true });
+      }
+    };
+    if (!opts.skipAutoPoll && !syncInFlight && (s.syncing || s.hrBackfill)) startPoll();
   };
 
   api('/api/google-health/status').then((r) => (r.ok ? r.json() : Promise.reject())).then((s) => renderCard(s))
-    .catch(() => { if (card.isConnected) card.innerHTML = `<h2>Google Health API${info('Google Health API')}</h2><p class="calm">Unavailable in offline preview.</p>`; });
+    .catch(() => { if (!disposed && card.isConnected) card.innerHTML = `<h2>Google Health API${info('Google Health API')}</h2><p class="calm">Unavailable in offline preview.</p>`; });
 }
 
 async function filesFromDrop(dt) {
@@ -3381,20 +3910,41 @@ async function filesFromDrop(dt) {
 async function uploadFiles(list) {
   list = list.filter((x) => /\.(zip|json|csv)$/i.test(x.path));
   const s = $('#upStatus'); const rep = $('#upReport');
-  if (!list.length) { s.textContent = 'No .zip, .json or .csv files found.'; return; }
+  if (!s) return;
+  const resetInputs = () => {
+    const fi = $('#fileIn'); if (fi) fi.value = '';
+    const di = $('#dirIn'); if (di) di.value = '';
+  };
+  if (!list.length) { s.textContent = 'No .zip, .json or .csv files found.'; resetInputs(); return; }
   s.textContent = `Uploading ${list.length} file${list.length === 1 ? '' : 's'}…`;
   const fd = new FormData(); list.forEach((x) => { fd.append('paths', x.path); fd.append('files', x.file, x.file.name); });
-  const xhr = new XMLHttpRequest(); xhr.open('POST', '/api/upload');
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/upload');
+  xhr.timeout = 10 * 60 * 1000;
   xhr.onload = async () => {
+    resetInputs();
+    if (!s.isConnected) return;
     let j = {}; try { j = JSON.parse(xhr.responseText); } catch {}
     if (xhr.status === 401) return (location.href = '/login');
     if (xhr.status !== 200) { s.innerHTML = `<span style="color:var(--c)">Upload failed: ${esc(j.error || xhr.status)}</span>`; return; }
     const r = j.report;
     s.innerHTML = j.ok ? `<span style="color:var(--a)">Imported ${r.daysWithData} days and ${r.sleepSessions} sleep sessions.</span>` : '<span style="color:var(--c)">No recognisable health data found.</span>';
-    rep.hidden = false; rep.textContent = JSON.stringify({ filesSeen: r.filesSeen, filesParsed: r.filesParsed, skipped: r.skippedCount }, null, 2);
-    if (j.ok) { await load(); render({ keepScroll: true, motion: false }); }
+    if (rep && rep.isConnected) {
+      rep.hidden = false;
+      rep.textContent = JSON.stringify({ filesSeen: r.filesSeen, filesParsed: r.filesParsed, skipped: r.skippedCount }, null, 2);
+    }
+    if (j.ok) {
+      try {
+        await load();
+        if (s.isConnected) render({ keepScroll: true, motion: false });
+      } catch (err) {
+        if (s.isConnected) s.innerHTML = `<span style="color:var(--c)">Imported, but refresh failed (${esc(err.message || 'network')}). Reload to view.</span>`;
+      }
+    }
   };
-  xhr.onerror = () => { s.innerHTML = '<span style="color:var(--c)">Network error during upload.</span>'; };
+  xhr.onerror = () => { resetInputs(); if (s.isConnected) s.innerHTML = '<span style="color:var(--c)">Network error during upload. Check your connection and retry.</span>'; };
+  xhr.onabort = () => { resetInputs(); if (s.isConnected) s.innerHTML = '<span style="color:var(--c)">Upload cancelled.</span>'; };
+  xhr.ontimeout = () => { resetInputs(); if (s.isConnected) s.innerHTML = '<span style="color:var(--c)">Upload timed out. Try again on a faster connection.</span>'; };
   xhr.send(fd);
 }
 
@@ -3430,13 +3980,18 @@ let _wasKeyboard = false;
 document.addEventListener('keydown', () => { _wasKeyboard = true; }, true);
 document.addEventListener('pointerdown', () => { _wasKeyboard = false; }, true);
 
+const INTRADAY_ROUTES = new Set(['today', 'sleep', 'sleep-stages', 'movement', 'activity', 'heart']);
+
 function render({ keepScroll = false, motion = true } = {}) {
+  while (viewCleanups.length) { try { viewCleanups.pop()(); } catch {} }
   closeActivePopover();
   if (!D) return;
   PS.resetPlots();
 
   const rawRoute = (location.hash.replace(/^#\//, '') || 'today').split('?')[0];
   const cfg = ROUTES[rawRoute] || ROUTES.today;
+  if (!INTRADAY_ROUTES.has(rawRoute)) abortStaleIntraday([]);
+  if (cfg.tab !== 'sources') { sourcesSessionSettings = null; sourcesStatusInFlight = null; }
 
   // Update brand vs back button (EXACT Poolside Rich chrome!)
   const brand = $('#brandSlot');
