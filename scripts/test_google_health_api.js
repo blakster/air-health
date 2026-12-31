@@ -1632,6 +1632,115 @@ async function run() {
       } finally { fs.rmSync(tmpRace, { recursive: true, force: true }); }
     }
 
+    // 7) Deletion reconciliation: deleted workouts, sleep sessions, and daytime naps are pruned within the synced window
+    //    without touching Takeout records, out-of-window records, or records when an endpoint fails.
+    {
+      const tmpRec = fs.mkdtempSync(path.join(os.tmpdir(), 'airhealth-reconcile-'));
+      try {
+        const prevDataDir = process.env.DATA_DIR;
+        process.env.DATA_DIR = tmpRec;
+        delete require.cache[require.resolve('../lib/store')];
+        const storeMod = require('../lib/store');
+        fs.writeFileSync(path.join(tmpRec, 'google-health-auth.json'), JSON.stringify({
+          clientId: 'cid', clientSecret: 'csec', sub: 'sub-rec', email: 'rec@example.com', grantId: 'gid-rec-1',
+          accessToken: 'at-rec', refreshToken: 'rt-rec', expiresAt: Math.floor(nowMs / 1000) + 86400,
+          lastSyncAt: new Date(nowMs - 3600 * 1000).toISOString(),
+        }));
+        // Seed a Takeout workout + Takeout sleep + an old out-of-window Google Health workout
+        storeMod.mergeReal({
+          days: { '2026-08-01': { date: '2026-08-01', steps: 5000 } },
+          sleep: [{ logId: 'takeout-999', date: '2026-09-12', start: '2026-09-11T23:00', end: '2026-09-12T06:00', minutes_asleep: 400, main: true }],
+          exercises: [
+            { id: 'takeout-ex-1', date: '2026-09-12', start: '2026-09-12T07:00', end: '2026-09-12T07:30', duration_min: 30, type: 'RUN', name: 'Takeout Run', source: 'takeout' },
+            { id: 'users/me/dataTypes/exercise/dataPoints/old-1', date: '2026-08-01', start: '2026-08-01T08:00', end: '2026-08-01T08:40', duration_min: 40, type: 'RUN', name: 'Old GH Run', source: 'google-health-api' },
+          ],
+        }, { source: 'takeout-upload', days: 1 });
+        storeMod.setAccount({ provider: 'google', sub: 'sub-rec', email: 'rec@example.com' });
+
+        let remoteExercises = [
+          { name: 'users/me/dataTypes/exercise/dataPoints/ex-1', exercise: { interval: { startTime: '2026-09-12T03:00:00Z', endTime: '2026-09-12T03:45:00Z' }, exerciseType: 'RUN', displayName: 'Morning Run', metricsSummary: { caloriesKcal: 350 } } },
+          { name: 'users/me/dataTypes/exercise/dataPoints/ex-2', exercise: { interval: { startTime: '2026-09-12T10:00:00Z', endTime: '2026-09-12T10:30:00Z' }, exerciseType: 'WALK', displayName: 'Evening Walk', metricsSummary: { caloriesKcal: 120 } } },
+        ];
+        let remoteSleeps = [
+          { name: 'users/me/dataTypes/sleep/dataPoints/slp-main', dataSource: { platform: 'FITBIT' }, sleep: { interval: { startTime: '2026-09-11T17:30:00Z', endTime: '2026-09-12T01:00:00Z' }, metadata: { mainSleep: true }, summary: { minutesAsleep: 420 } } },
+          { name: 'users/me/dataTypes/sleep/dataPoints/slp-nap', dataSource: { platform: 'FITBIT' }, sleep: { interval: { startTime: '2026-09-12T08:30:00Z', endTime: '2026-09-12T09:10:00Z' }, metadata: { mainSleep: false }, summary: { minutesAsleep: 35 } } },
+        ];
+        let failExercise = false;
+
+        const connRec = gh.createConnector({
+          dataDir: tmpRec,
+          tz: 'Asia/Kolkata',
+          fetch: async (url, opts) => {
+            const u = String(url);
+            if (u.includes('/dataTypes/exercise/dataPoints?')) {
+              if (failExercise) return jsonRes({ error: { message: 'boom' } }, 500);
+              return jsonRes({ dataPoints: remoteExercises });
+            }
+            if (u.includes('/dataTypes/sleep/dataPoints?')) return jsonRes({ dataPoints: remoteSleeps });
+            return mockFetch(url, opts);
+          },
+          now: () => nowMs,
+          sleep: async () => {},
+          env: { GOOGLE_HEALTH_AUTO_SYNC: 'false' },
+          mergeReal: storeMod.mergeReal,
+          saveIntraday: () => 0,
+          listIntraday: () => [],
+          getAccount: storeMod.getAccount,
+          setAccount: storeMod.setAccount,
+          hasRealData: storeMod.hasRealData,
+          getClearGeneration: storeMod.getClearGeneration,
+        });
+
+        // Initial 7d sync imports both workouts, main sleep, and daytime nap
+        await connRec.sync({ days: 7, intradayDays: 0 });
+        assert.deepEqual(storeMod.active().exercises.map((x) => x.id).sort(), [
+          'takeout-ex-1',
+          'users/me/dataTypes/exercise/dataPoints/ex-1',
+          'users/me/dataTypes/exercise/dataPoints/ex-2',
+          'users/me/dataTypes/exercise/dataPoints/old-1',
+        ]);
+        assert.equal(storeMod.active().days['2026-09-12'].nap_minutes, 35);
+        assert.equal(storeMod.active().sleep.filter((x) => x.logId.includes('slp-')).length, 2);
+
+        // Delete ex-2 and the daytime nap in Google Health, then sync again
+        remoteExercises = [remoteExercises[0]];
+        remoteSleeps = [remoteSleeps[0]];
+        await connRec.sync({ days: 7, intradayDays: 0 });
+        assert.deepEqual(storeMod.active().exercises.map((x) => x.id).sort(), [
+          'takeout-ex-1',
+          'users/me/dataTypes/exercise/dataPoints/ex-1',
+          'users/me/dataTypes/exercise/dataPoints/old-1',
+        ], 'deleted workout must be pruned while preserving Takeout & out-of-window workouts');
+        assert.equal(storeMod.active().days['2026-09-12'].naps, undefined, 'deleted nap must be cleared from daily row');
+        assert.equal(storeMod.active().days['2026-09-12'].nap_minutes, undefined);
+        assert.deepEqual(storeMod.active().sleep.map((x) => x.logId).sort(), [
+          'takeout-999',
+          'users/me/dataTypes/sleep/dataPoints/slp-main',
+        ], 'deleted nap must be pruned from sleep sessions while preserving Takeout sleep');
+
+        // Endpoint error on exercise must NOT prune remaining workout
+        failExercise = true;
+        await connRec.sync({ days: 7, intradayDays: 0 });
+        assert.ok(storeMod.active().exercises.some((x) => x.id.endsWith('/ex-1')), 'failed exercise fetch must not prune existing workouts');
+        failExercise = false;
+
+        // Delete ALL remaining workouts and main sleep in Google Health (API returns empty arrays)
+        remoteExercises = [];
+        remoteSleeps = [];
+        await connRec.sync({ days: 7, intradayDays: 0 });
+        assert.deepEqual(storeMod.active().exercises.map((x) => x.id).sort(), [
+          'takeout-ex-1',
+          'users/me/dataTypes/exercise/dataPoints/old-1',
+        ], 'deleting all workouts in window must prune them even when API returns []');
+        assert.deepEqual(storeMod.active().sleep.map((x) => x.logId), ['takeout-999'], 'deleting main sleep must remove Google Health sleep session');
+        assert.equal(storeMod.active().days['2026-09-12'].sleep_minutes, undefined, 'deleting main sleep must clear day sleep summary');
+
+        if (prevDataDir === undefined) delete process.env.DATA_DIR;
+        else process.env.DATA_DIR = prevDataDir;
+        delete require.cache[require.resolve('../lib/store')];
+      } finally { fs.rmSync(tmpRec, { recursive: true, force: true }); }
+    }
+
     // Disconnect revokes grant and preserves client config
     const after = await conn.disconnect();
     assert.equal(revokeCalled, true);
