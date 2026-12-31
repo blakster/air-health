@@ -137,6 +137,41 @@ function mdHtml(text) {
   return esc(s).replace(/\n/g, '<br>');
 }
 
+let _coachMdPromise = null;
+function loadVendorScript(src) {
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector(`script[src="${src}"]`);
+    if (existing) {
+      if (existing.dataset.loaded === '1') return resolve();
+      if (existing.dataset.failed === '1') {
+        existing.remove();
+      } else {
+        existing.addEventListener('load', () => resolve(), { once: true });
+        existing.addEventListener('error', () => reject(new Error('load failed: ' + src)), { once: true });
+        return;
+      }
+    }
+    const s = document.createElement('script');
+    s.src = src;
+    s.async = true;
+    s.onload = () => { s.dataset.loaded = '1'; resolve(); };
+    s.onerror = () => { s.dataset.failed = '1'; s.remove(); reject(new Error('load failed: ' + src)); };
+    document.head.appendChild(s);
+  });
+}
+
+function ensureCoachMarkdown() {
+  if (window.marked && window.DOMPurify) return Promise.resolve(true);
+  if (!_coachMdPromise) {
+    _coachMdPromise = Promise.all([
+      loadVendorScript('/vendor/marked.min.js'),
+      loadVendorScript('/vendor/purify.min.js'),
+    ]).then(() => !!(window.marked && window.DOMPurify))
+      .catch(() => { _coachMdPromise = null; return false; });
+  }
+  return _coachMdPromise;
+}
+
 // ---------------- SVG Icons (Poolside Rich crisp 1.75px strokes) ----------------
 const ICONS = {
   go: 'M9 5l7 7-7 7',
@@ -159,20 +194,105 @@ const stat = (label, value, about = '') => `<div class="v stat"><small class="su
 const outEl = (id) => `<b class="readout-live" data-out="${esc(id)}"></b>`;
 
 // ---------------- API & Data Loading ----------------
-const IH = { dates: null, cache: new Map(), last: null };
+const IH_MAX_CACHE = 24;
+const IH = { dates: null, cache: new Map(), inFlight: new Map(), last: null };
+const viewCleanups = [];
+function onViewCleanup(fn) { viewCleanups.push(fn); }
+let sourcesSessionSettings = null;
+let sourcesStatusInFlight = null;
+
+const DEFAULT_API_TIMEOUT_MS = 15000;
+const LONG_API_TIMEOUT_MS = 90000;
+
+function createTimeoutSignal(timeoutMs, externalSignal) {
+  const ctrl = new AbortController();
+  let timedOut = false;
+  let timer = null;
+  const onExternalAbort = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    ctrl.abort(externalSignal.reason);
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) ctrl.abort(externalSignal.reason);
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  if (timeoutMs > 0 && !ctrl.signal.aborted) {
+    timer = setTimeout(() => {
+      timer = null;
+      timedOut = true;
+      ctrl.abort(new Error('Request timed out'));
+    }, timeoutMs);
+  }
+  const cleanup = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+  };
+  return { signal: ctrl.signal, cleanup, didTimeout: () => timedOut };
+}
+
+function ihCacheGet(date) {
+  const v = IH.cache.get(date);
+  IH.cache.delete(date);
+  IH.cache.set(date, v);
+  return v;
+}
+
+function ihCacheSet(date, val) {
+  if (IH.cache.has(date)) IH.cache.delete(date);
+  IH.cache.set(date, val);
+  while (IH.cache.size > IH_MAX_CACHE) {
+    const oldest = IH.cache.keys().next().value;
+    IH.cache.delete(oldest);
+  }
+}
 
 async function api(url, opts = {}) {
-  const headers = opts.body && !(opts.body instanceof FormData) ? { 'content-type': 'application/json', ...(opts.headers || {}) } : (opts.headers || {});
-  const r = await fetch(url, { ...opts, headers });
-  if (r.status === 401) { location.href = '/login'; throw new Error('auth'); }
-  return r;
+  const { timeoutMs: rawTimeout, signal: externalSignal, ...fetchOpts } = opts;
+  const method = (fetchOpts.method || 'GET').toUpperCase();
+  const isLong = ((url === '/api/coach' || url.startsWith('/api/coach?')) && method === 'POST')
+    || url.startsWith('/api/google-health/sync');
+  const timeoutMs = rawTimeout !== undefined ? rawTimeout : (isLong ? LONG_API_TIMEOUT_MS : DEFAULT_API_TIMEOUT_MS);
+  const headers = fetchOpts.body && !(fetchOpts.body instanceof FormData)
+    ? { 'content-type': 'application/json', ...(fetchOpts.headers || {}) }
+    : (fetchOpts.headers || {});
+  const { signal, cleanup, didTimeout } = createTimeoutSignal(timeoutMs, externalSignal);
+  try {
+    const r = await fetch(url, { ...fetchOpts, headers, signal });
+    if (r.status === 401) { location.href = '/login'; throw new Error('auth'); }
+    return r;
+  } catch (err) {
+    if (didTimeout()) {
+      const te = new Error('Request timed out');
+      te.code = 'TIMEOUT';
+      te.isTimeout = true;
+      throw te;
+    }
+    throw err;
+  } finally {
+    cleanup();
+  }
+}
+
+function abortStaleIntraday(keepDates = []) {
+  const keep = new Set(keepDates.filter(Boolean));
+  for (const [d, entry] of IH.inFlight.entries()) {
+    if (!keep.has(d)) {
+      IH.inFlight.delete(d);
+      try { entry.controller.abort(); } catch {}
+    }
+  }
 }
 
 async function load() {
   const r = await api('/api/dashboard');
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
   D = await r.json();
+  buildDataIndex(D);
   IH.dates = null;
+  abortStaleIntraday([]);
   IH.cache.clear();
+  sourcesSessionSettings = null;
+  sourcesStatusInFlight = null;
   syncChatStore();
   updateStatusPill();
 }
@@ -181,32 +301,403 @@ async function ensureIntradayDates() {
   if (IH.dates) return IH.dates;
   try {
     const r = await api('/api/intraday');
+    if (!r.ok) return [];
     const j = await r.json();
     IH.dates = Array.isArray(j.dates) ? j.dates : [];
-  } catch { IH.dates = []; }
-  return IH.dates;
+    return IH.dates;
+  } catch {
+    return [];
+  }
 }
 
 async function loadIntradayDay(date) {
   if (!date) return null;
-  if (IH.cache.has(date)) return IH.cache.get(date);
-  try {
-    const r = await api(`/api/intraday/${encodeURIComponent(date)}`);
-    if (!r.ok) { IH.cache.set(date, null); return null; }
-    const j = await r.json();
-    IH.cache.set(date, j);
-    return j;
-  } catch {
-    IH.cache.set(date, null);
-    return null;
+  if (IH.cache.has(date)) return ihCacheGet(date);
+  const existing = IH.inFlight.get(date);
+  if (existing) return existing.promise;
+  const controller = new AbortController();
+  const entry = { controller, promise: null };
+  entry.promise = (async () => {
+    try {
+      const r = await api(`/api/intraday/${encodeURIComponent(date)}`, { signal: controller.signal });
+      if (r.status === 404) {
+        ihCacheSet(date, null);
+        return null;
+      }
+      if (!r.ok) return null; // Transient 5xx/rate-limit: never poison cache
+      const j = await r.json();
+      ihCacheSet(date, j);
+      return j;
+    } catch {
+      return null; // Transient drop, timeout, or navigation abort: never poison cache
+    } finally {
+      if (IH.inFlight.get(date) === entry) IH.inFlight.delete(date);
+    }
+  })();
+  IH.inFlight.set(date, entry);
+  return entry.promise;
+}
+
+// ---------------- Local Delta-Patching Helpers (100% parity with lib/analytics.js) ----------------
+function roundDec(v, dec = 0) {
+  if (v == null || !Number.isFinite(v)) return null;
+  const f = 10 ** dec;
+  return Math.round(v * f) / f;
+}
+function medianInterp(arr) {
+  const s = (arr || []).filter((x) => x != null && Number.isFinite(x)).sort((a, b) => a - b);
+  if (!s.length) return null;
+  const idx = 0.5 * (s.length - 1);
+  const lo = Math.floor(idx), hi = Math.ceil(idx);
+  return lo === hi ? s[lo] : s[lo] + (s[hi] - s[lo]) * (idx - lo);
+}
+function hashSeedLocal(str) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+  return h;
+}
+function mulberry32Local(seed) {
+  let a = seed >>> 0;
+  return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+function bootstrapDiffLocal(yesVals, noVals, seedKey) {
+  if (yesVals.length < 4 || noVals.length < 4) return null;
+  const obs = mean(yesVals) - mean(noVals);
+  const rand = mulberry32Local(hashSeedLocal(seedKey));
+  const B = 400;
+  const diffs = new Array(B);
+  const ny = yesVals.length, nn = noVals.length;
+  for (let b = 0; b < B; b++) {
+    let sy = 0, sn = 0;
+    for (let i = 0; i < ny; i++) sy += yesVals[Math.floor(rand() * ny)];
+    for (let i = 0; i < nn; i++) sn += noVals[Math.floor(rand() * nn)];
+    diffs[b] = sy / ny - sn / nn;
   }
+  diffs.sort((a, b) => a - b);
+  const ciLow = roundDec(diffs[Math.floor(B * 0.05)], 1);
+  const ciHigh = roundDec(diffs[Math.floor(B * 0.95)], 1);
+  const delta = roundDec(obs, 1);
+  const tone = ciLow > 0 ? 'good' : (ciHigh < 0 ? 'bad' : 'neutral');
+  return { delta, ciLow, ciHigh, tone, yesN: ny, noN: nn };
+}
+function habitStateLocal(tag, id) {
+  if (!tag || !tag.habits) return null;
+  if (Array.isArray(tag.habits)) return tag.habits.includes(id) ? true : null;
+  if (typeof tag.habits === 'object') {
+    if (tag.habits[id] === true) return true;
+    if (tag.habits[id] === false) return false;
+  }
+  return null;
+}
+function recomputeImpactsLocal(rows, settings = {}) {
+  const impactWindow = (rows || []).slice(-90);
+  const habits = (D && Array.isArray(D.habits)) ? D.habits : [];
+  const stepGoal = (settings && settings.stepGoal) || 10000;
+  const behaviorDefs = [
+    { id: 'sleep_85', label: '85%+ Sleep performance', auto: true, test: (r) => (r.sleep_perf != null ? r.sleep_perf >= 85 : null) },
+    { id: 'consistent_bed', label: 'Consistent bedtime (±30m)', auto: true, test: (r, idx, arr) => {
+      if (r.bed_clock == null) return null;
+      const prior = arr.slice(Math.max(0, idx - 14), idx).map((x) => x.bed_clock).filter((x) => x != null);
+      if (prior.length < 4) return null;
+      return Math.abs(r.bed_clock - medianInterp(prior)) <= 30;
+    } },
+    { id: 'steps_goal', label: `${Math.round(stepGoal / 1000)}k+ step day`, auto: true, test: (r) => (r.steps != null ? r.steps >= stepGoal : null) },
+    { id: 'high_strain', label: 'High strain day (14+)', auto: true, test: (r) => (r.strain != null ? r.strain >= 14 : null) },
+    ...habits.map((h) => ({ id: h.id, label: h.label, auto: false, test: (r) => habitStateLocal(r.tag, h.id) })),
+  ];
+  const impacts = [];
+  for (const b of behaviorDefs) {
+    const yes = [], no = [];
+    for (let i = 0; i < impactWindow.length - 1; i++) {
+      const nextRec = impactWindow[i + 1].recovery;
+      if (nextRec == null) continue;
+      const hit = b.test(impactWindow[i], i, impactWindow);
+      if (hit === true) yes.push(nextRec);
+      else if (hit === false) no.push(nextRec);
+    }
+    const stat = bootstrapDiffLocal(yes, no, b.id);
+    if (stat) impacts.push({ id: b.id, label: b.label, auto: b.auto, ...stat });
+  }
+  impacts.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+  return impacts;
+}
+function recomputeStreaksLocal(rows, stepGoal = 10000) {
+  const goal = stepGoal || 10000;
+  const list = rows || [];
+  const last30 = list.slice(-30);
+  const todayStr = todayIST();
+  let cur = 0, best = 0, run = 0;
+  for (const r of list) {
+    if (r.steps != null && r.steps >= goal) { run++; best = Math.max(best, run); }
+    else if (r.date === todayStr) continue;
+    else run = 0;
+  }
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].steps != null && list[i].steps >= goal) cur++;
+    else if (i === list.length - 1 && (list[i].steps == null || list[i].date === todayStr)) continue;
+    else break;
+  }
+  return { goal, current: cur, longest: best, hitLast30: last30.filter((r) => r.steps >= goal).length, daysLast30: last30.filter((r) => r.steps != null).length };
+}
+function patchRowConfounderLocal(rows, idx) {
+  if (!rows || idx < 0 || idx >= rows.length) return;
+  const r = rows[idx];
+  if (!r || !r.health_monitor || !Array.isArray(r.health_monitor.vitals)) return;
+  const checked = r.health_monitor.vitals.filter((v) => v.status === 'in_range' || v.status === 'low' || v.status === 'high');
+  const fired = checked.filter((v) => v.adverseZ != null && v.adverseZ > 1.8);
+  let alertScore = fired.reduce((acc, v) => acc + Math.min(40, 22 * (v.adverseZ - 1.8)), 0);
+  const hasConfounder = ['alcohol', 'travel', 'sauna', 'hard_workout'].some((h) => habitStateLocal(r.tag, h) === true);
+  if (hasConfounder) alertScore *= 0.45;
+  alertScore = Math.min(100, Math.round(alertScore));
+  const prevShift = !!r.health_monitor.multiShift;
+  const multiShift = fired.length >= 2 && alertScore >= 25;
+  r.health_monitor.multiShift = multiShift;
+  r.health_monitor.alertLevel = !multiShift ? null : (alertScore >= 50 ? 'raised' : 'mild');
+  if (prevShift !== multiShift) {
+    const prev2 = rows.slice(Math.max(0, idx - 2), idx);
+    const twoHardDays = prev2.length === 2 && prev2.every((x) => x.strain != null && x.strain >= 14.5);
+    const base28StrainVals = rows.slice(Math.max(0, idx - 28), idx).map((x) => x.strain).filter((x) => x != null);
+    const baseStrain = base28StrainVals.length >= 10 ? mean(base28StrainVals) : null;
+    const band = r.recovery_band || 'yellow';
+    let targetLo, targetHi, targetReason;
+    if (baseStrain != null) {
+      const mult = band === 'green' ? [1.0, 1.25] : band === 'yellow' ? [0.8, 1.0] : [0.5, 0.75];
+      targetLo = baseStrain * mult[0];
+      targetHi = baseStrain * mult[1];
+      if (r.acwr != null && r.acwr > 1.3) { targetHi = Math.min(targetHi, baseStrain); targetReason = 'Capped — 7d load is building fast'; }
+      else if (r.acwr != null && r.acwr < 0.8) { targetLo *= 1.08; targetHi *= 1.08; }
+    } else {
+      [targetLo, targetHi] = band === 'green' ? [13.5, 17.5] : band === 'yellow' ? [9.5, 13.5] : [6.0, 9.5];
+    }
+    if (twoHardDays || multiShift || (r.tag && r.tag.sick)) {
+      targetLo = Math.min(targetLo, 6.0);
+      targetHi = Math.min(targetHi, 10.5);
+      targetReason = (r.tag && r.tag.sick) ? 'Rest day — marked unwell' : multiShift ? 'Easy day — multiple vitals shifted' : 'Easy day after 2 hard days';
+    }
+    targetLo = roundDec(clamp(targetLo, 4, 17), 1);
+    targetHi = roundDec(clamp(Math.max(targetHi, targetLo + 2), 6, 19.5), 1);
+    r.strain_target = { low: targetLo, high: targetHi, easyDay: !!(twoHardDays || multiShift || (r.tag && r.tag.sick)), reason: targetReason || null };
+  }
+}
+function patchDayTagLocal(date, resp, fallbackTag) {
+  if (!D || !Array.isArray(D.rows)) return false;
+  if (D.status && resp && Number.isFinite(resp.clearGen)) D.status.clearGen = resp.clearGen;
+  const rawTag = (resp && resp.tag) || fallbackTag || null;
+  const habitsMap = normalizeHabits(rawTag && rawTag.habits);
+  const sick = !!(rawTag && rawTag.sick);
+  const cleanTag = (!sick && !Object.keys(habitsMap).length) ? null : { sick, habits: habitsMap };
+  const idx = D.rows.findIndex((r) => r.date === date);
+  if (idx >= 0) D.rows[idx].tag = cleanTag;
+
+  if (resp && resp.delta) {
+    const dl = resp.delta;
+    if (Array.isArray(dl.rows) && dl.rows.length) {
+      const idxByDate = new Map(D.rows.map((r, i) => [r.date, i]));
+      for (const updated of dl.rows) {
+        const j = idxByDate.get(updated.date);
+        if (j != null) D.rows[j] = updated;
+      }
+      buildDataIndex(D);
+    }
+    if (Array.isArray(dl.flags)) D.flags = dl.flags;
+    if (Array.isArray(dl.recentFlags)) D.recentFlags = dl.recentFlags;
+    if (dl.sleepPlanner !== undefined) D.sleepPlanner = dl.sleepPlanner;
+    if (dl.sleepScore !== undefined) D.sleepScore = dl.sleepScore;
+    if (dl.fitnessAge !== undefined) D.fitnessAge = dl.fitnessAge;
+    if (Array.isArray(dl.weekly)) D.weekly = dl.weekly;
+    if (dl.summary !== undefined) D.summary = dl.summary;
+  } else if (idx >= 0) {
+    patchRowConfounderLocal(D.rows, idx);
+  }
+
+  if (resp && Array.isArray(resp.impacts)) D.impacts = resp.impacts;
+  else D.impacts = recomputeImpactsLocal(D.rows, D.settings);
+  return true;
+}
+function patchSettingsLocal(saved) {
+  if (!D || !D.settings) return false;
+  const prevStep = D.settings.stepGoal;
+  if (saved && saved.effectiveSettings) {
+    D.settings = { ...D.settings, ...saved.effectiveSettings };
+  } else if (saved) {
+    if (Number.isFinite(saved.stepGoal)) D.settings.stepGoal = saved.stepGoal;
+    if (Number.isFinite(saved.sleepGoalMinutes)) D.settings.sleepGoalMinutes = saved.sleepGoalMinutes;
+    if (!D.isSample) {
+      if (saved.displayName != null) D.settings.displayName = saved.displayName;
+      if (saved.age !== undefined) D.settings.age = saved.age;
+      if (saved.sex !== undefined) D.settings.sex = saved.sex;
+    }
+  }
+  const dl = saved && saved.delta;
+  if (dl && typeof dl === 'object') {
+    if (Array.isArray(dl.rowPatches) && Array.isArray(D.rows)) {
+      const rowByDate = new Map(D.rows.map((r) => [r.date, r]));
+      for (const p of dl.rowPatches) {
+        const r = rowByDate.get(p.d);
+        if (!r) continue;
+        r.sleep_need = p.sn;
+        r.sleep_debt = p.sd;
+        if ('sp' in p) r.sleep_perf = p.sp; else delete r.sleep_perf;
+        if ('ssv' in p) r.sleep_score_val = p.ssv; else r.sleep_score_val = null;
+        if ('sss' in p) r.sleep_score_src = p.sss; else r.sleep_score_src = null;
+        if ('ssa' in p) r.sleep_score_val_avg7 = p.ssa; else r.sleep_score_val_avg7 = null;
+        if (r.readiness == null) {
+          if ('rec' in p) r.recovery = p.rec;
+          if ('rsrc' in p) r.recovery_src = p.rsrc;
+          if ('rs' in p) r.readiness_state = p.rs;
+          if ('rb' in p) r.recovery_band = p.rb;
+          if ('st' in p) r.strain_target = p.st;
+          if (r.recovery_why) {
+            if ('est' in p) r.recovery_why.estimate = p.est;
+            const sf = Array.isArray(r.recovery_why.factors) && r.recovery_why.factors.find((f) => f.key === 'sleep');
+            if (sf) {
+              const sleepZ = r.sleep_perf != null ? (r.sleep_perf / 100 - 0.85) / 0.12 : null;
+              sf.value = r.sleep_perf != null ? r.sleep_perf : null;
+              sf.z = sleepZ != null ? roundDec(sleepZ, 2) : null;
+              sf.used = sleepZ != null;
+              sf.note = r.sleep_perf == null ? 'No sleep logged' : `${hm(r.sleep_minutes)} vs ${hm(r.sleep_need)} need`;
+            }
+          }
+        }
+      }
+    }
+    if (dl.sleepPlanner !== undefined) D.sleepPlanner = dl.sleepPlanner;
+    if (dl.sleepScore !== undefined) D.sleepScore = dl.sleepScore;
+    if (dl.fitnessLevel !== undefined) D.fitnessLevel = dl.fitnessLevel;
+    if (dl.fitnessAge !== undefined) D.fitnessAge = dl.fitnessAge;
+    if (dl.weekly !== undefined) D.weekly = dl.weekly;
+    if (dl.streaks !== undefined) D.streaks = dl.streaks;
+    if (Array.isArray(dl.impacts)) D.impacts = dl.impacts;
+    else if (dl.recomputeImpacts) D.impacts = recomputeImpactsLocal(D.rows, D.settings);
+  } else if (Array.isArray(D.rows) && prevStep !== D.settings.stepGoal) {
+    D.streaks = recomputeStreaksLocal(D.rows, D.settings.stepGoal);
+    D.impacts = recomputeImpactsLocal(D.rows, D.settings);
+  }
+  return true;
 }
 
 // ---------------- Data Selectors & Real Computations ----------------
 const OBSERVED_KEYS = ['sleep_minutes', 'steps', 'recovery', 'resting_hr', 'hrv', 'calories', 'active_minutes', 'strain', 'spo2_avg', 'breathing_rate', 'hr_avg'];
 function rowHasData(r) { return !!(r && OBSERVED_KEYS.some((k) => r[k] != null)); }
-function observedRows() { return (D && D.rows ? D.rows.filter(rowHasData) : []); }
-function rowOn(date) { return (D && D.rows ? D.rows.find((r) => r.date === date) : null) || null; }
+
+let IDX = null;
+let _idxSource = null;
+
+function quartilesTyped(vals) {
+  const n = vals.length;
+  if (!n) return [null, null];
+  const f = Float64Array.from(vals);
+  f.sort();
+  return [f[round((n - 1) * 0.25)], f[round((n - 1) * 0.75)]];
+}
+
+function buildDataIndex(data) {
+  const rows = (data && Array.isArray(data.rows)) ? data.rows : [];
+  const sleep = (data && Array.isArray(data.sleep)) ? data.sleep : [];
+  const exercises = (data && Array.isArray(data.exercises)) ? data.exercises : [];
+
+  const rowByDate = new Map();
+  const rowIdxByDate = new Map();
+  const obs = [];
+  const obsDates = [];
+  const obsIdxByDate = new Map();
+  const obsDateSet = new Set();
+  const bedVals = [];
+  const wakeVals = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r) continue;
+    if (!rowByDate.has(r.date)) {
+      rowByDate.set(r.date, r);
+      rowIdxByDate.set(r.date, i);
+    }
+    if (rowHasData(r)) {
+      const oi = obs.length;
+      obs.push(r);
+      obsDates.push(r.date);
+      obsIdxByDate.set(r.date, oi);
+      obsDateSet.add(r.date);
+    }
+    if (r.bed_clock != null && Number.isFinite(r.bed_clock)) bedVals.push(r.bed_clock);
+    if (r.wake_clock != null && Number.isFinite(r.wake_clock)) wakeVals.push(r.wake_clock);
+  }
+
+  const sleepByDate = new Map();
+  for (let i = 0; i < sleep.length; i++) {
+    const s = sleep[i];
+    if (s && s.main !== false && !sleepByDate.has(s.date)) {
+      sleepByDate.set(s.date, s);
+    }
+  }
+
+  const exByDate = new Map();
+  for (let i = 0; i < exercises.length; i++) {
+    const ex = exercises[i];
+    if (!ex) continue;
+    let arr = exByDate.get(ex.date);
+    if (!arr) { arr = []; exByDate.set(ex.date, arr); }
+    arr.push(ex);
+  }
+
+  // Last 30 non-sick staged nights (scan backwards, O(30) instead of O(N))
+  const staged = [];
+  for (let i = rows.length - 1; i >= 0 && staged.length < 30; i--) {
+    const r = rows[i];
+    if (r && r.sleep_deep != null && r.sleep_rem != null && r.sleep_light != null && !(r.tag && r.tag.sick)) {
+      staged.push(r);
+    }
+  }
+  let stageBrackets = null;
+  if (staged.length >= 4) {
+    stageBrackets = {
+      wake: quartilesTyped(staged.map((r) => r.sleep_wake || 0)),
+      rem: quartilesTyped(staged.map((r) => r.sleep_rem)),
+      light: quartilesTyped(staged.map((r) => r.sleep_light)),
+      deep: quartilesTyped(staged.map((r) => r.sleep_deep)),
+      n: staged.length,
+    };
+  }
+
+  _idxSource = data;
+  IDX = {
+    rowByDate,
+    rowIdxByDate,
+    sleepByDate,
+    exByDate,
+    observedRows: obs,
+    observedDates: obsDates,
+    observedIdxByDate: obsIdxByDate,
+    observedDateSet: obsDateSet,
+    bedQ: quartilesTyped(bedVals),
+    wakeQ: quartilesTyped(wakeVals),
+    stageBrackets,
+  };
+  return IDX;
+}
+
+function ensureIndex() {
+  if (!IDX || _idxSource !== D) return buildDataIndex(D);
+  return IDX;
+}
+
+function observedRows() { return ensureIndex().observedRows; }
+function rowOn(date) { return ensureIndex().rowByDate.get(date) || null; }
+
+function rowsUpTo(date, count) {
+  const rows = (D && D.rows) || [];
+  if (!rows.length) return [];
+  const idx = ensureIndex().rowIdxByDate.get(date);
+  if (idx != null) return rows.slice(Math.max(0, idx - count + 1), idx + 1);
+  // Fallback if date not in rows: binary search for last row with r.date <= date
+  let lo = 0; let hi = rows.length - 1; let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (rows[mid].date <= date) { best = mid; lo = mid + 1; }
+    else hi = mid - 1;
+  }
+  return best < 0 ? [] : rows.slice(Math.max(0, best - count + 1), best + 1);
+}
 
 function resolveDateParam() {
   const qs = new URLSearchParams(location.hash.split('?')[1] || '');
@@ -220,7 +711,12 @@ function resolveDateParam() {
 
 function latestWith(field, upToDate) {
   const rows = (D && D.rows) || [];
-  for (let i = rows.length - 1; i >= 0; i--) {
+  let start = rows.length - 1;
+  if (upToDate) {
+    const idx = ensureIndex().rowIdxByDate.get(upToDate);
+    if (idx != null) start = idx;
+  }
+  for (let i = start; i >= 0; i--) {
     const r = rows[i];
     if (upToDate && r.date > upToDate) continue;
     if (r[field] != null) return r;
@@ -229,10 +725,10 @@ function latestWith(field, upToDate) {
 }
 
 function sleepSessionFor(date) {
-  const r = rowOn(date);
+  const idx = ensureIndex();
+  const r = idx.rowByDate.get(date) || null;
   if (r && r.sleep_minutes == null) return null;
-  const list = (D && Array.isArray(D.sleep)) ? D.sleep : [];
-  const main = list.find((s) => s.date === date && s.main !== false);
+  const main = idx.sleepByDate.get(date);
   if (main) {
     return {
       ...main,
@@ -277,7 +773,7 @@ function recoveryBandLabel(band, val) {
 
 function seriesFor(metricIdx, count, endDate = null, offset = 0) {
   const rows = (D && D.rows) || [];
-  const endIdx = endDate ? rows.findIndex((r) => r.date === endDate) : rows.length - 1;
+  const endIdx = endDate ? (ensureIndex().rowIdxByDate.get(endDate) ?? -1) : rows.length - 1;
   const stop = (endIdx >= 0 ? endIdx : rows.length - 1) - offset;
   const slice = count > 0 ? rows.slice(Math.max(0, stop - count + 1), Math.max(0, stop + 1)) : rows.slice(0, stop + 1);
   const keyMap = ['recovery', 'sleep_minutes', 'steps', 'strain', 'hrv'];
@@ -505,12 +1001,9 @@ document.addEventListener('click', (event) => {
   window.addEventListener('scroll', position, true);
 });
 
-function mountCalendarPopover(hostEl, triggerBtn, { selectedDate, availableDates, latestDate, onSelect }) {
-  if (!hostEl || !triggerBtn || !availableDates.length) return;
-  const availSet = new Set(availableDates);
-  const sorted = [...availSet].sort();
-  const minYM = sorted[0].slice(0, 7);
-  const maxYM = sorted[sorted.length - 1].slice(0, 7);
+function mountCalendarPopover(hostEl, triggerBtn, { selectedDate, availableDates, availableSet = null, sortedDates = null, latestDate, onSelect }) {
+  const hasAny = (sortedDates && sortedDates.length) || (availableDates && availableDates.length);
+  if (!hostEl || !triggerBtn || !hasAny) return;
   const pop = document.createElement('div');
   pop.className = 'ui-pop cal-pop';
   pop.setAttribute('role', 'dialog');
@@ -518,10 +1011,29 @@ function mountCalendarPopover(hostEl, triggerBtn, { selectedDate, availableDates
   pop.hidden = true;
   hostEl.appendChild(pop);
 
+  // Lazy initialization on first popover open (avoids sorting 3,650 dates on every page mount)
+  let availSet = null;
+  let sorted = null;
+  let minYM = '';
+  let maxYM = '';
+  const ensureCalendarData = () => {
+    if (sorted) return;
+    if (availableSet && sortedDates) {
+      availSet = availableSet;
+      sorted = sortedDates;
+    } else {
+      availSet = new Set(availableDates);
+      sorted = [...availSet].sort();
+    }
+    minYM = sorted[0].slice(0, 7);
+    maxYM = sorted[sorted.length - 1].slice(0, 7);
+  };
+
   let viewY = dd(selectedDate).getUTCFullYear();
   let viewM = dd(selectedDate).getUTCMonth();
 
   const draw = () => {
+    ensureCalendarData();
     const ym = `${viewY}-${String(viewM + 1).padStart(2, '0')}`;
     const firstDow = (new Date(Date.UTC(viewY, viewM, 1)).getUTCDay() + 6) % 7;
     const daysInMonth = new Date(Date.UTC(viewY, viewM + 1, 0)).getUTCDate();
@@ -636,8 +1148,10 @@ function mountTimePopover(hostEl, btnEl, inputEl, { onPick }) {
 }
 
 function datePickerHtml(baseRoute, date, latestDate, obs) {
-  const dates = obs.map((r) => r.date);
-  const idx = dates.indexOf(date);
+  const index = ensureIndex();
+  const useIndex = obs === index.observedRows;
+  const dates = useIndex ? index.observedDates : obs.map((r) => r.date);
+  const idx = useIndex ? (index.observedIdxByDate.get(date) ?? -1) : dates.indexOf(date);
   const prev = idx > 0 ? dates[idx - 1] : null;
   const next = idx >= 0 && idx < dates.length - 1 ? dates[idx + 1] : null;
   const hrefFor = (d) => (d === latestDate ? `#/${baseRoute}` : `#/${baseRoute}?day=${d}`);
@@ -655,9 +1169,13 @@ function bindDatePicker(baseRoute, date, latestDate, obs) {
   const host = $('#daypick');
   const btn = $('#dayJumpBtn');
   if (host && btn && obs.length) {
+    const index = ensureIndex();
+    const useIndex = obs === index.observedRows;
     mountCalendarPopover(host, btn, {
       selectedDate: date,
-      availableDates: obs.map((r) => r.date),
+      availableDates: useIndex ? index.observedDates : obs.map((r) => r.date),
+      availableSet: useIndex ? index.observedDateSet : null,
+      sortedDates: useIndex ? index.observedDates : null,
       latestDate,
       onSelect: (picked) => { location.hash = picked === latestDate ? `#/${baseRoute}` : `#/${baseRoute}?day=${picked}`; },
     });
@@ -687,7 +1205,7 @@ function bindRangeSeg() {
 // ---------------- Shared Poolside Rich Components ----------------
 function vitalsCardHtml(row, date) {
   const hmData = row.health_monitor;
-  const rows7 = (D.rows || []).filter((r) => r.date <= date).slice(-7);
+  const rows7 = rowsUpTo(date, 7);
   const vitalsList = (hmData && Array.isArray(hmData.vitals) && hmData.vitals.length) ? hmData.vitals : [
     { key: 'hrv', label: 'HRV', unit: 'ms', value: row.hrv, low: null, high: null, status: row.hrv != null ? 'in_range' : 'missing', pos: 0.5 },
     { key: 'resting_hr', label: 'Resting HR', unit: 'bpm', value: row.resting_hr, low: null, high: null, status: row.resting_hr != null ? 'in_range' : 'missing', pos: 0.5 },
@@ -725,11 +1243,17 @@ function vitalsCardHtml(row, date) {
 function throughDayPlotHtml(id, height, date, intradayDay, sleepObj, workouts) {
   const samples = intradayDay && (Array.isArray(intradayDay.avg) ? intradayDay.avg : Array.isArray(intradayDay.hr) ? intradayDay.hr : null);
   const pts = [];
+  let minV = Infinity;
+  let maxV = -Infinity;
   if (samples) {
     for (let m = 0; m < samples.length; m++) {
       const s = samples[m];
       const v = s == null ? null : (typeof s === 'number' ? s : s.avg);
-      if (v != null && Number.isFinite(v)) pts.push({ m, v });
+      if (v != null && Number.isFinite(v)) {
+        pts.push({ m, v });
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
     }
   }
   if (pts.length < 4) {
@@ -739,10 +1263,8 @@ function throughDayPlotHtml(id, height, date, intradayDay, sleepObj, workouts) {
     </div>`;
   }
   let maxMin = Math.max(pts[pts.length - 1].m, 60);
-  const byMin = new Map(pts.map((p) => [p.m, p.v]));
-  const mins = pts.map((p) => p.m);
-  const loV = Math.max(35, Math.floor((Math.min(...pts.map((p) => p.v)) - 6) / 10) * 10);
-  const hiV = Math.min(210, Math.ceil((Math.max(...pts.map((p) => p.v)) + 8) / 10) * 10);
+  const loV = Math.max(35, Math.floor((minV - 6) / 10) * 10);
+  const hiV = Math.min(210, Math.ceil((maxV + 8) / 10) * 10);
   const spanV = Math.max(40, hiV - loV);
 
   // Sleep window on this calendar date (minutes 0..1440)
@@ -762,148 +1284,222 @@ function throughDayPlotHtml(id, height, date, intradayDay, sleepObj, workouts) {
   }).filter(Boolean).sort((a, b) => a.start - b.start);
 
   for (const wk of dayWks) maxMin = Math.max(maxMin, wk.end);
-  return PS.plot(id, height, ({ c, w, h, ln, rect, tx, area, pin, bounds, read, isMob }, i) => {
-    const b = h - 24;
-    const l = 6;
-    const r = w - 34;
-    const X = (m) => l + (r - l) * (m / maxMin);
-    const Y = (v) => b - clamp((v - loV) / spanV, 0, 1) * (b - 30);
-    const cur = pts[clamp(i, 0, pts.length - 1)];
-    bounds(l, r, (px) => {
-      const targetMin = clamp((px - l) / Math.max(1, r - l), 0, 1) * maxMin;
-      let best = 0; let bestD = Infinity;
-      for (let k = 0; k < pts.length; k++) {
-        const d = Math.abs(pts[k].m - targetMin);
-        if (d < bestD) { bestD = d; best = k; }
-      }
-      return best;
-    });
-    read(`${clock12(cur.m)} · ${round(cur.v)} bpm`);
 
-    let lastLabelRightX = l;
-    if (sleepEndMin != null && sleepEndMin > sleepStartMin) {
-      const sx0 = X(sleepStartMin);
-      const sxW = Math.max(20, X(sleepEndMin) - sx0);
-      rect(sx0, 2, sxW, 15, 'sleep', 4);
-      lastLabelRightX = sx0 + sxW;
-      if (sxW >= 42 && !dayWks.some((wk) => X(wk.start) < sx0 + 42 && X(wk.end) >= sx0)) tx('Sleep', sx0 + 7, 10, 'left', 'b', 11);
-      rect(sx0, 24, Math.max(10, X(sleepEndMin) - sx0), b - 24, 'light');
-    }
-    c.font = '500 11px "Avenir Next","Instrument Sans",system-ui,sans-serif';
-    dayWks.forEach((wk, j) => {
-      const x0 = X(wk.start);
-      const edge = Math.max(x0 + 4, X(wk.end));
-      rect(x0, 2, edge - x0, 15, 'c', 4);
-      const start = edge + 6;
-      const next = dayWks[j + 1];
-      const limit = next ? X(next.start) - 6 : r - 4;
-      const label = wk.name.length > 12 ? wk.name.slice(0, 11) + '…' : wk.name;
-      const end = start + c.measureText(label).width;
-      if (start >= lastLabelRightX + 6 && end <= limit) {
-        tx(label, start, 10, 'left', 'c', 11);
-        lastLabelRightX = Math.max(end, start + 40);
+  // O(1) nearest-sample index lookup table by minute (replaces O(1440) scan on every pointermove)
+  const tableLen = Math.ceil(maxMin) + 1;
+  const nearestIdxByMin = new Int16Array(tableLen);
+  let pIdx = 0;
+  for (let m = 0; m < tableLen; m++) {
+    while (pIdx + 1 < pts.length && Math.abs(pts[pIdx + 1].m - m) <= Math.abs(pts[pIdx].m - m)) pIdx++;
+    nearestIdxByMin[m] = pIdx;
+  }
+
+  return PS.plot(id, height, {
+    base({ c, w, h, ln, rect, tx, area, bounds, isMob }) {
+      const b = h - 24;
+      const l = 6;
+      const r = w - 34;
+      const X = (m) => l + (r - l) * (m / maxMin);
+      const Y = (v) => b - clamp((v - loV) / spanV, 0, 1) * (b - 30);
+      bounds(l, r, (px) => {
+        const targetMin = clamp((px - l) / Math.max(1, r - l), 0, 1) * maxMin;
+        return nearestIdxByMin[clamp(round(targetMin), 0, tableLen - 1)];
+      });
+
+      let lastLabelRightX = l;
+      if (sleepEndMin != null && sleepEndMin > sleepStartMin) {
+        const sx0 = X(sleepStartMin);
+        const sxW = Math.max(20, X(sleepEndMin) - sx0);
+        rect(sx0, 2, sxW, 15, 'sleep', 4);
+        lastLabelRightX = sx0 + sxW;
+        if (sxW >= 42 && !dayWks.some((wk) => X(wk.start) < sx0 + 42 && X(wk.end) >= sx0)) tx('Sleep', sx0 + 7, 10, 'left', 'b', 11);
+        rect(sx0, 24, Math.max(10, X(sleepEndMin) - sx0), b - 24, 'light');
       }
-    });
-    for (const v of [loV, round((loV + hiV) / 2), hiV]) {
-      ln([[l, Y(v)], [r, Y(v)]], 'hair', 1, [3, 4]);
-      tx(v, w, Y(v), 'right');
-    }
-    // Preserve real gaps (> 12 min missing)
-    const segPts = [];
-    let prevM = null;
-    for (const p of pts) {
-      if (prevM != null && p.m - prevM > 12) segPts.push(null);
-      segPts.push([X(p.m), Y(p.v)]);
-      prevM = p.m;
-    }
-    area(segPts, b, 'd');
-    ln(segPts, 'd', isMob ? 1.45 : 1.75);
-    pin(X(cur.m), Y(cur.v), 'd', 21, b);
-    const stdTicks = [0, 360, 720, 1080, 1380].filter((m) => m <= maxMin && X(maxMin) - X(m) >= 68);
-    const ticks = [...stdTicks, maxMin];
-    ticks.forEach((m, idx) => {
-      const lbl = m === maxMin && maxMin < 1380 && (maxMin % 60 !== 0)
-        ? clock12(m)
-        : (m === 1439 ? '11:59 pm' : clock12(m).replace(':00 ', ' '));
-      tx(lbl, X(m), h - 7, idx === 0 ? 'left' : idx === ticks.length - 1 ? 'right' : 'center');
-    });
+      c.font = '500 11px "Avenir Next","Instrument Sans",system-ui,sans-serif';
+      dayWks.forEach((wk, j) => {
+        const x0 = X(wk.start);
+        const edge = Math.max(x0 + 4, X(wk.end));
+        rect(x0, 2, edge - x0, 15, 'c', 4);
+        const start = edge + 6;
+        const next = dayWks[j + 1];
+        const limit = next ? X(next.start) - 6 : r - 4;
+        const label = wk.name.length > 12 ? wk.name.slice(0, 11) + '…' : wk.name;
+        const end = start + c.measureText(label).width;
+        if (start >= lastLabelRightX + 6 && end <= limit) {
+          tx(label, start, 10, 'left', 'c', 11);
+          lastLabelRightX = Math.max(end, start + 40);
+        }
+      });
+      for (const v of [loV, round((loV + hiV) / 2), hiV]) {
+        ln([[l, Y(v)], [r, Y(v)]], 'hair', 1, [3, 4]);
+        tx(v, w, Y(v), 'right');
+      }
+      // Preserve real gaps (> 12 min missing)
+      const segPts = [];
+      let prevM = null;
+      for (let k = 0; k < pts.length; k++) {
+        const p = pts[k];
+        if (prevM != null && p.m - prevM > 12) segPts.push(null);
+        segPts.push([X(p.m), Y(p.v)]);
+        prevM = p.m;
+      }
+      area(segPts, b, 'd');
+      ln(segPts, 'd', isMob ? 1.45 : 1.75);
+      const stdTicks = [0, 360, 720, 1080, 1380].filter((m) => m <= maxMin && X(maxMin) - X(m) >= 68);
+      const ticks = [...stdTicks, maxMin];
+      ticks.forEach((m, idx) => {
+        const lbl = m === maxMin && maxMin < 1380 && (maxMin % 60 !== 0)
+          ? clock12(m)
+          : (m === 1439 ? '11:59 pm' : clock12(m).replace(':00 ', ' '));
+        tx(lbl, X(m), h - 7, idx === 0 ? 'left' : idx === ticks.length - 1 ? 'right' : 'center');
+      });
+      return { X, Y, b };
+    },
+    overlay({ pin, read }, i, st) {
+      const cur = pts[clamp(i, 0, pts.length - 1)];
+      read(`${clock12(cur.m)} · ${round(cur.v)} bpm`);
+      pin(st.X(cur.m), st.Y(cur.v), 'd', 21, st.b);
+    },
   }, { max: pts.length - 1, initial: pts.length - 1, label: 'Heart rate through the day' });
 }
 
 function trendPlotHtml(k, rows, height, id = 'Trend', { dual = false, lagged = null, onClickDate = null, linkIds = null } = {}) {
   const fields = ['recovery', 'sleep_minutes', 'steps', 'strain', 'hrv'];
   const cols = ['a', 'b', 'c', 'c', 'a'];
-  const aArr = lagged ? lagged.map((d) => ({ xDate: d.xDate, date: d.date, v: d.x })) : rows.map((r) => ({ date: r.date, v: r[fields[k]] }));
-  const bArr = lagged ? lagged.map((d) => ({ date: d.date, v: d.y })) : (dual ? rows.map((r) => ({ date: r.date, v: r.strain })) : null);
+  const field = fields[k];
+  const m = lagged ? lagged.length : rows.length;
+  const aArr = new Array(m);
+  const bArr = (lagged || dual) ? new Array(m) : null;
+  let validCount = 0;
+  let maxA = -Infinity;
+  let hasUnder240 = false;
+  for (let j = 0; j < m; j++) {
+    if (lagged) {
+      const d = lagged[j];
+      const v = d.x;
+      aArr[j] = { xDate: d.xDate, date: d.date, v };
+      bArr[j] = { date: d.date, v: d.y };
+      if (v != null) {
+        validCount++;
+        if (v > maxA) maxA = v;
+        if (v < 240) hasUnder240 = true;
+      }
+    } else {
+      const r = rows[j];
+      const v = r[field];
+      aArr[j] = { date: r.date, v };
+      if (bArr) bArr[j] = { date: r.date, v: r.strain };
+      if (v != null) {
+        validCount++;
+        if (v > maxA) maxA = v;
+        if (v < 240) hasUnder240 = true;
+      }
+    }
+  }
   const K = lagged ? 0 : 3;
-  const m = aArr.length;
-  const validA = aArr.filter((d) => d.v != null);
-  if (!m || !validA.length) return `<div class="empty-state" style="padding:32px 0">No readings in this window.</div>`;
+  if (!m || !validCount) return `<div class="empty-state" style="padding:32px 0">No readings in this window.</div>`;
 
-  const hiMap = [100, Math.max(720, Math.ceil(Math.max(...validA.map((d) => d.v)) / 240) * 240), Math.max(12000, Math.ceil(Math.max(...validA.map((d) => d.v)) / 2000) * 2000), 21, Math.max(90, Math.ceil(Math.max(...validA.map((d) => d.v)) / 10) * 10)];
-  const loMap = [0, validA.some((d) => d.v < 240) ? 0 : 240, 0, 0, 20];
+  const hiMap = [100, Math.max(720, Math.ceil(maxA / 240) * 240), Math.max(12000, Math.ceil(maxA / 2000) * 2000), 21, Math.max(90, Math.ceil(maxA / 10) * 10)];
+  const loMap = [0, hasUnder240 ? 0 : 240, 0, 0, 20];
   const isLong = m >= 90 && !dual;
 
-  return PS.plot(id, height, ({ w, h, ln, bar, area, tx, read, bounds, pin, circle }, i) => {
-    const left = dual ? 34 : 6;
-    const right = w - (k === 1 ? 44 : 38);
-    const bottom = h - 25;
-    const top = 13;
-    const X = (j) => (m === 1 ? (left + right) / 2 : (k === 2 && !dual && !isLong ? left + (right - left) * (j + 0.5) / m : left + (right - left) * j / (m - 1)));
-    const Y = (v, s = k) => {
-      if (v == null) return NaN;
-      return bottom - clamp((v - loMap[s]) / Math.max(1, hiMap[s] - loMap[s]), 0, 1) * (bottom - top);
-    };
-    const tickFmt = (v, s) => (s === 3 ? v : s === 1 ? `${round(v / 60)}h` : s === 2 && v ? `${(v / 1000).toFixed(v % 1000 ? 1 : 0)}k` : round(v));
-    const idx = clamp(i, 0, m - 1);
-    bounds(X(0), X(m - 1));
-    const curA = aArr[idx];
-    const curB = bArr ? bArr[idx] : null;
-    read(lagged
-      ? `${curA.xDate && curA.xDate !== curA.date ? `${dShort(curA.xDate)} → ${dShort(curA.date)}` : dShort(curA.date)} · ${displayMetric(curA.v, k)} → ${displayMetric(curB.v, K)}`
-      : `${dShort(curA.date)} · ${displayMetric(curA.v, k)}${dual && curB ? ` / ${displayMetric(curB.v, K)}` : ''}`);
-
-    for (let j = 0; j <= 2; j++) {
-      const y = bottom - (bottom - top) * j / 2;
-      ln([[left, y], [right, y]], 'hair', 1, [3, 4]);
-      tx(tickFmt(loMap[k] + j * (hiMap[k] - loMap[k]) / 2, k), w, y, 'right', cols[k]);
-      if (dual) tx(tickFmt(loMap[K] + j * (hiMap[K] - loMap[K]) / 2, K), 0, y, 'left', cols[K]);
-    }
-    const pts = aArr.map((d, j) => (d.v != null ? [X(j), Y(d.v)] : null));
-    const color = cols[k];
-
-    if (isLong) {
-      ln(pts, 'faint', 1.25);
-      // Calendar-month step average segments (Pulse 6M / Poolside Rich style)
-      const stepPts = [];
-      for (let j = 0; j < m;) {
-        const ym = aArr[j].date.slice(0, 7);
-        let end = j + 1;
-        while (end < m && aArr[end].date.slice(0, 7) === ym) end++;
-        const avgM = mean(aArr.slice(j, end).map((d) => d.v));
-        if (avgM != null) {
-          const y = Y(avgM);
-          stepPts.push([X(j), y], [X(end - 1), y]);
-        }
-        j = end;
+  // Hoist 120-month calendar aggregates once outside draw()
+  let monthlySegs = null;
+  if (isLong) {
+    monthlySegs = [];
+    for (let j = 0; j < m;) {
+      const ym = aArr[j].date.slice(0, 7);
+      let end = j + 1;
+      let total = 0;
+      let cnt = 0;
+      if (aArr[j].v != null && Number.isFinite(aArr[j].v)) { total += aArr[j].v; cnt++; }
+      while (end < m && aArr[end].date.slice(0, 7) === ym) {
+        const v = aArr[end].v;
+        if (v != null && Number.isFinite(v)) { total += v; cnt++; }
+        end++;
       }
-      area(stepPts, bottom, color);
-      ln(stepPts, color, 2.6);
-    } else if (k === 2 && !dual) {
-      const bw = Math.max(2, (right - left) * 0.66 / Math.max(1, m));
-      pts.forEach((p) => { if (p) bar(p[0] - bw / 2, p[1], bw, bottom - p[1], color); });
-    } else {
-      area(pts, bottom, color);
-      ln(pts, color, 2.1);
+      if (cnt > 0) monthlySegs.push([j, end - 1, total / cnt]);
+      j = end;
     }
-    if (dual && bArr) {
-      const bPts = bArr.map((d, j) => (d.v != null ? [X(j), Y(d.v, K)] : null));
-      ln(bPts, cols[K], m > 60 ? 1.3 : 2);
-      if (curB && curB.v != null) circle(X(idx), Y(curB.v, K), 4, cols[K]);
-    }
-    pin(X(idx), curA.v != null ? Y(curA.v) : NaN, color, 5, bottom);
-    const xIdxs = m === 1 ? [0] : [0, Math.floor(m / 2), m - 1];
-    xIdxs.forEach((j, s) => tx(dShort(aArr[j].date), s === 0 ? left : s === xIdxs.length - 1 ? right : (left + right) / 2, h - 8, s === 0 ? 'left' : s === xIdxs.length - 1 ? 'right' : 'center'));
+  }
+
+  const color = cols[k];
+  const tickFmt = (v, s) => (s === 3 ? v : s === 1 ? `${round(v / 60)}h` : s === 2 && v ? `${(v / 1000).toFixed(v % 1000 ? 1 : 0)}k` : round(v));
+
+  return PS.plot(id, height, {
+    base({ w, h, ln, bar, area, tx, bounds }) {
+      const left = dual ? 34 : 6;
+      const right = w - (k === 1 ? 44 : 38);
+      const bottom = h - 25;
+      const top = 13;
+      const spanX = right - left;
+      const spanY = bottom - top;
+      const isBarMode = k === 2 && !dual && !isLong;
+      const X = (j) => (m === 1 ? (left + right) / 2 : (isBarMode ? left + spanX * (j + 0.5) / m : left + spanX * j / (m - 1)));
+      const Y = (v, s = k) => {
+        if (v == null) return NaN;
+        return bottom - clamp((v - loMap[s]) / Math.max(1, hiMap[s] - loMap[s]), 0, 1) * spanY;
+      };
+      bounds(X(0), X(m - 1));
+
+      for (let j = 0; j <= 2; j++) {
+        const y = bottom - spanY * j / 2;
+        ln([[left, y], [right, y]], 'hair', 1, [3, 4]);
+        tx(tickFmt(loMap[k] + j * (hiMap[k] - loMap[k]) / 2, k), w, y, 'right', cols[k]);
+        if (dual) tx(tickFmt(loMap[K] + j * (hiMap[K] - loMap[K]) / 2, K), 0, y, 'left', cols[K]);
+      }
+
+      const pts = new Array(m);
+      for (let j = 0; j < m; j++) {
+        const v = aArr[j].v;
+        pts[j] = v != null ? [X(j), Y(v)] : null;
+      }
+
+      if (isLong) {
+        ln(pts, 'faint', 1.25);
+        const stepPts = new Array(monthlySegs.length * 2);
+        for (let s = 0; s < monthlySegs.length; s++) {
+          const seg = monthlySegs[s];
+          const y = Y(seg[2]);
+          stepPts[s * 2] = [X(seg[0]), y];
+          stepPts[s * 2 + 1] = [X(seg[1]), y];
+        }
+        area(stepPts, bottom, color);
+        ln(stepPts, color, 2.6);
+      } else if (k === 2 && !dual) {
+        const bw = Math.max(2, spanX * 0.66 / Math.max(1, m));
+        for (let j = 0; j < m; j++) {
+          const p = pts[j];
+          if (p) bar(p[0] - bw / 2, p[1], bw, bottom - p[1], color);
+        }
+      } else {
+        area(pts, bottom, color);
+        ln(pts, color, 2.1);
+      }
+
+      if (dual && bArr) {
+        const bPts = new Array(m);
+        for (let j = 0; j < m; j++) {
+          const v = bArr[j].v;
+          bPts[j] = v != null ? [X(j), Y(v, K)] : null;
+        }
+        ln(bPts, cols[K], m > 60 ? 1.3 : 2);
+      }
+
+      const xIdxs = m === 1 ? [0] : [0, Math.floor(m / 2), m - 1];
+      xIdxs.forEach((j, s) => tx(dShort(aArr[j].date), s === 0 ? left : s === xIdxs.length - 1 ? right : (left + right) / 2, h - 8, s === 0 ? 'left' : s === xIdxs.length - 1 ? 'right' : 'center'));
+      return { X, Y, bottom };
+    },
+    overlay({ read, pin, circle }, i, st) {
+      const idx = clamp(i, 0, m - 1);
+      const curA = aArr[idx];
+      const curB = bArr ? bArr[idx] : null;
+      read(lagged
+        ? `${curA.xDate && curA.xDate !== curA.date ? `${dShort(curA.xDate)} → ${dShort(curA.date)}` : dShort(curA.date)} · ${displayMetric(curA.v, k)} → ${displayMetric(curB.v, K)}`
+        : `${dShort(curA.date)} · ${displayMetric(curA.v, k)}${dual && curB ? ` / ${displayMetric(curB.v, K)}` : ''}`);
+      if (dual && curB && curB.v != null) circle(st.X(idx), st.Y(curB.v, K), 4, cols[K]);
+      pin(st.X(idx), curA.v != null ? st.Y(curA.v) : NaN, color, 5, st.bottom);
+    },
   }, {
     max: Math.max(0, m - 1),
     initial: Math.max(0, m - 1),
@@ -970,7 +1566,7 @@ function pageToday() {
     }
   }
 
-  const dayWks = (D.exercises || []).filter((ex) => ex.date === date);
+  const dayWks = ensureIndex().exByDate.get(date) || [];
   const wkName = dayWks.length === 1 ? dayWks[0].name || dayWks[0].type || 'Workout' : plural(dayWks.length, 'workout');
   const wkMinutes = dayWks.reduce((total, wk) => total + (+wk.duration_min || 0), 0);
   const wkFoot = dayWks.length
@@ -1043,6 +1639,7 @@ function pageToday() {
   bindDatePicker('today', date, latestDate, obs);
   PS.paintAll($('#view'));
   const mount = $('#throughMount');
+  abortStaleIntraday([date]);
   loadIntradayDay(date).then((iday) => {
     if (!mount || !mount.isConnected) return;
     mount.innerHTML = throughDayPlotHtml('Day', isMob ? 190 : 246, date, iday, sleepObj, dayWks);
@@ -1052,16 +1649,7 @@ function pageToday() {
 
 // ---------------- VIEW 2 & 3: SLEEP & SLEEP STAGES (#/sleep, #/sleep-stages) ----------------
 function personalStageBrackets() {
-  const rows = (D && D.rows) || [];
-  const staged = rows.filter((r) => r.sleep_deep != null && r.sleep_rem != null && r.sleep_light != null && !(r.tag && r.tag.sick)).slice(-30);
-  if (staged.length < 4) return null;
-  return {
-    wake: [pctVal(staged.map((r) => r.sleep_wake || 0), 0.25), pctVal(staged.map((r) => r.sleep_wake || 0), 0.75)],
-    rem: [pctVal(staged.map((r) => r.sleep_rem), 0.25), pctVal(staged.map((r) => r.sleep_rem), 0.75)],
-    light: [pctVal(staged.map((r) => r.sleep_light), 0.25), pctVal(staged.map((r) => r.sleep_light), 0.75)],
-    deep: [pctVal(staged.map((r) => r.sleep_deep), 0.25), pctVal(staged.map((r) => r.sleep_deep), 0.75)],
-    n: staged.length,
-  };
+  return ensureIndex().stageBrackets;
 }
 
 function stageBreakdownCardHtml(sleepObj, wide = false) {
@@ -1129,7 +1717,7 @@ function pageSleep(stagesOnly = false) {
   const dayHref = (r) => (isLatest ? `#/${r}` : `#/${r}?day=${date}`);
 
   if (stagesOnly) {
-    const last7 = (D.rows || []).filter((r) => r.date <= date).slice(-7);
+    const last7 = rowsUpTo(date, 7);
     $('#view').innerHTML = `
       <div class="page-title">
         <div class="page-title-left"><h1>Sleep stages</h1></div>
@@ -1201,6 +1789,7 @@ function pageSleep(stagesOnly = false) {
 
   if (hasSleep) {
     const mount = $('#sleepTimelineMount');
+    abortStaleIntraday(needsPrevHr ? [date, prevDateIso] : [date]);
     Promise.all([
       loadIntradayDay(date),
       needsPrevHr ? loadIntradayDay(prevDateIso) : Promise.resolve(null),
@@ -1209,6 +1798,8 @@ function pageSleep(stagesOnly = false) {
       mount.innerHTML = buildSleepCompositeHtml(sleepObj, iday, prevDay);
       PS.paintAll(mount);
     });
+  } else {
+    abortStaleIntraday([]);
   }
 }
 
@@ -1270,90 +1861,116 @@ function buildSleepCompositeHtml(sleepObj, intradayDay, prevIntradayDay = null) 
   };
 
   const hrVals = [];
+  let hrMin = Infinity;
+  let hrMax = -Infinity;
   for (let m = 0; m < totalMin; m++) {
     const v = hrAt(m);
-    if (v != null && Number.isFinite(v)) hrVals.push(v);
+    if (v != null && Number.isFinite(v)) {
+      hrVals.push(v);
+      if (v < hrMin) hrMin = v;
+      if (v > hrMax) hrMax = v;
+    }
   }
-  const hrLo = hrVals.length ? Math.floor((Math.min(...hrVals) - 4) / 5) * 5 : 48;
-  const hrHi = hrVals.length ? Math.ceil((Math.max(...hrVals) + 4) / 5) * 5 : 80;
+  const hrLo = hrVals.length ? Math.floor((hrMin - 4) / 5) * 5 : 48;
+  const hrHi = hrVals.length ? Math.ceil((hrMax + 4) / 5) * 5 : 80;
 
   if (!blocks.length && hrVals.length < 4) {
     return '<div class="empty-state" style="padding:32px 0">Stage timing and overnight heart rate unavailable for this night.</div>';
   }
 
+  // Pre-sample 2-min HR trace once outside draw
+  const hrTrace = [];
+  if (hrVals.length >= 4) {
+    for (let m = 0; m <= totalMin; m += 2) {
+      hrTrace.push([m, hrAt(m)]);
+    }
+  }
+
   // HR-only honest overnight view when stage epochs are absent
   if (!blocks.length) {
-    return PS.plot('Overnight', 190, ({ w, h, ln, tx, area, pin, read, bounds }, i) => {
-      const l = 36;
-      const r = w - 8;
-      const b = h - 24;
-      const t = 14;
-      const X = (m) => l + (r - l) * clamp(m / totalMin, 0, 1);
-      const P = (v) => t + (hrHi - v) * (b - t) / Math.max(10, hrHi - hrLo);
-      const mCur = clamp(i, 0, totalMin);
-      const bpmCur = hrAt(mCur);
-      bounds(l, r);
-      read(`${clock12(bedRelMin + mCur)} · ${bpmCur != null ? `${round(bpmCur)} bpm` : '—'}`);
-      for (const v of [hrLo, round((hrLo + hrHi) / 2), hrHi]) {
-        ln([[l, P(v)], [r, P(v)]], 'hair', 1, [3, 4]);
-        tx(v, 0, P(v));
-      }
-      const pts = [];
-      for (let m = 0; m <= totalMin; m += 2) {
-        const v = hrAt(m);
-        pts.push(v != null ? [X(m), P(v)] : null);
-      }
-      area(pts, b, 'd');
-      ln(pts, 'd', 1.6);
-      pin(X(mCur), bpmCur != null ? P(bpmCur) : NaN, 'd', t, b);
-      [0, round(totalMin / 3), round(totalMin * 2 / 3), totalMin].forEach((m, k) => {
-        tx(clock12(bedRelMin + m), X(m), h - 8, k === 0 ? 'left' : k === 3 ? 'right' : 'center');
-      });
+    return PS.plot('Overnight', 190, {
+      base({ w, h, ln, tx, area, bounds }) {
+        const l = 36;
+        const r = w - 8;
+        const b = h - 24;
+        const t = 14;
+        const X = (m) => l + (r - l) * clamp(m / totalMin, 0, 1);
+        const P = (v) => t + (hrHi - v) * (b - t) / Math.max(10, hrHi - hrLo);
+        bounds(l, r);
+        for (const v of [hrLo, round((hrLo + hrHi) / 2), hrHi]) {
+          ln([[l, P(v)], [r, P(v)]], 'hair', 1, [3, 4]);
+          tx(v, 0, P(v));
+        }
+        const pts = hrTrace.map(([m, v]) => (v != null ? [X(m), P(v)] : null));
+        area(pts, b, 'd');
+        ln(pts, 'd', 1.6);
+        [0, round(totalMin / 3), round(totalMin * 2 / 3), totalMin].forEach((m, k) => {
+          tx(clock12(bedRelMin + m), X(m), h - 8, k === 0 ? 'left' : k === 3 ? 'right' : 'center');
+        });
+        return { X, P, t, b };
+      },
+      overlay({ pin, read }, i, st) {
+        const mCur = clamp(i, 0, totalMin);
+        const bpmCur = hrAt(mCur);
+        read(`${clock12(bedRelMin + mCur)} · ${bpmCur != null ? `${round(bpmCur)} bpm` : '—'}`);
+        pin(st.X(mCur), bpmCur != null ? st.P(bpmCur) : NaN, 'd', st.t, st.b);
+      },
     }, { max: totalMin, initial: round(totalMin * 0.5), label: 'Overnight heart rate' }) + '<small>Overnight heart rate · stage timestamps unavailable for this night.</small>';
   }
 
+  // Binary search over sorted blocks (O(log B) instead of linear scan)
   const epochStage = (m) => {
-    for (const bl of blocks) if (m >= bl.m0 && m <= bl.m1) return bl.st;
+    let lo = 0;
+    let hi = blocks.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const bl = blocks[mid];
+      if (m < bl.m0) hi = mid - 1;
+      else if (m > bl.m1) lo = mid + 1;
+      else return bl.st;
+    }
     return blocks[blocks.length - 1].st;
   };
 
-  return PS.plot('Overnight', 274, ({ w, h, ln, tx, rect, area, circle, pin, read, bounds }, i) => {
-    const l = 50;
-    const r = w - 8;
-    const X = (m) => l + (r - l) * clamp(m / totalMin, 0, 1);
-    const b = h - 24;
-    const T = hrVals.length >= 4 ? h * 0.38 : 16;
-    const H = (b - T) / 4;
-    const Y = (s) => T + H * (s + 0.5);
-    const P = (v) => 10 + (hrHi - v) * (T - 20) / Math.max(10, hrHi - hrLo);
-    const mCur = clamp(i, 0, totalMin);
-    const stCur = epochStage(mCur);
-    const bpmCur = hrAt(mCur);
-    bounds(l, r);
-    read(`${clock12(bedRelMin + mCur)} · ${stageNames[stCur]}${bpmCur != null ? ` · ${round(bpmCur)} bpm` : ''}`);
+  return PS.plot('Overnight', 274, {
+    base({ w, h, ln, tx, rect, area, bounds }) {
+      const l = 50;
+      const r = w - 8;
+      const X = (m) => l + (r - l) * clamp(m / totalMin, 0, 1);
+      const b = h - 24;
+      const T = hrVals.length >= 4 ? h * 0.38 : 16;
+      const H = (b - T) / 4;
+      const Y = (s) => T + H * (s + 0.5);
+      const P = (v) => 10 + (hrHi - v) * (T - 20) / Math.max(10, hrHi - hrLo);
+      bounds(l, r);
 
-    if (hrVals.length >= 4) {
-      tx('HR', 0, T / 2, 'left', 'd');
-      const pts = [];
-      for (let m = 0; m <= totalMin; m += 2) {
-        const v = hrAt(m);
-        pts.push(v != null ? [X(m), P(v)] : null);
+      if (hrVals.length >= 4) {
+        tx('HR', 0, T / 2, 'left', 'd');
+        const pts = hrTrace.map(([m, v]) => (v != null ? [X(m), P(v)] : null));
+        area(pts, T - 6, 'd');
+        ln(pts, 'd', 1.45);
       }
-      area(pts, T - 6, 'd');
-      ln(pts, 'd', 1.45);
-    }
-    stageNames.forEach((name, s) => { tx(name, 0, Y(s)); ln([[l, Y(s)], [r, Y(s)]], 'hair', 1, [3, 4]); });
-    let lastSt = blocks[0].st;
-    blocks.forEach((bl, idx) => {
-      if (idx > 0) ln([[X(bl.m0), Y(lastSt)], [X(bl.m0), Y(bl.st)]], 'faint', 1.6);
-      rect(X(bl.m0), Y(bl.st) - H * 0.28, Math.max(2, X(bl.m1) - X(bl.m0)), H * 0.56, stc[bl.st], 3);
-      lastSt = bl.st;
-    });
-    pin(X(mCur), Y(stCur), 'ink', 2, b);
-    if (bpmCur != null && hrVals.length >= 4) circle(X(mCur), P(bpmCur), 4, 'd');
-    [0, round(totalMin / 3), round(totalMin * 2 / 3), totalMin].forEach((m, k) => {
-      tx(clock12(bedRelMin + m), X(m), h - 8, k === 0 ? 'left' : k === 3 ? 'right' : 'center');
-    });
+      stageNames.forEach((name, s) => { tx(name, 0, Y(s)); ln([[l, Y(s)], [r, Y(s)]], 'hair', 1, [3, 4]); });
+      let lastSt = blocks[0].st;
+      for (let idx = 0; idx < blocks.length; idx++) {
+        const bl = blocks[idx];
+        if (idx > 0) ln([[X(bl.m0), Y(lastSt)], [X(bl.m0), Y(bl.st)]], 'faint', 1.6);
+        rect(X(bl.m0), Y(bl.st) - H * 0.28, Math.max(2, X(bl.m1) - X(bl.m0)), H * 0.56, stc[bl.st], 3);
+        lastSt = bl.st;
+      }
+      [0, round(totalMin / 3), round(totalMin * 2 / 3), totalMin].forEach((m, k) => {
+        tx(clock12(bedRelMin + m), X(m), h - 8, k === 0 ? 'left' : k === 3 ? 'right' : 'center');
+      });
+      return { X, Y, P, b };
+    },
+    overlay({ circle, pin, read }, i, st) {
+      const mCur = clamp(i, 0, totalMin);
+      const stCur = epochStage(mCur);
+      const bpmCur = hrAt(mCur);
+      read(`${clock12(bedRelMin + mCur)} · ${stageNames[stCur]}${bpmCur != null ? ` · ${round(bpmCur)} bpm` : ''}`);
+      pin(st.X(mCur), st.Y(stCur), 'ink', 2, st.b);
+      if (bpmCur != null && hrVals.length >= 4) circle(st.X(mCur), st.P(bpmCur), 4, 'd');
+    },
   }, { max: totalMin, initial: round(totalMin * 0.65), label: 'Overnight sleep stages and heart rate' });
 }
 
@@ -1368,10 +1985,14 @@ function pageMovement(defaultTab = null) {
   const maxHrStep = Math.max(1000, Math.ceil(Math.max(...hourly) / 500) * 500);
   const strain = row.strain;
   const strainTarget = row.strain_target || { low: 10, high: 14 };
-  const dayWks = (D.exercises || []).filter((ex) => ex.date === date);
-  const latestOtherWk = !dayWks.length && D.exercises && D.exercises.length
-    ? [...D.exercises].reverse().find((ex) => ex.date <= date) || D.exercises.at(-1)
-    : null;
+  const dayWks = ensureIndex().exByDate.get(date) || [];
+  let latestOtherWk = null;
+  if (!dayWks.length && D.exercises && D.exercises.length) {
+    for (let i = D.exercises.length - 1; i >= 0; i--) {
+      if (D.exercises[i].date <= date) { latestOtherWk = D.exercises[i]; break; }
+    }
+    if (!latestOtherWk) latestOtherWk = D.exercises[D.exercises.length - 1];
+  }
   const lastActiveHr = hourly.reduce((acc, v, idx) => (v > 0 ? idx : acc), -1);
   const initStepHr = lastActiveHr >= 0 ? lastActiveHr : 12;
   const isMob = window.innerWidth <= 760;
@@ -1467,6 +2088,7 @@ function pageMovement(defaultTab = null) {
 
   if (UI.moveTab === 1 || UI.moveTab === 2) {
     const m = $(UI.moveTab === 1 ? '#movePulseMount' : '#moveZonesMount');
+    abortStaleIntraday([date]);
     loadIntradayDay(date).then((iday) => {
       if (!m || !m.isConnected) return;
       if (UI.moveTab === 1) {
@@ -1669,12 +2291,9 @@ function pageTrends(isHistory = false) {
 function pageYourNights() {
   const n = UI.nightsSpan;
   const rows = (D.rows || []).slice(-n);
-  const bedAll = (D.rows || []).map((r) => r.bed_clock).filter((v) => v != null);
-  const wakeAll = (D.rows || []).map((r) => r.wake_clock).filter((v) => v != null);
-  const u = pctVal(bedAll, 0.25);
-  const v = pctVal(bedAll, 0.75);
-  const l = pctVal(wakeAll, 0.25);
-  const r = pctVal(wakeAll, 0.75);
+  const index = ensureIndex();
+  const [u, v] = index.bedQ;
+  const [l, r] = index.wakeQ;
 
   // Convert bed_clock/wake_clock (minutes from noon, midnight = 720) to offset from midnight
   const toMid = (c) => (c == null ? null : c - 720);
@@ -1692,66 +2311,92 @@ function pageYourNights() {
     return { date: row.date, start, end, asleep: row.sleep_minutes, nap: row.nap_minutes || 0, blocks };
   });
 
-  const validNights = nightsData.filter((x) => x.start != null && x.end != null);
-  const minT = Math.floor(Math.min(-180, ...validNights.map((x) => x.start)) / 60) * 60;
-  const maxT = Math.ceil(Math.max(720, ...validNights.map((x) => x.end)) / 60) * 60;
+  let minStart = -180;
+  let maxEnd = 720;
+  for (let i = 0; i < nightsData.length; i++) {
+    const x = nightsData[i];
+    if (x.start != null && x.end != null) {
+      if (x.start < minStart) minStart = x.start;
+      if (x.end > maxEnd) maxEnd = x.end;
+    }
+  }
+  const minT = Math.floor(minStart / 60) * 60;
+  const maxT = Math.ceil(maxEnd / 60) * 60;
   const spanT = Math.max(480, maxT - minT);
   const stc = ['c', 'a', 'sky', 'b'];
 
-  const capsuleChart = nightsData.length ? PS.plot('Nights', 332, ({ c, w, h, ln, rect, tx, bounds, read }, i) => {
-    const top = 16;
-    const b = h - 72;
-    const X = (j) => 44 + (w - 48) * (j + 0.5) / Math.max(1, nightsData.length);
-    const Y = (t) => top + (b - top) * clamp((t - minT) / spanT, 0, 1);
-    const d = Math.min(28, Math.max(8, (w - 48) / Math.max(1, nightsData.length) * 0.6));
-    const idx = clamp(i, 0, nightsData.length - 1);
-    const cur = nightsData[idx];
-    bounds(X(0), X(Math.max(0, nightsData.length - 1)));
-    read(cur.start != null
-      ? `${dShort(cur.date)} · ${clock12(cur.start)} to ${clock12(cur.end)} · ${hm(cur.asleep)}${cur.nap ? ` · +${cur.nap}m nap` : ''}`
-      : `${dShort(cur.date)} · No sleep tracked${cur.nap ? ` · +${cur.nap}m nap` : ''}`);
-
-    const tickLabels = { [-180]: '9pm', 0: '12am', 180: '3am', 360: '6am', 540: '9am', 720: '12pm' };
-    for (const t of [-180, 0, 180, 360, 540, 720]) {
-      if (t < minT || t > maxT) continue;
-      tx(tickLabels[t], 0, Y(t));
-      ln([[42, Y(t)], [w, Y(t)]], 'hair', 1, [3, 4]);
+  const drawCapsule = (c, rect, x, y0, ch, d, blocks) => {
+    rect(x - d / 2, y0, d, ch, 'sky', d / 2);
+    if (blocks.length) {
+      c.save();
+      c.beginPath();
+      if (c.roundRect) c.roundRect(x - d / 2, y0, d, ch, d / 2);
+      else c.rect(x - d / 2, y0, d, ch);
+      c.clip();
+      let offsetY = 0;
+      for (const [st, frac] of blocks) {
+        const bh = ch * frac;
+        rect(x - d / 2, y0 + offsetY, d, bh + 0.5, stc[st]);
+        offsetY += bh;
+      }
+      c.restore();
     }
-    if (u != null && v != null) rect(42, Y(toMid(u)), w - 42, Math.max(4, Y(toMid(v)) - Y(toMid(u))), 'sleep', 3);
-    if (l != null && r != null) rect(42, Y(toMid(l)), w - 42, Math.max(4, Y(toMid(r)) - Y(toMid(l))), 'sleep', 3);
-    tx('Naps', 0, b + 32);
-    ln([[42, b + 32], [w, b + 32]], 'hair');
+  };
 
-    ln(nightsData.map((a, j) => (a.start != null ? [X(j), Y(a.start)] : null)), 'mut', 1.3);
-    ln(nightsData.map((a, j) => (a.end != null ? [X(j), Y(a.end)] : null)), 'mut', 1.3);
+  const capsuleChart = nightsData.length ? PS.plot('Nights', 332, {
+    base({ c, w, h, ln, rect, tx, bounds }) {
+      const top = 16;
+      const b = h - 72;
+      const X = (j) => 44 + (w - 48) * (j + 0.5) / Math.max(1, nightsData.length);
+      const Y = (t) => top + (b - top) * clamp((t - minT) / spanT, 0, 1);
+      const d = Math.min(28, Math.max(8, (w - 48) / Math.max(1, nightsData.length) * 0.6));
+      bounds(X(0), X(Math.max(0, nightsData.length - 1)));
 
-    nightsData.forEach((a, j) => {
-      const x = X(j);
-      if (a.start != null && a.end != null) {
-        const y0 = Y(a.start);
-        const ch = Math.max(12, Y(a.end) - y0);
-        if (idx === j) rect(x - d / 2 - 3, y0 - 3, d + 6, ch + 6, 'ink', d / 2 + 3);
-        rect(x - d / 2, y0, d, ch, 'sky', d / 2);
-        if (a.blocks.length) {
-          c.save();
-          c.beginPath();
-          if (c.roundRect) c.roundRect(x - d / 2, y0, d, ch, d / 2);
-          else c.rect(x - d / 2, y0, d, ch);
-          c.clip();
-          let offsetY = 0;
-          for (const [st, frac] of a.blocks) {
-            const bh = ch * frac;
-            rect(x - d / 2, y0 + offsetY, d, bh + 0.5, stc[st]);
-            offsetY += bh;
-          }
-          c.restore();
+      const tickLabels = { [-180]: '9pm', 0: '12am', 180: '3am', 360: '6am', 540: '9am', 720: '12pm' };
+      for (const t of [-180, 0, 180, 360, 540, 720]) {
+        if (t < minT || t > maxT) continue;
+        tx(tickLabels[t], 0, Y(t));
+        ln([[42, Y(t)], [w, Y(t)]], 'hair', 1, [3, 4]);
+      }
+      if (u != null && v != null) rect(42, Y(toMid(u)), w - 42, Math.max(4, Y(toMid(v)) - Y(toMid(u))), 'sleep', 3);
+      if (l != null && r != null) rect(42, Y(toMid(l)), w - 42, Math.max(4, Y(toMid(r)) - Y(toMid(l))), 'sleep', 3);
+      tx('Naps', 0, b + 32);
+      ln([[42, b + 32], [w, b + 32]], 'hair');
+
+      ln(nightsData.map((a, j) => (a.start != null ? [X(j), Y(a.start)] : null)), 'mut', 1.3);
+      ln(nightsData.map((a, j) => (a.end != null ? [X(j), Y(a.end)] : null)), 'mut', 1.3);
+
+      nightsData.forEach((a, j) => {
+        const x = X(j);
+        if (a.start != null && a.end != null) {
+          const y0 = Y(a.start);
+          const ch = Math.max(12, Y(a.end) - y0);
+          drawCapsule(c, rect, x, y0, ch, d, a.blocks);
         }
+        if (a.nap > 0) rect(x - d / 2, b + 32 - clamp(a.nap * 0.22, 4, 14), d, clamp(a.nap * 0.44, 8, 26), 'a', 5);
+        if (nightsData.length <= 16 || j % 3 === 0 || j === nightsData.length - 1) {
+          tx(String(dd(a.date).getUTCDate()), x, h - 8, 'center', 'mut');
+        }
+      });
+      return { X, Y, d, h };
+    },
+    overlay({ c, rect, tx, read }, i, st) {
+      const idx = clamp(i, 0, nightsData.length - 1);
+      const cur = nightsData[idx];
+      read(cur.start != null
+        ? `${dShort(cur.date)} · ${clock12(cur.start)} to ${clock12(cur.end)} · ${hm(cur.asleep)}${cur.nap ? ` · +${cur.nap}m nap` : ''}`
+        : `${dShort(cur.date)} · No sleep tracked${cur.nap ? ` · +${cur.nap}m nap` : ''}`);
+      const x = st.X(idx);
+      if (cur.start != null && cur.end != null) {
+        const y0 = st.Y(cur.start);
+        const ch = Math.max(12, st.Y(cur.end) - y0);
+        rect(x - st.d / 2 - 3, y0 - 3, st.d + 6, ch + 6, 'ink', st.d / 2 + 3);
+        drawCapsule(c, rect, x, y0, ch, st.d, cur.blocks);
       }
-      if (a.nap > 0) rect(x - d / 2, b + 32 - clamp(a.nap * 0.22, 4, 14), d, clamp(a.nap * 0.44, 8, 26), 'a', 5);
-      if (nightsData.length <= 16 || j % 3 === 0 || j === nightsData.length - 1) {
-        tx(String(dd(a.date).getUTCDate()), x, h - 8, 'center', idx === j ? 'ink' : 'mut');
+      if (nightsData.length <= 16 || idx % 3 === 0 || idx === nightsData.length - 1) {
+        tx(String(dd(cur.date).getUTCDate()), x, st.h - 8, 'center', 'ink');
       }
-    });
+    },
   }, {
     max: Math.max(0, nightsData.length - 1),
     initial: Math.max(0, nightsData.length - 1),
@@ -1976,32 +2621,97 @@ function pageCompare() {
     if (xx > 0 && yy > 0) { rVal = cov / Math.sqrt(xx * yy); slope = cov / xx; }
   }
 
-  const scatterHtml = m >= 3 ? PS.plot('Pairs', 250, ({ w, h, ln, circle, tx, bounds, read }, i) => {
-    const l = 34;
-    const b = h - 26;
-    const xs = pairs.map((p) => p.x);
-    const lo = Math.min(...xs);
-    const hi = Math.max(...xs);
-    const span = hi - lo || 1;
-    const X = (x) => l + 8 + (w - l - 20) * (x - lo) / span;
-    const Y = (y) => b - (b - 10) * clamp(y / 100, 0, 1);
-    const pts = pairs.map((p) => [X(p.x), Y(p.y)]);
-    const idx = clamp(i, 0, m - 1);
-    bounds(l, w, (px, py) => {
-      let best = 0; let bestD = Infinity;
-      pts.forEach(([a, bb], j) => { const d = (a - px) ** 2 + (bb - py) ** 2; if (d < bestD) { bestD = d; best = j; } });
-      return best;
-    });
-    read(`${dShort(pairs[idx].xDate)} · ${displayMetric(pairs[idx].x, metricIdx)} → ${dShort(pairs[idx].date)} · ${round(pairs[idx].y)} pts`);
-    for (const v of [0, 50, 100]) { ln([[l, Y(v)], [w, Y(v)]], 'hair', 1, [2, 4]); tx(v, 0, Y(v)); }
-    tx(displayMetric(lo, metricIdx), l, h - 9, 'left');
-    tx(displayMetric(hi, metricIdx), w, h - 9, 'right');
-    if (m >= 14 && rVal != null) {
-      ln([[X(lo), Y(clamp(my + (lo - mx) * slope, 0, 100))], [X(hi), Y(clamp(my + (hi - mx) * slope, 0, 100))]], 'a', 2);
-    }
-    pts.forEach(([px, py]) => circle(px, py, m > 60 ? 2.8 : 4.2, col));
-    circle(pts[idx][0], pts[idx][1], 7, 'ink');
-    circle(pts[idx][0], pts[idx][1], 4, 'card');
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (let j = 0; j < m; j++) {
+    const xv = pairs[j].x;
+    if (xv < lo) lo = xv;
+    if (xv > hi) hi = xv;
+  }
+  const span = (hi - lo) || 1;
+  const dotR = m > 60 ? 2.8 : 4.2;
+
+  const scatterHtml = m >= 3 ? PS.plot('Pairs', 250, {
+    base({ w, h, ln, circles, tx, bounds }) {
+      const l = 34;
+      const b = h - 26;
+      const xScale = (w - l - 20) / span;
+      const yScale = (b - 10) / 100;
+      const X = (x) => l + 8 + (x - lo) * xScale;
+      const Y = (y) => b - clamp(y, 0, 100) * yScale;
+      const xsArr = new Float32Array(m);
+      const ysArr = new Float32Array(m);
+      for (let j = 0; j < m; j++) {
+        xsArr[j] = X(pairs[j].x);
+        ysArr[j] = Y(pairs[j].y);
+      }
+
+      // Build lightweight 16x12 spatial grid once for O(1) nearest-dot hit-testing on scrub
+      const GX = 16;
+      const GY = 12;
+      const cells = Array.from({ length: GX * GY }, () => []);
+      const invW = GX / Math.max(1, w);
+      const invH = GY / Math.max(1, h);
+      for (let j = 0; j < m; j++) {
+        const cx = clamp(Math.floor(xsArr[j] * invW), 0, GX - 1);
+        const cy = clamp(Math.floor(ysArr[j] * invH), 0, GY - 1);
+        cells[cy * GX + cx].push(j);
+      }
+
+      const cellW = Math.max(1, w) / GX;
+      const cellH = Math.max(1, h) / GY;
+      const minCell = Math.min(cellW, cellH);
+
+      bounds(l, w, (px, py) => {
+        const cx0 = clamp(Math.floor(px * invW), 0, GX - 1);
+        const cy0 = clamp(Math.floor(py * invH), 0, GY - 1);
+        let best = 0;
+        let bestD = Infinity;
+        for (let rad = 0; rad <= 3; rad++) {
+          const xMin = Math.max(0, cx0 - rad);
+          const xMax = Math.min(GX - 1, cx0 + rad);
+          const yMin = Math.max(0, cy0 - rad);
+          const yMax = Math.min(GY - 1, cy0 + rad);
+          for (let cy = yMin; cy <= yMax; cy++) {
+            for (let cx = xMin; cx <= xMax; cx++) {
+              if (rad > 0 && cx > xMin && cx < xMax && cy > yMin && cy < yMax) continue;
+              const bucket = cells[cy * GX + cx];
+              for (let k = 0; k < bucket.length; k++) {
+                const j = bucket[k];
+                const dx = xsArr[j] - px;
+                const dy = ysArr[j] - py;
+                const d = dx * dx + dy * dy;
+                if (d < bestD) { bestD = d; best = j; }
+              }
+            }
+          }
+          // Guaranteed exact once closest point is strictly within the searched ring radius
+          if (bestD <= (rad * minCell) * (rad * minCell)) return best;
+        }
+        for (let j = 0; j < m; j++) {
+          const dx = xsArr[j] - px;
+          const dy = ysArr[j] - py;
+          const d = dx * dx + dy * dy;
+          if (d < bestD) { bestD = d; best = j; }
+        }
+        return best;
+      });
+
+      for (const v of [0, 50, 100]) { ln([[l, Y(v)], [w, Y(v)]], 'hair', 1, [2, 4]); tx(v, 0, Y(v)); }
+      tx(displayMetric(lo, metricIdx), l, h - 9, 'left');
+      tx(displayMetric(hi, metricIdx), w, h - 9, 'right');
+      if (m >= 14 && rVal != null) {
+        ln([[X(lo), Y(clamp(my + (lo - mx) * slope, 0, 100))], [X(hi), Y(clamp(my + (hi - mx) * slope, 0, 100))]], 'a', 2);
+      }
+      circles(xsArr, ysArr, dotR, col);
+      return { xsArr, ysArr };
+    },
+    overlay({ circle, read }, i, st) {
+      const idx = clamp(i, 0, m - 1);
+      read(`${dShort(pairs[idx].xDate)} · ${displayMetric(pairs[idx].x, metricIdx)} → ${dShort(pairs[idx].date)} · ${round(pairs[idx].y)} pts`);
+      circle(st.xsArr[idx], st.ysArr[idx], 7, 'ink');
+      circle(st.xsArr[idx], st.ysArr[idx], 4, 'card');
+    },
   }, { max: m - 1, initial: m - 1, label: 'Metric comparison scatter', linkIds: ['Paired'], onClick: (i) => { const p = pairs[clamp(i, 0, m - 1)]; if (p) location.hash = `#/today?day=${p.date}`; } })
     : `<div class="empty-state" style="padding:36px 0">${m} paired days — need at least 3 to plot.</div>`;
 
@@ -2341,17 +3051,17 @@ function pageJournal() {
             const j = await r.json().catch(() => ({}));
             throw new Error(j.error || `HTTP ${r.status}`);
           }
+          const j = await r.json().catch(() => ({}));
+          if (!D || !Array.isArray(D.rows)) {
+            await load();
+          } else if ((D.isSample ? 'sample' : 'real') === expectedDataset
+              && (D.status && D.status.accountKey ? D.status.accountKey : 'local') === expectedAccountKey) {
+            patchDayTagLocal(date, j, payload);
+          }
           lastSickChanged = payload.sick !== q.initialSick;
           q.initialSick = payload.sick;
         }
         if (q.cancelled) return;
-        const prevKey = currentChatKey();
-        await load();
-        if (currentChatKey() !== prevKey) {
-          tagQueues.delete(tagQueueKey);
-          render({ keepScroll: true, motion: false });
-          return;
-        }
         if (!q.dirty && !q.cancelled) {
           tagQueues.delete(tagQueueKey);
           if (lastSickChanged) render({ keepScroll: true, motion: false });
@@ -2564,8 +3274,17 @@ function pageCoach() {
   const box = $('#msgs');
   const setupEl = $('#coachSetup');
   let pollTimer = null;
-  let leftTimer = null;
-  const stopPoll = () => { if (pollTimer) clearInterval(pollTimer); pollTimer = null; if (leftTimer) clearInterval(leftTimer); leftTimer = null; };
+  let pollInFlight = false;
+  let pollStopped = true;
+  let pollAbort = null;
+  let onVisChange = null;
+  const stopPoll = () => {
+    pollStopped = true;
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    if (pollAbort) { try { pollAbort.abort(); } catch {} pollAbort = null; }
+    if (onVisChange) { document.removeEventListener('visibilitychange', onVisChange); onVisChange = null; }
+  };
+  onViewCleanup(stopPoll);
 
   const paintChat = () => {
     if (!box) return;
@@ -2606,13 +3325,64 @@ function pageCoach() {
         if (!r.ok) { showMsg(j.error || 'Could not start login.', true); st.disabled = false; return; }
         const link = j.verification_uri_complete || j.verification_uri;
         $('#oauthFlow').innerHTML = `<div class="tile"><div class="val">${esc(j.user_code)}</div><p class="note"><a href="${esc(link)}" target="_blank" rel="noopener">${esc(j.verification_uri || link)}</a></p><div id="oauthLeft" class="note"></div></div>`;
-        pollTimer = setInterval(async () => {
+        stopPoll();
+        pollStopped = false;
+        const baseDelayMs = Math.max(2000, (j.interval || 5) * 1000);
+        let backoffMs = baseDelayMs;
+        const scheduleNext = (ms) => {
+          if (pollStopped || !setupEl.isConnected) { stopPoll(); return; }
+          if (document.hidden) return;
+          if (pollTimer) clearTimeout(pollTimer);
+          pollTimer = setTimeout(pollOnce, ms);
+        };
+        const pollOnce = async () => {
+          pollTimer = null;
+          if (pollStopped || !setupEl.isConnected) { stopPoll(); return; }
+          if (document.hidden || pollInFlight) return;
+          pollInFlight = true;
+          pollAbort = new AbortController();
           try {
-            const p = await (await api('/api/coach/auth/poll')).json();
-            if (p.status === 'connected') { stopPoll(); await afterCfg(); }
-            else if (p.status === 'expired' || p.status === 'error') { stopPoll(); showMsg(p.error || 'Expired', true); }
-          } catch {}
-        }, Math.max(2000, (j.interval || 5) * 1000));
+            const pr = await api('/api/coach/auth/poll', { signal: pollAbort.signal });
+            if (pollStopped || !setupEl.isConnected) { stopPoll(); return; }
+            if (!pr.ok) {
+              if (pr.status >= 400 && pr.status < 500) {
+                stopPoll();
+                showMsg(`Sign-in error (HTTP ${pr.status}).`, true);
+                if (st && st.isConnected) st.disabled = false;
+                return;
+              }
+              throw new Error(`HTTP ${pr.status}`);
+            }
+            const p = await pr.json();
+            backoffMs = baseDelayMs;
+            if (p.status === 'connected') { stopPoll(); await afterCfg(); return; }
+            if (p.status === 'idle' || p.status === 'expired' || p.status === 'error') {
+              stopPoll();
+              if (p.status !== 'idle') showMsg(p.error || 'Expired', true);
+              if (st && st.isConnected) st.disabled = false;
+              return;
+            }
+            const nextDelay = p.interval ? Math.max(baseDelayMs, p.interval * 1000) : baseDelayMs;
+            scheduleNext(nextDelay);
+          } catch (err) {
+            if (pollStopped || !setupEl.isConnected || (err && err.name === 'AbortError')) { stopPoll(); return; }
+            backoffMs = Math.min(30000, Math.max(baseDelayMs, backoffMs * 2));
+            scheduleNext(backoffMs);
+          } finally {
+            pollInFlight = false;
+            pollAbort = null;
+          }
+        };
+        onVisChange = () => {
+          if (pollStopped || !setupEl.isConnected) { stopPoll(); return; }
+          if (document.hidden) {
+            if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+          } else if (!pollInFlight && !pollTimer) {
+            scheduleNext(200);
+          }
+        };
+        document.addEventListener('visibilitychange', onVisChange);
+        scheduleNext(baseDelayMs);
       } catch { showMsg('Unable to reach server.', true); st.disabled = false; }
     };
     const disc = $('#oauthDisconnect'); if (disc) disc.onclick = async () => { if (!confirm('Disconnect SuperGrok?')) return; await api('/api/coach/auth/disconnect', { method: 'POST', body: '{}' }); await afterCfg(); };
@@ -2632,6 +3402,9 @@ function pageCoach() {
 
   renderSetup();
   paintChat();
+  ensureCoachMarkdown().then((ok) => {
+    if (ok && box && box.isConnected) paintChat();
+  });
   PS.paintAll($('#view'));
 
   const evBtn = $('#evToggle');
@@ -2664,6 +3437,7 @@ function pageCoach() {
       syncChatStore();
       const sendKey = chatStorageKey;
       const sendEpoch = chatEpoch;
+      const mdReady = ensureCoachMarkdown();
       UI.coachEvidenceMetric = inferEvidenceMetric(text);
       chat.push({ role: 'user', content: text.trim() });
       paintChat();
@@ -2687,6 +3461,9 @@ function pageCoach() {
         chat.push({ role: 'sys', content: 'Unable to reach the server.' });
       }
       paintChat();
+      mdReady.then((ok) => {
+        if (ok && box && box.isConnected && chatStorageKey === sendKey && chatEpoch === sendEpoch) paintChat();
+      });
     };
     $('#composer').onsubmit = (e) => { e.preventDefault(); send(q.value); };
     q.onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(q.value); } };
@@ -2859,31 +3636,64 @@ function pageSources() {
   const touched = new Set();
   setForm.addEventListener('input', (e) => { if (e.target && e.target.name) touched.add(e.target.name); });
   setForm.addEventListener('change', (e) => { if (e.target && e.target.name) touched.add(e.target.name); });
+  const applyPersonalSettingsToForm = (s) => {
+    if (!s || !setForm.isConnected) return;
+    if (!touched.has('displayName') && setForm.elements.displayName) setForm.elements.displayName.value = s.displayName && s.displayName !== 'there' ? s.displayName : '';
+    if (!touched.has('stepGoal') && setForm.elements.stepGoal && Number.isFinite(s.stepGoal)) setForm.elements.stepGoal.value = s.stepGoal;
+    if (!touched.has('sleepH') && setForm.elements.sleepH && Number.isFinite(s.sleepGoalMinutes)) setForm.elements.sleepH.value = s.sleepGoalMinutes / 60;
+    if (!touched.has('age') && setForm.elements.age) setForm.elements.age.value = s.age || '';
+    if (!touched.has('sex') && setForm.elements.sex) setForm.elements.sex.value = s.sex || '';
+    profileLoaded = true;
+  };
   if (D.isSample) {
-    api('/api/status').then((r) => (r.ok ? r.json() : null)).then((j) => {
-      if (!j || !j.settings || !setForm.isConnected) return;
-      const s = j.settings;
-      if (!touched.has('displayName') && setForm.elements.displayName) setForm.elements.displayName.value = s.displayName && s.displayName !== 'there' ? s.displayName : '';
-      if (!touched.has('stepGoal') && setForm.elements.stepGoal && Number.isFinite(s.stepGoal)) setForm.elements.stepGoal.value = s.stepGoal;
-      if (!touched.has('sleepH') && setForm.elements.sleepH && Number.isFinite(s.sleepGoalMinutes)) setForm.elements.sleepH.value = s.sleepGoalMinutes / 60;
-      if (!touched.has('age') && setForm.elements.age) setForm.elements.age.value = s.age || '';
-      if (!touched.has('sex') && setForm.elements.sex) setForm.elements.sex.value = s.sex || '';
-      profileLoaded = true;
-    }).catch(() => {});
+    if (sourcesSessionSettings) {
+      applyPersonalSettingsToForm(sourcesSessionSettings);
+    } else {
+      const p = sourcesStatusInFlight || (sourcesStatusInFlight = api('/api/status')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((j) => (j && j.settings ? j.settings : null))
+        .catch(() => null)
+        .finally(() => { sourcesStatusInFlight = null; }));
+      p.then((s) => {
+        if (!s || !setForm.isConnected) return;
+        sourcesSessionSettings = s;
+        applyPersonalSettingsToForm(s);
+      });
+    }
   }
   setForm.onsubmit = async (e) => {
     e.preventDefault();
     const f = new FormData(setForm);
+    const prevSleepGoal = D && D.settings ? D.settings.sleepGoalMinutes : null;
     const body = { stepGoal: +f.get('stepGoal'), sleepGoalMinutes: round(+f.get('sleepH') * 60) };
     if (profileLoaded || touched.has('displayName')) body.displayName = String(f.get('displayName') || '').trim();
     if (profileLoaded || touched.has('age')) body.age = f.get('age') ? +f.get('age') : null;
     if (profileLoaded || touched.has('sex')) body.sex = String(f.get('sex') || '');
+    const gs0 = $('#goalStatus'); if (gs0) gs0.textContent = 'Saving…';
     try {
       const r = await api('/api/settings', { method: 'POST', body: JSON.stringify(body) });
-      if (!r.ok) throw new Error();
-      await load();
-      if (!setForm.isConnected) return;
-      render({ keepScroll: true, motion: false });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const saved = await r.json().catch(() => ({}));
+      const hasServerDelta = !!(saved && typeof saved === 'object' && ('delta' in saved || 'effectiveSettings' in saved));
+      if (!D || !hasServerDelta) {
+        await load();
+        if (!setForm.isConnected) return;
+        render({ keepScroll: true, motion: false });
+      } else {
+        patchSettingsLocal(saved);
+        if (D.isSample && sourcesSessionSettings) {
+          sourcesSessionSettings = { ...sourcesSessionSettings, ...saved };
+        }
+        if (!setForm.isConnected) return;
+        if (setForm.elements.stepGoal && Number.isFinite(saved.stepGoal)) setForm.elements.stepGoal.value = saved.stepGoal;
+        if (setForm.elements.sleepH && Number.isFinite(saved.sleepGoalMinutes)) setForm.elements.sleepH.value = saved.sleepGoalMinutes / 60;
+        if (setForm.elements.displayName && saved.displayName !== undefined && !D.isSample) {
+          setForm.elements.displayName.value = saved.displayName === 'there' ? '' : (saved.displayName || '');
+        }
+        if (setForm.elements.age && saved.age !== undefined && !D.isSample) setForm.elements.age.value = saved.age || '';
+        if (setForm.elements.sex && saved.sex !== undefined && !D.isSample) setForm.elements.sex.value = saved.sex || '';
+        touched.clear();
+      }
       const gs = $('#goalStatus'); if (gs) gs.textContent = 'Saved';
     } catch {
       const gs = $('#goalStatus'); if (gs) gs.textContent = 'Could not save goals.';
@@ -2916,10 +3726,102 @@ function initGoogleHealthCard() {
     not_configured: 'Save your Google OAuth Client ID and Secret first.',
   };
   let pollTimer = null;
-  const stopPoll = () => { if (pollTimer) clearInterval(pollTimer); pollTimer = null; };
+  let pollActive = false;
+  let pollInFlight = false;
+  let pollAbort = null;
+  let pollBackoffMs = 2500;
+  let onVisChange = null;
+  let syncInFlight = false;
+  let reloadPromise = null;
+  let disposed = false;
+  let lastKnownStatus = null;
 
-  const renderCard = (s, notice = null) => {
-    if (!card.isConnected) { stopPoll(); return; }
+  const stopPoll = () => {
+    pollActive = false;
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    if (pollAbort) { try { pollAbort.abort(); } catch {} pollAbort = null; }
+    if (onVisChange) { document.removeEventListener('visibilitychange', onVisChange); onVisChange = null; }
+  };
+  onViewCleanup(() => { disposed = true; stopPoll(); });
+
+  const reloadAfterSync = async () => {
+    if (reloadPromise) return reloadPromise;
+    reloadPromise = (async () => {
+      try {
+        await load();
+        if (!disposed && card.isConnected) render({ keepScroll: true, motion: false });
+      } catch (err) {
+        if (!disposed && card.isConnected && lastKnownStatus) {
+          renderCard({ ...lastKnownStatus, syncing: false, lastError: (err && err.message) || 'Refresh failed' }, null, { skipAutoPoll: true });
+        }
+      } finally {
+        reloadPromise = null;
+      }
+    })();
+    return reloadPromise;
+  };
+
+  const schedulePoll = (delayMs) => {
+    if (disposed || !pollActive || !card.isConnected) { stopPoll(); return; }
+    if (document.hidden) return;
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(pollOnce, delayMs);
+  };
+
+  const pollOnce = async () => {
+    pollTimer = null;
+    if (disposed || !pollActive || !card.isConnected) { stopPoll(); return; }
+    if (document.hidden || pollInFlight) return;
+    pollInFlight = true;
+    pollAbort = new AbortController();
+    try {
+      const r = await api('/api/google-health/status', { signal: pollAbort.signal });
+      if (disposed || !pollActive || !card.isConnected) { stopPoll(); return; }
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const cur = await r.json();
+      pollBackoffMs = 2500;
+      if (!cur.syncing && !cur.hrBackfill) {
+        stopPoll();
+        lastKnownStatus = cur;
+        renderCard(cur, null, { skipAutoPoll: true });
+        await reloadAfterSync();
+      } else {
+        renderCard(cur, null, { skipAutoPoll: true });
+        schedulePoll(2500);
+      }
+    } catch (err) {
+      if (disposed || !pollActive || !card.isConnected || (err && err.name === 'AbortError')) {
+        stopPoll();
+        return;
+      }
+      // Transient drop or timeout: keep polling with capped exponential backoff so #ghSyncNow never locks permanently
+      pollBackoffMs = Math.min(30000, pollBackoffMs * 2);
+      schedulePoll(pollBackoffMs);
+    } finally {
+      pollInFlight = false;
+      pollAbort = null;
+    }
+  };
+
+  const startPoll = () => {
+    if (disposed || !card.isConnected || pollActive) return;
+    pollActive = true;
+    pollBackoffMs = 2500;
+    onVisChange = () => {
+      if (disposed || !pollActive || !card.isConnected) { stopPoll(); return; }
+      if (document.hidden) {
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+      } else if (!pollInFlight && !pollTimer) {
+        schedulePoll(200);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    schedulePoll(2500);
+  };
+
+  const renderCard = (s, notice = null, opts = {}) => {
+    if (disposed || !card.isConnected) { stopPoll(); return; }
+    lastKnownStatus = s;
     const pill = s.connected ? '<span class="pill real"><i></i>Connected</span>' : s.revoked ? '<span class="pill sample"><i></i>Reconnect</span>' : '<span class="pill">Setup</span>';
     const noteText = notice || (qParam && MSG[qParam]) || null;
     const isErr = qParam && qParam !== 'connected' && !notice;
@@ -2945,34 +3847,53 @@ function initGoogleHealthCard() {
     const cf = $('#ghCfgForm', card); if (cf) cf.onsubmit = async (e) => {
       e.preventDefault();
       const fd = new FormData(cf);
-      const r = await api('/api/google-health/config', { method: 'POST', body: JSON.stringify({ clientId: fd.get('clientId'), clientSecret: fd.get('clientSecret'), redirectUri: fd.get('redirectUri') }) });
-      const j = await r.json();
-      if (r.ok) renderCard(j.status, 'OAuth client saved.');
+      try {
+        const r = await api('/api/google-health/config', { method: 'POST', body: JSON.stringify({ clientId: fd.get('clientId'), clientSecret: fd.get('clientSecret'), redirectUri: fd.get('redirectUri') }) });
+        const j = await r.json().catch(() => ({}));
+        if (r.ok && j.status) renderCard(j.status, 'OAuth client saved.');
+        else { const out = $('#ghCfgOut', card); if (out) out.textContent = j.error || 'Could not save OAuth client.'; }
+      } catch {
+        const out = $('#ghCfgOut', card); if (out) out.textContent = 'Network error saving OAuth client.';
+      }
     };
     const runSync = async (days) => {
-      renderCard({ ...s, syncing: true });
-      const r = await api('/api/google-health/sync', { method: 'POST', body: JSON.stringify(days > 14 ? { days, intradayDays: days } : { days }) });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) { renderCard(j.status || { ...s, syncing: false, lastError: j.error || 'sync_failed' }); return; }
-      await load(); if (card.isConnected) render({ keepScroll: true, motion: false });
+      if (syncInFlight) return;
+      syncInFlight = true;
+      stopPoll(); // Avoid racing status poller + duplicate /api/dashboard reload while POST /sync is active
+      renderCard({ ...s, syncing: true }, null, { skipAutoPoll: true });
+      try {
+        const r = await api('/api/google-health/sync', { method: 'POST', body: JSON.stringify(days > 14 ? { days, intradayDays: days } : { days }) });
+        const j = await r.json().catch(() => ({}));
+        if (disposed || !card.isConnected) return;
+        if (!r.ok) {
+          renderCard(j.status || { ...s, syncing: false, lastError: j.error || 'sync_failed' });
+          return;
+        }
+        await reloadAfterSync();
+      } catch (err) {
+        if (disposed || !card.isConnected) return;
+        renderCard({ ...s, syncing: false, lastError: (err && err.message) || 'Network error during sync' }, null, { skipAutoPoll: true });
+      } finally {
+        syncInFlight = false;
+      }
     };
     const bn = $('#ghSyncNow', card); if (bn) bn.onclick = () => runSync(7);
     const b90 = $('#ghSync90', card); if (b90) b90.onclick = () => runSync(90);
-    const bd = $('#ghDisconnect', card); if (bd) bd.onclick = async () => { if (!confirm('Disconnect Google Health API?')) return; const j = await (await api('/api/google-health/disconnect', { method: 'POST' })).json(); if (j.status) renderCard(j.status, 'Disconnected.'); };
-    if ((s.syncing || s.hrBackfill) && !pollTimer) {
-      pollTimer = setInterval(async () => {
-        if (!card.isConnected) return stopPoll();
-        try {
-          const cur = await (await api('/api/google-health/status')).json();
-          if (!cur.syncing && !cur.hrBackfill) { stopPoll(); await load(); if (card.isConnected) render({ keepScroll: true, motion: false }); }
-          else renderCard(cur);
-        } catch { stopPoll(); }
-      }, 2500);
-    }
+    const bd = $('#ghDisconnect', card); if (bd) bd.onclick = async () => {
+      if (!confirm('Disconnect Google Health API?')) return;
+      try {
+        stopPoll();
+        const j = await (await api('/api/google-health/disconnect', { method: 'POST' })).json();
+        if (j.status) renderCard(j.status, 'Disconnected.');
+      } catch {
+        renderCard({ ...s, lastError: 'Network error disconnecting' }, null, { skipAutoPoll: true });
+      }
+    };
+    if (!opts.skipAutoPoll && !syncInFlight && (s.syncing || s.hrBackfill)) startPoll();
   };
 
   api('/api/google-health/status').then((r) => (r.ok ? r.json() : Promise.reject())).then((s) => renderCard(s))
-    .catch(() => { if (card.isConnected) card.innerHTML = `<h2>Google Health API${info('Google Health API')}</h2><p class="calm">Unavailable in offline preview.</p>`; });
+    .catch(() => { if (!disposed && card.isConnected) card.innerHTML = `<h2>Google Health API${info('Google Health API')}</h2><p class="calm">Unavailable in offline preview.</p>`; });
 }
 
 async function filesFromDrop(dt) {
@@ -2990,20 +3911,41 @@ async function filesFromDrop(dt) {
 async function uploadFiles(list) {
   list = list.filter((x) => /\.(zip|json|csv)$/i.test(x.path));
   const s = $('#upStatus'); const rep = $('#upReport');
-  if (!list.length) { s.textContent = 'No .zip, .json or .csv files found.'; return; }
+  if (!s) return;
+  const resetInputs = () => {
+    const fi = $('#fileIn'); if (fi) fi.value = '';
+    const di = $('#dirIn'); if (di) di.value = '';
+  };
+  if (!list.length) { s.textContent = 'No .zip, .json or .csv files found.'; resetInputs(); return; }
   s.textContent = `Uploading ${list.length} file${list.length === 1 ? '' : 's'}…`;
   const fd = new FormData(); list.forEach((x) => { fd.append('paths', x.path); fd.append('files', x.file, x.file.name); });
-  const xhr = new XMLHttpRequest(); xhr.open('POST', '/api/upload');
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/upload');
+  xhr.timeout = 10 * 60 * 1000;
   xhr.onload = async () => {
+    resetInputs();
+    if (!s.isConnected) return;
     let j = {}; try { j = JSON.parse(xhr.responseText); } catch {}
     if (xhr.status === 401) return (location.href = '/login');
     if (xhr.status !== 200) { s.innerHTML = `<span style="color:var(--c)">Upload failed: ${esc(j.error || xhr.status)}</span>`; return; }
     const r = j.report;
     s.innerHTML = j.ok ? `<span style="color:var(--a)">Imported ${r.daysWithData} days and ${r.sleepSessions} sleep sessions.</span>` : '<span style="color:var(--c)">No recognisable health data found.</span>';
-    rep.hidden = false; rep.textContent = JSON.stringify({ filesSeen: r.filesSeen, filesParsed: r.filesParsed, skipped: r.skippedCount }, null, 2);
-    if (j.ok) { await load(); render({ keepScroll: true, motion: false }); }
+    if (rep && rep.isConnected) {
+      rep.hidden = false;
+      rep.textContent = JSON.stringify({ filesSeen: r.filesSeen, filesParsed: r.filesParsed, skipped: r.skippedCount }, null, 2);
+    }
+    if (j.ok) {
+      try {
+        await load();
+        if (s.isConnected) render({ keepScroll: true, motion: false });
+      } catch (err) {
+        if (s.isConnected) s.innerHTML = `<span style="color:var(--c)">Imported, but refresh failed (${esc(err.message || 'network')}). Reload to view.</span>`;
+      }
+    }
   };
-  xhr.onerror = () => { s.innerHTML = '<span style="color:var(--c)">Network error during upload.</span>'; };
+  xhr.onerror = () => { resetInputs(); if (s.isConnected) s.innerHTML = '<span style="color:var(--c)">Network error during upload. Check your connection and retry.</span>'; };
+  xhr.onabort = () => { resetInputs(); if (s.isConnected) s.innerHTML = '<span style="color:var(--c)">Upload cancelled.</span>'; };
+  xhr.ontimeout = () => { resetInputs(); if (s.isConnected) s.innerHTML = '<span style="color:var(--c)">Upload timed out. Try again on a faster connection.</span>'; };
   xhr.send(fd);
 }
 
@@ -3039,13 +3981,18 @@ let _wasKeyboard = false;
 document.addEventListener('keydown', () => { _wasKeyboard = true; }, true);
 document.addEventListener('pointerdown', () => { _wasKeyboard = false; }, true);
 
+const INTRADAY_ROUTES = new Set(['today', 'sleep', 'sleep-stages', 'movement', 'activity', 'heart']);
+
 function render({ keepScroll = false, motion = true } = {}) {
+  while (viewCleanups.length) { try { viewCleanups.pop()(); } catch {} }
   closeActivePopover();
   if (!D) return;
   PS.resetPlots();
 
   const rawRoute = (location.hash.replace(/^#\//, '') || 'today').split('?')[0];
   const cfg = ROUTES[rawRoute] || ROUTES.today;
+  if (!INTRADAY_ROUTES.has(rawRoute)) abortStaleIntraday([]);
+  if (cfg.tab !== 'sources') { sourcesSessionSettings = null; sourcesStatusInFlight = null; }
 
   // Update brand vs back button (EXACT Poolside Rich chrome!)
   const brand = $('#brandSlot');
