@@ -362,6 +362,7 @@ app.post('/api/day-tag', (req, res) => {
           sleepPlanner: a.sleepPlanner,
           sleepScore: a.sleepScore,
           fitnessAge: a.fitnessAge,
+          weekly: a.weekly,
           summary: a.summary,
         };
       }
@@ -440,8 +441,7 @@ app.get('/api/intraday/:date', (req, res) => {
   }
   const day = intraday.get(store.DATA_DIR, d);
   if (!day) return res.status(404).json({ error: 'no intraday data for that day' });
-  const cc = d < todayLocal() ? 'private, max-age=86400' : 'private, max-age=60';
-  return sendCompressedJson(req, res, day, { cacheControl: cc, brQuality: 1, gzLevel: 1 });
+  return sendCompressedJson(req, res, day, { cacheControl: 'private, max-age=60', brQuality: 1, gzLevel: 1 });
 });
 
 /**
@@ -495,7 +495,16 @@ async function moveOrCopyFile(src, dst) {
   }
 }
 
-async function retainRaw(list) {
+let rawRetainQueue = Promise.resolve();
+function retainRaw(list, expectedClearGen) {
+  const run = () => retainRawUnlocked(list, expectedClearGen);
+  const p = rawRetainQueue.then(run, run);
+  rawRetainQueue = p.catch(() => {});
+  return p;
+}
+
+async function retainRawUnlocked(list, expectedClearGen) {
+  if (expectedClearGen !== undefined && expectedClearGen !== store.getClearGeneration()) return false;
   const tag = `${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   const stage = `${RAW_DIR}.new-${tag}`;
   const oldDir = `${RAW_DIR}.old-${tag}`;
@@ -563,16 +572,30 @@ app.post('/api/upload', (req, _res, next) => { req._uploadClearGen = store.getCl
       return res.status(409).json({ error: 'Data was cleared while this upload was processing. Upload again to import.', code: 'UPLOAD_STALE' });
     }
     const n = Object.keys(parsed.days).length;
-    if (parsed.manifest) {
-      try {
-        await fs.promises.writeFile(path.join(store.DATA_DIR, 'last-import-manifest.json'), JSON.stringify({ at: new Date().toISOString(), report: { ...parsed.report, skipped: undefined }, files: parsed.manifest }, null, 1), { mode: 0o600 });
-      } catch {}
+    if (n) {
+      if (req._uploadClearGen !== store.getClearGeneration()) {
+        return res.status(409).json({ error: 'Data was cleared while this upload was processing. Upload again to import.', code: 'UPLOAD_STALE' });
+      }
+      try { await retainRaw(list, req._uploadClearGen); } catch (e) { console.warn('could not keep raw export:', e.message); }
+      if (req._uploadClearGen !== store.getClearGeneration()) {
+        return res.status(409).json({ error: 'Data was cleared while this upload was processing. Upload again to import.', code: 'UPLOAD_STALE' });
+      }
+      if (parsed.manifest) {
+        try {
+          await fs.promises.writeFile(path.join(store.DATA_DIR, 'last-import-manifest.json'), JSON.stringify({ at: new Date().toISOString(), report: { ...parsed.report, skipped: undefined }, files: parsed.manifest }, null, 1), { mode: 0o600 });
+        } catch {}
+        delete parsed.manifest;
+      }
+      if (req._uploadClearGen !== store.getClearGeneration()) {
+        return res.status(409).json({ error: 'Data was cleared while this upload was processing. Upload again to import.', code: 'UPLOAD_STALE' });
+      }
+      if (parsed.intraday) { try { parsed.report.intradaySaved = intraday.save(store.DATA_DIR, parsed.intraday); } catch (e) { console.warn('intraday save failed:', e.message); } }
+      delete parsed.intraday;
+      store.mergeReal(parsed, { source: 'takeout-upload', files: files.length, days: n, range: parsed.report.dateRange, byType: parsed.report.byType });
+    } else {
       delete parsed.manifest;
+      delete parsed.intraday;
     }
-    if (n && parsed.intraday) { try { parsed.report.intradaySaved = intraday.save(store.DATA_DIR, parsed.intraday); } catch (e) { console.warn('intraday save failed:', e.message); } }
-    delete parsed.intraday;
-    if (n) { try { await retainRaw(list); } catch (e) { console.warn('could not keep raw export:', e.message); } }
-    if (n) store.mergeReal(parsed, { source: 'takeout-upload', files: files.length, days: n, range: parsed.report.dateRange, byType: parsed.report.byType });
     if (!res.headersSent && !res.writableEnded) res.json({ ok: n > 0, report: parsed.report, status: store.status() });
   } catch (e) {
     if (!res.headersSent && !res.writableEnded) res.status(500).json({ error: e.message });

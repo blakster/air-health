@@ -756,7 +756,8 @@
       if (!moved && obj && obj.onClick) obj.onClick(_cursor[obj.id] ?? obj.initial);
     };
     rootEl.addEventListener('pointerup', finishDrag);
-    rootEl.addEventListener('pointercancel', () => {
+    rootEl.addEventListener('pointercancel', (e) => {
+      if (!_drag || _drag.pointerId !== e.pointerId) return;
       if (_scrubRaf) { cancelAnimationFrame(_scrubRaf); _scrubRaf = 0; }
       _pendingMove = null;
       _drag = null;

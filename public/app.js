@@ -497,12 +497,14 @@ function patchDayTagLocal(date, resp, fallbackTag) {
         const j = idxByDate.get(updated.date);
         if (j != null) D.rows[j] = updated;
       }
+      buildDataIndex(D);
     }
     if (Array.isArray(dl.flags)) D.flags = dl.flags;
     if (Array.isArray(dl.recentFlags)) D.recentFlags = dl.recentFlags;
     if (dl.sleepPlanner !== undefined) D.sleepPlanner = dl.sleepPlanner;
     if (dl.sleepScore !== undefined) D.sleepScore = dl.sleepScore;
     if (dl.fitnessAge !== undefined) D.fitnessAge = dl.fitnessAge;
+    if (Array.isArray(dl.weekly)) D.weekly = dl.weekly;
     if (dl.summary !== undefined) D.summary = dl.summary;
   } else if (idx >= 0) {
     patchRowConfounderLocal(D.rows, idx);
@@ -2686,7 +2688,6 @@ function pageCompare() {
           // Guaranteed exact once closest point is strictly within the searched ring radius
           if (bestD <= (rad * minCell) * (rad * minCell)) return best;
         }
-        if (bestD < Infinity) return best;
         for (let j = 0; j < m; j++) {
           const dx = xsArr[j] - px;
           const dy = ysArr[j] - py;
